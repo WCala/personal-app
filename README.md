@@ -15,7 +15,8 @@ e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
 - Profilo (mascotte modificabile) e Impostazioni (colore, paese, repository).
 - Paese dell'utente, ricavato dalla lingua del dispositivo o scelto nelle Impostazioni: le skill lo leggono senza chiedere permessi.
 - Impostazioni delle skill: ogni skill dichiara le sue nel manifest, e l'app le mostra e le custodisce.
-- Archivio già pronto per la sincronizzazione tra dispositivi.
+- Backup dei dati di una skill: dal suo menu «Altre azioni» li esporti in un file e li reimporti, unendoli a quelli presenti o ripristinandoli.
+- Archivio già pronto per la sincronizzazione tra dispositivi; le skill installate sono di ogni dispositivo.
 
 ## Avvio
 
@@ -77,9 +78,11 @@ crates/core/           Logica senza Tauri, con i suoi test
   registry.rs          Il catalogo: index.json da GitHub (con ETag) o da una cartella
   installer.rs         Download con verifica sha256 e sostituzione in un colpo solo
   store.rs             Archivio a documenti su SQLite, pronto per la sincronizzazione
+  backup.rs            Il file di backup dei dati di una skill, controllato per intero in ingresso
   net.rs               Richieste di rete per le skill, solo verso gli host dichiarati
 src-tauri/             L'app Tauri
   src/commands.rs      I comandi chiamati dall'interfaccia
+  src/files.rs         Le finestre «Salva» e «Apri» del sistema, aperte solo dal backend
   src/protocol.rs      Protocollo skill:// che serve i file delle skill, con la loro CSP
   src/session.rs       Chiave di sessione che separa l'interfaccia dalle skill
 src/                   Interfaccia (React)
@@ -113,6 +116,11 @@ Le skill sono codice scaricato, quindi l'app non si fida:
    nelle Impostazioni le voci le disegna l'app, come testo, senza eseguire codice della
    skill. Ogni valore è controllato dal backend sul manifest approvato, e una skill non può
    scrivere altrove ciò che l'app custodisce (le raccolte che iniziano con `_`).
+
+7. **Backup solo dall'app.** Esportare e importare i dati di una skill lo fa l'app, dal suo
+   menu: una skill non può avviarlo, e il file lo scegli tu nella finestra del sistema. Il
+   file esportato è in chiaro; quello importato viene controllato per intero prima di
+   scrivere qualcosa, ed entra solo nei dati di quella skill.
 
 Chi controlla un repository controlla comunque quali skill arrivano e con quali permessi:
 proteggi il tuo (ramo `main` protetto, niente collaboratori di cui non ti fidi) e aggiungi

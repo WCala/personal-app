@@ -149,6 +149,29 @@ pub(crate) fn check_key(collection: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// L'ultimo numero d'ordine dato a una modifica. Di solito è il più alto tra le righe; ma
+/// le righe si possono anche cancellare davvero (`drop_namespace`, la migrazione), e allora
+/// vale quello messo da parte in `meta`: chi ha già ricevuto i cambiamenti fino a un certo
+/// numero non deve perdersi una modifica nuova che lo riprende.
+fn last_seq(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(seq) FROM docs), 0),
+                    COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq'), 0))",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Da chiamare prima di cancellare righe: mette da parte l'ultimo numero d'ordine.
+fn keep_seq(conn: &Connection) -> rusqlite::Result<()> {
+    let last = last_seq(conn)?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('seq', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [last.to_string()],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         Self::init(Connection::open(path)?, None)
@@ -269,7 +292,7 @@ impl Store {
     fn write(&self, ns: &str, coll: &str, id: &str, data: &str, hlc: &str, deleted: bool) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM docs", [], |r| r.get(0))?;
+        let seq = last_seq(&tx)? + 1;
         tx.execute(
             "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -311,6 +334,14 @@ impl Store {
         Ok(out)
     }
 
+    /// Quanti byte occupano, come testo JSON, i documenti vivi di un namespace: per dire che
+    /// sono troppi da esportare prima di caricarli tutti in memoria.
+    pub fn ns_bytes(&self, ns: &str) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
+        Ok(bytes as u64)
+    }
+
     /// Tutti i documenti vivi di un namespace con il loro HLC, in ordine di raccolta e di id.
     /// Niente lapidi e nessun tetto: è ciò che si esporta.
     pub fn export_ns(&self, ns: &str) -> Result<Vec<StoredDoc>> {
@@ -333,7 +364,7 @@ impl Store {
         let mut newest: Option<&str> = None;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let mut seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM docs", [], |r| r.get(0))?;
+        let mut seq = last_seq(&tx)?;
         for doc in docs {
             check_key(&doc.collection, &doc.id)?;
             if doc.data.is_null() {
@@ -411,6 +442,7 @@ impl Store {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let live: i64 = tx.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
+        keep_seq(&tx)?;
         tx.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
         tx.commit()?;
         Ok(live as usize)
@@ -423,6 +455,7 @@ impl Store {
     pub fn migrate_installed(&self) -> Result<usize> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        keep_seq(&tx)?;
         // Una lapide in `local` non serve a nessuno, e terrebbe occupato il posto.
         tx.execute("DELETE FROM docs WHERE ns='local' AND collection='installed' AND deleted=1", [])?;
         // Se in `local` c'è già la stessa skill, resta quella: la riga di `app` non si sposta.
@@ -680,6 +713,55 @@ mod tests {
         rows.collect::<std::result::Result<_, _>>().unwrap()
     }
 
+    /// Il cursore di chi ha già ricevuto tutto: una modifica fatta dopo deve stare oltre.
+    fn cursor(s: &Store) -> i64 {
+        s.changes_since(0, 10_000).unwrap().1
+    }
+
+    #[test]
+    fn dopo_una_cancellazione_fisica_le_modifiche_nuove_restano_oltre_il_cursore() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put(NS_APP, "settings", "main", &json!(1)).unwrap();
+        s.put("skill:x", "c", "1", &json!(1)).unwrap();
+        s.put("skill:x", "c", "2", &json!(2)).unwrap();
+        let seen = cursor(&s);
+
+        // Le righe più recenti spariscono: il numero d'ordine non deve ripartire da lì.
+        s.drop_namespace("skill:x").unwrap();
+        s.put(NS_APP, "profile", "main", &json!("dopo")).unwrap();
+        let (next, _) = s.changes_since(seen, 100).unwrap();
+        assert_eq!(next.iter().map(|c| c.collection.as_str()).collect::<Vec<_>>(), ["profile"]);
+
+        // Lo stesso con un'importazione, e con la migrazione.
+        let seen = cursor(&s);
+        s.drop_namespace(NS_APP).unwrap();
+        s.import("skill:y", &[stored("c", "1", json!(1), &hlc_at(-1000))], ImportMode::Merge).unwrap();
+        assert_eq!(s.changes_since(seen, 100).unwrap().0.len(), 1);
+
+        let seen = cursor(&s);
+        s.put(NS_APP, "installed", "note", &json!({})).unwrap();
+        s.migrate_installed().unwrap();
+        s.put(NS_APP, "profile", "main", &json!("dopo la migrazione")).unwrap();
+        assert_eq!(s.changes_since(seen, 100).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn il_numero_d_ordine_non_riparte_nemmeno_riaprendo_l_archivio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.sqlite");
+        let seen = {
+            let s = Store::open(&path).unwrap();
+            s.put("skill:x", "c", "1", &json!(1)).unwrap();
+            s.put("skill:x", "c", "2", &json!(2)).unwrap();
+            let seen = cursor(&s);
+            s.drop_namespace("skill:x").unwrap();
+            seen
+        };
+        let s = Store::open(&path).unwrap();
+        s.put(NS_APP, "profile", "main", &json!("dopo")).unwrap();
+        assert_eq!(s.changes_since(seen, 100).unwrap().0.len(), 1);
+    }
+
     #[test]
     fn la_migrazione_sposta_le_installate_in_local_e_si_puo_ripetere() {
         let s = Store::open_in_memory("a").unwrap();
@@ -844,6 +926,31 @@ mod tests {
         assert_eq!(s.get("skill:x", "note", "a").unwrap().unwrap().updated, ahead);
         // La prossima modifica fatta qui deve vincere su ciò che è appena entrato.
         assert!(s.put("skill:x", "note", "a", &json!("di nuovo mia")).unwrap().updated > ahead);
+    }
+
+    #[test]
+    fn importa_riporta_un_documento_cancellato_prima_della_versione_del_file() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "a", &json!("vecchia")).unwrap();
+        s.delete("skill:x", "note", "a").unwrap();
+        let newer = hlc_at(60_000);
+
+        let out = s.import("skill:x", &[stored("note", "a", json!("dal file, più recente"), &newer)], ImportMode::Merge).unwrap();
+        assert_eq!((out.written.len(), out.older, out.same), (1, 0, 0));
+        assert_eq!(s.get("skill:x", "note", "a").unwrap().unwrap(), Doc { id: "a".into(), data: json!("dal file, più recente"), updated: newer });
+    }
+
+    #[test]
+    fn ns_bytes_conta_i_documenti_vivi_di_un_namespace() {
+        let s = Store::open_in_memory("a").unwrap();
+        assert_eq!(s.ns_bytes("skill:x").unwrap(), 0);
+        s.put("skill:x", "note", "a", &json!("città")).unwrap();
+        s.put("skill:x", "note", "b", &json!({ "n": 1 })).unwrap();
+        s.put("skill:x", "note", "c", &json!("cancellata")).unwrap();
+        s.delete("skill:x", "note", "c").unwrap();
+        s.put("skill:y", "note", "a", &json!("un'altra skill, molto più lunga")).unwrap();
+        // "città" con le virgolette: 8 byte in UTF-8; {"n":1}: 7.
+        assert_eq!(s.ns_bytes("skill:x").unwrap(), 15);
     }
 
     #[test]
