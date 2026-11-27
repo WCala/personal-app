@@ -292,6 +292,22 @@ impl Store {
         Ok(live as usize)
     }
 
+    /// Le skill installate sono di ogni dispositivo: le prime versioni le tenevano in
+    /// `app/installed`, ora stanno in `local/installed`. Sposta quelle rimaste di là e
+    /// restituisce quante erano. Si può ripetere: la seconda volta non trova nulla.
+    /// Niente lapidi: quei documenti non sono mai usciti da questo dispositivo.
+    pub fn migrate_installed(&self) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        // Una lapide in `local` non serve a nessuno, e terrebbe occupato il posto.
+        tx.execute("DELETE FROM docs WHERE ns='local' AND collection='installed' AND deleted=1", [])?;
+        // Se in `local` c'è già la stessa skill, resta quella: la riga di `app` non si sposta.
+        let moved = tx.execute("UPDATE OR IGNORE docs SET ns='local' WHERE ns='app' AND collection='installed' AND deleted=0", [])?;
+        tx.execute("DELETE FROM docs WHERE ns='app' AND collection='installed'", [])?;
+        tx.commit()?;
+        Ok(moved)
+    }
+
     // ---- Sincronizzazione -------------------------------------------------
 
     /// Cambiamenti locali successivi a `seq` (escluso `local`), con il nuovo cursore.
@@ -530,6 +546,68 @@ mod tests {
         assert_eq!(rest.iter().map(|c| c.ns.as_str()).collect::<Vec<_>>(), ["skill:y", "app"]);
         // Ripeterlo non fa danni.
         assert_eq!(s.drop_namespace("skill:x").unwrap(), 0);
+    }
+
+    /// Tutte le righe, lapidi e `local` compresi, così come sono nell'archivio.
+    fn rows(s: &Store) -> Vec<(String, String, String, String, String, i32)> {
+        let conn = s.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT ns, collection, id, data, hlc, deleted FROM docs ORDER BY ns, collection, id").unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap();
+        rows.collect::<std::result::Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn la_migrazione_sposta_le_installate_in_local_e_si_puo_ripetere() {
+        let s = Store::open_in_memory("a").unwrap();
+        let note = json!({ "id": "note", "version": "1.0.0" });
+        s.put(NS_APP, "installed", "note", &note).unwrap();
+        s.put(NS_APP, "installed", "tolta", &json!({ "id": "tolta" })).unwrap();
+        s.delete(NS_APP, "installed", "tolta").unwrap();
+        s.put(NS_APP, "settings", "main", &json!({ "accent": "#123456" })).unwrap();
+        s.put("skill:note", "c", "1", &json!(1)).unwrap();
+
+        assert_eq!(s.migrate_installed().unwrap(), 1);
+        assert_eq!(s.get(NS_LOCAL, "installed", "note").unwrap().unwrap().data, note);
+        let once = rows(&s);
+        // In `app/installed` non resta nulla, nemmeno la lapide della skill tolta; il resto non si tocca.
+        let keys: Vec<_> = once.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str())).collect();
+        assert_eq!(keys, [("app", "settings", "main"), ("local", "installed", "note"), ("skill:note", "c", "1")]);
+
+        assert_eq!(s.migrate_installed().unwrap(), 0);
+        assert_eq!(rows(&s), once);
+    }
+
+    #[test]
+    fn la_migrazione_non_sovrascrive_cio_che_e_gia_in_local() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put(NS_LOCAL, "installed", "note", &json!({ "version": "2.0.0" })).unwrap();
+        s.put(NS_APP, "installed", "note", &json!({ "version": "1.0.0" })).unwrap();
+
+        assert_eq!(s.migrate_installed().unwrap(), 0);
+        assert_eq!(s.get(NS_LOCAL, "installed", "note").unwrap().unwrap().data["version"], "2.0.0");
+        assert!(s.get(NS_APP, "installed", "note").unwrap().is_none());
+    }
+
+    #[test]
+    fn la_migrazione_passa_sopra_una_lapide_rimasta_in_local() {
+        // Una skill tolta con l'app nuova e poi reinstallata con una di prima.
+        let s = Store::open_in_memory("a").unwrap();
+        s.put(NS_LOCAL, "installed", "note", &json!({ "version": "1.0.0" })).unwrap();
+        s.delete(NS_LOCAL, "installed", "note").unwrap();
+        s.put(NS_APP, "installed", "note", &json!({ "version": "1.1.0" })).unwrap();
+
+        assert_eq!(s.migrate_installed().unwrap(), 1);
+        assert_eq!(s.get(NS_LOCAL, "installed", "note").unwrap().unwrap().data["version"], "1.1.0");
+        assert_eq!(rows(&s).len(), 1);
+    }
+
+    #[test]
+    fn la_migrazione_lascia_stare_un_archivio_senza_skill() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put(NS_APP, "settings", "main", &json!({})).unwrap();
+        let before = rows(&s);
+        assert_eq!(s.migrate_installed().unwrap(), 0);
+        assert_eq!(rows(&s), before);
     }
 
     #[test]
