@@ -142,3 +142,7 @@ repository di altri solo se ti fidi di chi li cura.
   pacchetti escono in `target/release/bundle/`. Questa procedura non è ancora stata
   provata; i pacchetti per Linux funzionano solo su sistemi recenti almeno quanto quello
   su cui sono stati costruiti.
+
+## Licenza
+
+[Apache License 2.0](LICENSE). Copyright 2026 WCala.

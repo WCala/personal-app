@@ -3,6 +3,7 @@ name = "personal"
 version = "0.1.0"
 edition = "2021"
 description = "Personal: un'app che ospita skill scaricate da un repository."
+license = "Apache-2.0"
 
 [lib]
 name = "personal_lib"
