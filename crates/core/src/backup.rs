@@ -65,6 +65,15 @@ fn megabytes(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
 
+/// Dati che non entrerebbero in un file di backup. Chi esporta lo chiede anche prima di
+/// caricarli, con il loro peso nell'archivio (il file, rientrato, pesa di più).
+pub fn check_export_size(bytes: u64, max: u64) -> Result<()> {
+    if bytes > max {
+        return Err(Error::Invalid(format!("I dati superano {} MB: non si possono esportare in un solo file", megabytes(max))));
+    }
+    Ok(())
+}
+
 impl Backup {
     /// Il backup dei documenti di una skill. Una provenienza che non si può scrivere nel
     /// file (troppo lunga, con caratteri nascosti) si lascia fuori: è solo un'informazione.
@@ -124,9 +133,7 @@ impl Backup {
     pub fn to_bytes(&self, max: u64) -> Result<Vec<u8>> {
         self.check(&self.skill.id)?;
         let bytes = serde_json::to_vec_pretty(self)?;
-        if bytes.len() as u64 > max {
-            return Err(Error::Invalid(format!("I dati superano {} MB: non si possono esportare in un solo file", megabytes(max))));
-        }
+        check_export_size(bytes.len() as u64, max)?;
         Ok(bytes)
     }
 

@@ -7,7 +7,7 @@ use personal_core::backup::{self, Backup, MAX_BACKUP_BYTES};
 use personal_core::catalog;
 use personal_core::country::effective_country;
 use personal_core::manifest::Manifest;
-use personal_core::registry::{IndexEntry, Registry};
+use personal_core::registry::{IndexEntry, Registry, Source};
 use personal_core::net::NetRequest;
 use personal_core::settings;
 use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
@@ -311,7 +311,11 @@ fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
 pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String, id: String, delete_data: bool) -> Result<()> {
     state.session.check(&token)?;
     state.installer.uninstall(&id)?;
-    forget_skill(&state.store, &id, delete_data)?;
+    {
+        // Un'importazione in corso finisce prima: altrimenti scriverebbe dati appena eliminati.
+        let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        forget_skill(&state.store, &id, delete_data)?;
+    }
     notify(&app, NS_LOCAL, "installed", &id);
     Ok(())
 }
@@ -329,16 +333,39 @@ fn device_label(platform: &str) -> &str {
 /// Il backup dei dati di una skill installata qui: il nome proposto per il file, il suo
 /// contenuto e quanti documenti contiene. Solo `skill:<id>`: mai `app` né `local`.
 fn export_backup(store: &Store, skill_id: &str, device: &str, epoch_secs: u64, utc_offset_minutes: i32) -> Result<(String, Vec<u8>, usize)> {
-    let record = store
-        .get(NS_LOCAL, "installed", skill_id)?
-        .ok_or_else(|| Error::NotFound(format!("la skill «{skill_id}» non è installata")))?;
+    let record = installed_doc(store, skill_id)?;
     let version = record.data["version"].as_str().unwrap_or_default();
-    let origin = record.data["source"]["label"].as_str();
+    let origin = record.data["source"]["label"].as_str().and_then(portable_origin);
     let (exported, date) = backup::local_time(epoch_secs, utc_offset_minutes)?;
-    let docs = store.export_ns(&skill_ns(skill_id))?;
+    let ns = skill_ns(skill_id);
+    // Prima di caricarli: una skill può aver scritto molto più di quanto sta in un file.
+    backup::check_export_size(store.ns_bytes(&ns)?, MAX_BACKUP_BYTES)?;
+    let docs = store.export_ns(&ns)?;
     let count = docs.len();
-    let bytes = Backup::new(skill_id, version, origin, &exported, device, docs).to_bytes(MAX_BACKUP_BYTES)?;
+    let bytes = Backup::new(skill_id, version, origin.as_deref(), &exported, device, docs).to_bytes(MAX_BACKUP_BYTES)?;
     Ok((backup::file_name(skill_id, &date), bytes, count))
+}
+
+/// Il documento con cui questo dispositivo ricorda di avere installato una skill.
+fn installed_doc(store: &Store, skill_id: &str) -> Result<Doc> {
+    store
+        .get(NS_LOCAL, "installed", skill_id)?
+        .ok_or_else(|| Error::NotFound(format!("la skill «{skill_id}» non è installata")))
+}
+
+/// La provenienza da scrivere in un backup: solo ciò che ha senso fuori da questa macchina.
+/// Il file è fatto per essere spostato e conservato altrove: del percorso di una cartella
+/// non resta nulla (dice com'è fatta la macchina), di un indirizzo mai le credenziali.
+fn portable_origin(label: &str) -> Option<String> {
+    match Source::parse(label).ok()? {
+        Source::Local(_) => None,
+        Source::Http(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            Some(url.to_string())
+        }
+        github => Some(github.label()),
+    }
 }
 
 /// Esporta i dati di una skill in un file scelto dall'utente nella finestra del sistema.
@@ -356,10 +383,13 @@ pub async fn skill_export(
     approved_manifest(&state, &id)?;
     let epoch_secs = wall_ms() / 1000;
     // Prima il contenuto, poi la finestra: se i dati sono troppi lo si dice subito.
-    let (file_name, bytes, documents) = export_backup(&state.store, &id, device_label(platform()), epoch_secs, utc_offset_minutes)?;
+    let (file_name, _, _) = export_backup(&state.store, &id, device_label(platform()), epoch_secs, utc_offset_minutes)?;
     let Some(path) = files::ask_save(&app, &state, "Esporta i dati", &file_name)? else {
         return Ok(None);
     };
+    // Mentre la finestra era aperta la skill può aver scritto ancora (su Linux la finestra
+    // non blocca l'app): nel file vanno i dati di adesso.
+    let (_, bytes, documents) = export_backup(&state.store, &id, device_label(platform()), epoch_secs, utc_offset_minutes)?;
     backup::write_private(&path, &bytes)?;
     // All'interfaccia torna solo il nome del file, per il messaggio.
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(file_name);
@@ -379,6 +409,9 @@ fn import_mode(mode: &str) -> Result<ImportMode> {
 /// «Importa» conserva le date di modifica del file, quindi non ne accetta nel futuro;
 /// «Ripristina» le riscrive, e non ha bisogno di guardarle.
 fn import_backup(store: &Store, skill_id: &str, bytes: &[u8], mode: ImportMode, now_ms: u64) -> Result<ImportOutcome> {
+    // Si ricontrolla qui, a file già scelto: la finestra può restare aperta a lungo, e nel
+    // frattempo la skill può essere stata disinstallata con i suoi dati.
+    installed_doc(store, skill_id)?;
     let backup = Backup::parse(bytes, skill_id, MAX_BACKUP_BYTES)?;
     if mode == ImportMode::Merge {
         backup.check_clock(now_ms)?;
@@ -399,6 +432,7 @@ pub async fn skill_import(app: AppHandle, state: State<'_, AppState>, token: Str
     let bytes = backup::read_capped(&path, MAX_BACKUP_BYTES)?;
     let outcome = {
         // Nel file ci sono anche le impostazioni: una loro scrittura non deve infilarsi a metà.
+        // E nemmeno una disinstallazione, tra il controllo e la scrittura.
         let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         import_backup(&state.store, &id, &bytes, mode, wall_ms())?
     };
@@ -516,9 +550,7 @@ fn settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value:
 
 /// Una skill installata su questo dispositivo, con il manifest approvato dall'utente.
 fn approved_manifest(state: &AppState, skill_id: &str) -> Result<Manifest> {
-    if state.store.get(NS_LOCAL, "installed", skill_id)?.is_none() {
-        return Err(Error::NotFound(format!("la skill «{skill_id}» non è installata")));
-    }
+    installed_doc(&state.store, skill_id)?;
     state.installer.manifest(skill_id)
 }
 
@@ -599,6 +631,7 @@ pub async fn skill_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use personal_core::store::MAX_FUTURE_MS;
 
     fn manifest(permissions: &[&str], allow: &[&str]) -> Manifest {
         serde_json::from_value(json!({
@@ -813,8 +846,6 @@ mod tests {
         export_backup(&store, "prova", "PC Linux", 0, 0).unwrap();
     }
 
-    const ORA: u64 = 1_800_000_000_000;
-
     /// Un file di backup della skill `prova` con una nota, modificata all'ora indicata.
     fn file_di_backup(skill: &str, ms: u64) -> Vec<u8> {
         serde_json::to_vec(&json!({
@@ -838,6 +869,7 @@ mod tests {
 
         forget_skill(&store, "prova", true).unwrap();
         assert!(store.export_ns(&ns).unwrap().is_empty());
+        installata(&store);
         let out = import_backup(&store, "prova", &bytes, ImportMode::Merge, wall_ms()).unwrap();
         assert_eq!((out.written.len(), out.older, out.same), (2, 0, 0));
         assert_eq!(store.export_ns(&ns).unwrap(), before);
@@ -846,35 +878,79 @@ mod tests {
     #[test]
     fn un_file_rifiutato_non_cambia_l_archivio() {
         let store = archivio();
+        installata(&store);
         let ns = skill_ns("prova");
         store.put(&ns, "note", "a", &json!({ "testo": "la mia" })).unwrap();
         let before = store.changes_since(0, 100).unwrap();
+        let now = wall_ms();
         let rejected = [
-            (file_di_backup("altra", ORA), ImportMode::Merge, "non di questa skill"),
-            (file_di_backup("altra", ORA), ImportMode::Restore, "non di questa skill"),
-            (file_di_backup("prova", ORA + personal_core::store::MAX_FUTURE_MS + 1), ImportMode::Merge, "oltre 24 ore nel futuro"),
+            (file_di_backup("altra", now), ImportMode::Merge, "non di questa skill"),
+            (file_di_backup("altra", now), ImportMode::Restore, "non di questa skill"),
+            (file_di_backup("prova", now + MAX_FUTURE_MS + 1), ImportMode::Merge, "oltre 24 ore nel futuro"),
             (b"non un backup".to_vec(), ImportMode::Merge, "non è un backup di Personal"),
             (vec![b' '; MAX_BACKUP_BYTES as usize + 1], ImportMode::Merge, "troppo grande"),
         ];
         for (bytes, mode, why) in &rejected {
-            let error = import_backup(&store, "prova", bytes, *mode, ORA).unwrap_err().to_string();
+            let error = import_backup(&store, "prova", bytes, *mode, now).unwrap_err().to_string();
             assert!(error.contains(why), "{error}");
             assert_eq!(store.changes_since(0, 100).unwrap(), before, "{why}");
         }
         // Un file rifiutato per la data non sposta nemmeno l'orologio: la prossima modifica ha l'ora vera.
         let next = store.put(&ns, "note", "b", &json!(1)).unwrap().updated;
-        assert!(next < format!("{:012x}", ORA), "{next}");
+        assert!(next < format!("{:012x}", now + MAX_FUTURE_MS), "{next}");
+    }
+
+    #[test]
+    fn non_si_importa_in_una_skill_che_non_e_installata() {
+        // Succede se la si disinstalla mentre la finestra dei file è ancora aperta.
+        let store = archivio();
+        let bytes = file_di_backup("prova", wall_ms());
+        for mode in [ImportMode::Merge, ImportMode::Restore] {
+            assert!(matches!(import_backup(&store, "prova", &bytes, mode, wall_ms()), Err(Error::NotFound(_))));
+        }
+        assert!(store.export_ns(&skill_ns("prova")).unwrap().is_empty());
     }
 
     #[test]
     fn ripristina_accetta_anche_un_file_con_la_data_nel_futuro() {
         let store = archivio();
-        let bytes = file_di_backup("prova", ORA + 10 * personal_core::store::MAX_FUTURE_MS);
-        let out = import_backup(&store, "prova", &bytes, ImportMode::Restore, ORA).unwrap();
+        installata(&store);
+        let now = wall_ms();
+        let bytes = file_di_backup("prova", now + 10 * MAX_FUTURE_MS);
+        let out = import_backup(&store, "prova", &bytes, ImportMode::Restore, now).unwrap();
         assert_eq!(out.written, [("note".to_string(), "a".to_string())]);
         // La data scritta è di adesso e di questo dispositivo, non quella del file.
         let doc = store.get(&skill_ns("prova"), "note", "a").unwrap().unwrap();
-        assert!(doc.updated.ends_with("-prova") && doc.updated < format!("{:012x}", ORA), "{}", doc.updated);
+        assert!(doc.updated.ends_with("-prova") && doc.updated < format!("{:012x}", now + MAX_FUTURE_MS), "{}", doc.updated);
+    }
+
+    #[test]
+    fn nel_backup_la_provenienza_non_porta_percorsi_ne_credenziali() {
+        assert_eq!(portable_origin("un_utente/skills").as_deref(), Some("un_utente/skills"));
+        assert_eq!(portable_origin("un_utente/skills@prova").as_deref(), Some("un_utente/skills@prova"));
+        assert_eq!(portable_origin("https://nome:segreto@esempio.it/catalogo/").as_deref(), Some("https://esempio.it/catalogo/"));
+        assert_eq!(portable_origin("https://esempio.it/catalogo/").as_deref(), Some("https://esempio.it/catalogo/"));
+        for local in ["/home/qualcuno/catalogo", "C:\\Users\\qualcuno\\catalogo", "", "non un repository"] {
+            assert_eq!(portable_origin(local), None, "{local}");
+        }
+        // Nel file, quindi, di una skill arrivata da una cartella non resta il percorso.
+        let store = archivio();
+        let record = json!({ "id": "prova", "version": "1.2.0", "source": { "label": "/home/qualcuno/catalogo", "home": null } });
+        store.put(NS_LOCAL, "installed", "prova", &record).unwrap();
+        let (_, bytes, _) = export_backup(&store, "prova", "PC Linux", 0, 0).unwrap();
+        assert!(!String::from_utf8(bytes).unwrap().contains("qualcuno"));
+    }
+
+    #[test]
+    fn dati_troppo_grandi_si_rifiutano_prima_di_caricarli() {
+        let store = archivio();
+        installata(&store);
+        let big = json!("x".repeat(250 * 1024));
+        for i in 0..=(MAX_BACKUP_BYTES / (250 * 1024)) {
+            store.put(&skill_ns("prova"), "note", &format!("n{i}"), &big).unwrap();
+        }
+        let error = export_backup(&store, "prova", "PC Linux", 0, 0).unwrap_err().to_string();
+        assert!(error.contains("non si possono esportare"), "{error}");
     }
 
     #[test]

@@ -55,7 +55,8 @@ pub struct AppState {
     /// Il paese ricavato all'avvio dalla lingua del sistema. Resta in memoria: nell'archivio
     /// va solo la scelta dell'utente, così la sincronizzazione non lo porta su un altro dispositivo.
     pub device_country: Option<String>,
-    /// Leggere e riscrivere le impostazioni di una skill è un'operazione sola.
+    /// Leggere e riscrivere le impostazioni di una skill è un'operazione sola. Lo tengono
+    /// anche l'importazione di un backup e la disinstallazione, che non devono incrociarsi.
     pub settings_lock: Mutex<()>,
     /// Una sola finestra di scelta del file alla volta (`files.rs`).
     pub dialog_lock: Mutex<()>,
