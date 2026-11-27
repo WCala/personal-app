@@ -341,12 +341,12 @@ mod tests {
         // L'archivio può arrivare da un altro dispositivo o da una versione precedente della skill.
         let salvato = json!({
             "avvisi": "si", "soglia": 12, "saluto": "x".repeat(201), "ordine": "colore",
-            "siti-evitati": ["GAMESEAL"], "voce-di-una-volta": 1
+            "siti-evitati": ["NEGOZIOUNO"], "voce-di-una-volta": 1
         });
         let letti = values(&voci(), Some(&salvato));
         assert_eq!(
             Value::Object(letti),
-            json!({ "avvisi": true, "soglia": 12, "saluto": "ciao", "ordine": "prezzo", "siti-evitati": ["GAMESEAL"] })
+            json!({ "avvisi": true, "soglia": 12, "saluto": "ciao", "ordine": "prezzo", "siti-evitati": ["NEGOZIOUNO"] })
         );
         let fuori = values(&voci(), Some(&json!({ "soglia": 51, "siti-evitati": ["ok", "\u{202E}"] })));
         assert_eq!(fuori["soglia"], json!(5.99));
@@ -356,13 +356,13 @@ mod tests {
     #[test]
     fn una_scrittura_valida_cambia_solo_quella_voce() {
         let salvato = json!({ "saluto": "salve", "voce-di-una-volta": 1, "ordine": "colore" });
-        let documento = Value::Object(with_value(&voci(), Some(&salvato), "siti-evitati", json!(["GAMESEAL", "K4G"])).unwrap());
+        let documento = Value::Object(with_value(&voci(), Some(&salvato), "siti-evitati", json!(["NEGOZIOUNO", "NEGOZIODUE"])).unwrap());
         // Nel documento restano solo le voci scelte: quelle mai toccate non si fissano al
         // predefinito di oggi, così un predefinito che cambia in una versione nuova arriva a tutti.
-        assert_eq!(documento, json!({ "saluto": "salve", "siti-evitati": ["GAMESEAL", "K4G"] }));
+        assert_eq!(documento, json!({ "saluto": "salve", "siti-evitati": ["NEGOZIOUNO", "NEGOZIODUE"] }));
         assert_eq!(
             Value::Object(values(&voci(), Some(&documento))),
-            json!({ "avvisi": true, "soglia": 5.99, "saluto": "salve", "ordine": "prezzo", "siti-evitati": ["GAMESEAL", "K4G"] })
+            json!({ "avvisi": true, "soglia": 5.99, "saluto": "salve", "ordine": "prezzo", "siti-evitati": ["NEGOZIOUNO", "NEGOZIODUE"] })
         );
     }
 
@@ -370,7 +370,7 @@ mod tests {
     fn il_rifiuto_di_un_testo_con_un_a_capo_dice_perche() {
         let errore = with_value(&voci(), None, "saluto", json!("riga1\nriga2")).unwrap_err();
         assert!(errore.to_string().contains("a capo"), "{errore}");
-        assert!(with_value(&voci(), None, "siti-evitati", json!(["GAMESEAL\u{202E}"])).is_err());
+        assert!(with_value(&voci(), None, "siti-evitati", json!(["NEGOZIOUNO\u{202E}"])).is_err());
     }
 
     #[test]
@@ -399,9 +399,9 @@ mod tests {
             ("scelta non in elenco", "ordine", json!("colore")),
             ("elenco troppo lungo", "siti-evitati", json!(vec!["x"; MAX_ITEMS + 1])),
             ("elemento troppo lungo", "siti-evitati", json!(["x".repeat(MAX_TEXT + 1)])),
-            ("elemento vuoto", "siti-evitati", json!(["GAMESEAL", " "])),
-            ("elemento che non è un testo", "siti-evitati", json!([{ "nome": "GAMESEAL" }])),
-            ("elenco che non è un elenco", "siti-evitati", json!("GAMESEAL")),
+            ("elemento vuoto", "siti-evitati", json!(["NEGOZIOUNO", " "])),
+            ("elemento che non è un testo", "siti-evitati", json!([{ "nome": "NEGOZIOUNO" }])),
+            ("elenco che non è un elenco", "siti-evitati", json!("NEGOZIOUNO")),
         ];
         for (nome, id, valore) in casi {
             let errore = with_value(&v, None, id, valore).expect_err(nome);

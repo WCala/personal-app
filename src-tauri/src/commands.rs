@@ -566,11 +566,11 @@ mod tests {
         let ns = skill_ns("prova");
         assert_eq!(settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
 
-        let dopo = settings_write(&store, &m, &ns, "siti-evitati", json!(["GAMESEAL"])).unwrap();
-        assert_eq!(dopo, json!({ "siti-evitati": ["GAMESEAL"], "soglia": 5.99 }));
+        let dopo = settings_write(&store, &m, &ns, "siti-evitati", json!(["NEGOZIOUNO"])).unwrap();
+        assert_eq!(dopo, json!({ "siti-evitati": ["NEGOZIOUNO"], "soglia": 5.99 }));
         assert_eq!(settings_read(&store, &m, &ns).unwrap(), dopo);
         // Nell'archivio va solo la voce scritta: la soglia mai toccata resta al predefinito del manifest.
-        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap().data, json!({ "siti-evitati": ["GAMESEAL"] }));
+        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap().data, json!({ "siti-evitati": ["NEGOZIOUNO"] }));
         // Le impostazioni di una skill non toccano quelle di un'altra.
         assert_eq!(settings_read(&store, &m, &skill_ns("altra")).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
     }
