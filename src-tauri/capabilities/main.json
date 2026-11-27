@@ -19,6 +19,7 @@
     "allow-skill-install",
     "allow-skill-uninstall",
     "allow-skill-export",
+    "allow-skill-import",
     "allow-skill-call",
     "allow-open-external"
   ]

@@ -66,6 +66,7 @@ pub fn run() {
             commands::skill_install,
             commands::skill_uninstall,
             commands::skill_export,
+            commands::skill_import,
             commands::skill_call,
             commands::open_external,
         ])

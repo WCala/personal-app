@@ -10,7 +10,7 @@ use personal_core::manifest::Manifest;
 use personal_core::registry::{IndexEntry, Registry};
 use personal_core::net::NetRequest;
 use personal_core::settings;
-use personal_core::store::{is_reserved_collection, skill_ns, Doc, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
+use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
 use personal_core::{Error, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -354,7 +354,7 @@ pub async fn skill_export(
 ) -> Result<Option<Value>> {
     state.session.check(&token)?;
     approved_manifest(&state, &id)?;
-    let epoch_secs = personal_core::store::wall_ms() / 1000;
+    let epoch_secs = wall_ms() / 1000;
     // Prima il contenuto, poi la finestra: se i dati sono troppi lo si dice subito.
     let (file_name, bytes, documents) = export_backup(&state.store, &id, device_label(platform()), epoch_secs, utc_offset_minutes)?;
     let Some(path) = files::ask_save(&app, &state, "Esporta i dati", &file_name)? else {
@@ -364,6 +364,49 @@ pub async fn skill_export(
     // All'interfaccia torna solo il nome del file, per il messaggio.
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(file_name);
     Ok(Some(json!({ "file": file, "documents": documents })))
+}
+
+fn import_mode(mode: &str) -> Result<ImportMode> {
+    match mode {
+        "merge" => Ok(ImportMode::Merge),
+        "restore" => Ok(ImportMode::Restore),
+        _ => Err(Error::invalid("Modo di importazione sconosciuto")),
+    }
+}
+
+/// Importa nei dati di una skill il contenuto di un file scelto dall'utente. Il file è
+/// input esterno: si controlla per intero prima di scrivere, e si scrive in una transazione.
+/// «Importa» conserva le date di modifica del file, quindi non ne accetta nel futuro;
+/// «Ripristina» le riscrive, e non ha bisogno di guardarle.
+fn import_backup(store: &Store, skill_id: &str, bytes: &[u8], mode: ImportMode, now_ms: u64) -> Result<ImportOutcome> {
+    let backup = Backup::parse(bytes, skill_id, MAX_BACKUP_BYTES)?;
+    if mode == ImportMode::Merge {
+        backup.check_clock(now_ms)?;
+    }
+    store.import(&skill_ns(skill_id), &backup.docs, mode)
+}
+
+/// Importa i dati di una skill da un file scelto dall'utente nella finestra del sistema.
+/// Come `skill_export`: solo dalla pagina dell'app, mai dal ponte. `None` se l'utente annulla.
+#[tauri::command]
+pub async fn skill_import(app: AppHandle, state: State<'_, AppState>, token: String, id: String, mode: String) -> Result<Option<Value>> {
+    state.session.check(&token)?;
+    approved_manifest(&state, &id)?;
+    let mode = import_mode(&mode)?;
+    let Some(path) = files::ask_open(&app, &state, "Importa i dati")? else {
+        return Ok(None);
+    };
+    let bytes = backup::read_capped(&path, MAX_BACKUP_BYTES)?;
+    let outcome = {
+        // Nel file ci sono anche le impostazioni: una loro scrittura non deve infilarsi a metà.
+        let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        import_backup(&state.store, &id, &bytes, mode, wall_ms())?
+    };
+    let ns = skill_ns(&id);
+    for (collection, doc_id) in &outcome.written {
+        notify(&app, &ns, collection, doc_id);
+    }
+    Ok(Some(json!({ "imported": outcome.written.len(), "older": outcome.older, "same": outcome.same })))
 }
 
 /// Apre un link nel browser di sistema. Il plugin non è esposto all'interfaccia:
@@ -768,6 +811,79 @@ mod tests {
         installata(&store);
         assert!(export_backup(&store, "prova", "PC Linux", 0, 100_000).is_err());
         export_backup(&store, "prova", "PC Linux", 0, 0).unwrap();
+    }
+
+    const ORA: u64 = 1_800_000_000_000;
+
+    /// Un file di backup della skill `prova` con una nota, modificata all'ora indicata.
+    fn file_di_backup(skill: &str, ms: u64) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "formato": "personal-backup", "versione": 1,
+            "skill": { "id": skill, "versione": "1.2.0", "provenienza": null },
+            "esportato": "2026-11-27T18:42:10+01:00", "dispositivo": "PC Linux",
+            "documenti": [{ "collection": "note", "id": "a", "data": { "testo": "dal file" }, "hlc": format!("{ms:012x}-0000-altro") }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn i_dati_esportati_tornano_dopo_averli_eliminati() {
+        let store = archivio();
+        installata(&store);
+        let ns = skill_ns("prova");
+        store.put(&ns, "note", "a", &json!({ "testo": "uno" })).unwrap();
+        store.put(&ns, SETTINGS_COLLECTION, SETTINGS_DOC, &json!({ "soglia": 10 })).unwrap();
+        let before = store.export_ns(&ns).unwrap();
+        let (_, bytes, _) = export_backup(&store, "prova", "PC Linux", 1_795_801_330, 60).unwrap();
+
+        forget_skill(&store, "prova", true).unwrap();
+        assert!(store.export_ns(&ns).unwrap().is_empty());
+        let out = import_backup(&store, "prova", &bytes, ImportMode::Merge, wall_ms()).unwrap();
+        assert_eq!((out.written.len(), out.older, out.same), (2, 0, 0));
+        assert_eq!(store.export_ns(&ns).unwrap(), before);
+    }
+
+    #[test]
+    fn un_file_rifiutato_non_cambia_l_archivio() {
+        let store = archivio();
+        let ns = skill_ns("prova");
+        store.put(&ns, "note", "a", &json!({ "testo": "la mia" })).unwrap();
+        let before = store.changes_since(0, 100).unwrap();
+        let rejected = [
+            (file_di_backup("altra", ORA), ImportMode::Merge, "non di questa skill"),
+            (file_di_backup("altra", ORA), ImportMode::Restore, "non di questa skill"),
+            (file_di_backup("prova", ORA + personal_core::store::MAX_FUTURE_MS + 1), ImportMode::Merge, "oltre 24 ore nel futuro"),
+            (b"non un backup".to_vec(), ImportMode::Merge, "non è un backup di Personal"),
+            (vec![b' '; MAX_BACKUP_BYTES as usize + 1], ImportMode::Merge, "troppo grande"),
+        ];
+        for (bytes, mode, why) in &rejected {
+            let error = import_backup(&store, "prova", bytes, *mode, ORA).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+            assert_eq!(store.changes_since(0, 100).unwrap(), before, "{why}");
+        }
+        // Un file rifiutato per la data non sposta nemmeno l'orologio: la prossima modifica ha l'ora vera.
+        let next = store.put(&ns, "note", "b", &json!(1)).unwrap().updated;
+        assert!(next < format!("{:012x}", ORA), "{next}");
+    }
+
+    #[test]
+    fn ripristina_accetta_anche_un_file_con_la_data_nel_futuro() {
+        let store = archivio();
+        let bytes = file_di_backup("prova", ORA + 10 * personal_core::store::MAX_FUTURE_MS);
+        let out = import_backup(&store, "prova", &bytes, ImportMode::Restore, ORA).unwrap();
+        assert_eq!(out.written, [("note".to_string(), "a".to_string())]);
+        // La data scritta è di adesso e di questo dispositivo, non quella del file.
+        let doc = store.get(&skill_ns("prova"), "note", "a").unwrap().unwrap();
+        assert!(doc.updated.ends_with("-prova") && doc.updated < format!("{:012x}", ORA), "{}", doc.updated);
+    }
+
+    #[test]
+    fn i_modi_dell_importazione_sono_due() {
+        assert_eq!(import_mode("merge").unwrap(), ImportMode::Merge);
+        assert_eq!(import_mode("restore").unwrap(), ImportMode::Restore);
+        for bad in ["", "MERGE", "replace", "merge "] {
+            assert!(import_mode(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
