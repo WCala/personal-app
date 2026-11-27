@@ -281,6 +281,17 @@ impl Store {
         Ok(keys.len())
     }
 
+    /// Cancella fisicamente tutto un namespace, lapidi comprese: i dati spariscono da questo
+    /// dispositivo e agli altri non arriva nulla. Restituisce quanti documenti erano vivi.
+    pub fn drop_namespace(&self, ns: &str) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let live: i64 = tx.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
+        tx.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
+        tx.commit()?;
+        Ok(live as usize)
+    }
+
     // ---- Sincronizzazione -------------------------------------------------
 
     /// Cambiamenti locali successivi a `seq` (escluso `local`), con il nuovo cursore.
@@ -499,6 +510,26 @@ mod tests {
         sync(&a, &b);
         assert!(b.list("skill:x", "c", None, None).unwrap().is_empty());
         assert!(b.list("skill:x", "d", None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn drop_namespace_cancella_le_righe_senza_lasciare_lapidi() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put("skill:x", "c", "1", &json!(1)).unwrap();
+        s.put("skill:x", "c", "2", &json!(2)).unwrap();
+        s.put("skill:x", SETTINGS_COLLECTION, SETTINGS_DOC, &json!({})).unwrap();
+        s.delete("skill:x", "c", "2").unwrap();
+        s.put("skill:y", "c", "1", &json!("altra skill")).unwrap();
+        s.put(NS_APP, "settings", "main", &json!({})).unwrap();
+
+        // Due documenti vivi e una lapide: se ne vanno tutti e tre.
+        assert_eq!(s.drop_namespace("skill:x").unwrap(), 2);
+        assert!(s.get("skill:x", "c", "1").unwrap().is_none());
+        // `changes_since` restituisce anche le lapidi: del namespace non deve restare nulla.
+        let (rest, _) = s.changes_since(0, 100).unwrap();
+        assert_eq!(rest.iter().map(|c| c.ns.as_str()).collect::<Vec<_>>(), ["skill:y", "app"]);
+        // Ripeterlo non fa danni.
+        assert_eq!(s.drop_namespace("skill:x").unwrap(), 0);
     }
 
     #[test]
