@@ -864,6 +864,36 @@ progress::-webkit-progress-value { background: var(--accent); }
   gap: 10px;
 }
 
+/* Due modi di fare la stessa cosa: ognuno dice in una riga che cosa succede ai dati. */
+.import-options {
+  display: grid;
+  gap: 10px;
+}
+
+.import-option {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  padding: 14px 16px;
+  border: 1.5px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+  text-align: left;
+}
+
+.import-option strong {
+  color: var(--ink);
+}
+
+.import-option span {
+  font-size: 0.94rem;
+}
+
+.import-option:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
 .asks {
   margin: 0;
   padding-left: 1.2em;

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { exportMessage } from "../lib/backup";
+import { exportMessage, importMessage } from "../lib/backup";
 import { attachBridge, type BridgeHandle } from "../lib/bridge";
-import type { AppInfo, Backend, Installed } from "../lib/types";
+import type { AppInfo, Backend, ImportMode, Installed } from "../lib/types";
 import ActionsMenu from "./ActionsMenu";
 import Confirm from "./Confirm";
 import Icon from "./Icon";
+import ImportDialog from "./ImportDialog";
 import SkillIcon from "./SkillIcon";
 
 type Props = {
@@ -27,7 +28,8 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   const [done, setDone] = useState("");
   const [confirmExport, setConfirmExport] = useState(false);
   // Una finestra dell'app è aperta: una richiesta della skill aspetta che si chiuda.
-  const dialogOpen = asking || confirmExport;
+  const [choosingImport, setChoosingImport] = useState(false);
+  const dialogOpen = asking || confirmExport || choosingImport;
   // La skill ha chiesto di aprire un link: aspetta la risposta dell'utente.
   const [opening, setOpening] = useState<{ url: string; answer: (ok: boolean) => void } | null>(null);
   const answerOpening = (ok: boolean) => {
@@ -80,6 +82,18 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
     }
   };
 
+  const importData = async (mode: ImportMode) => {
+    setChoosingImport(false);
+    setError("");
+    setDone("");
+    try {
+      const outcome = await backend.importSkill(skill.id, mode);
+      if (outcome) setDone(importMessage(mode, outcome));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   return (
     <section className="host">
       <header className="host-bar">
@@ -91,6 +105,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         <ActionsMenu
           actions={[
             { label: "Esporta i dati", onSelect: () => setConfirmExport(true) },
+            { label: "Importa i dati", onSelect: () => setChoosingImport(true) },
             { label: "Disinstalla", danger: true, onSelect: () => setAsking(true) },
           ]}
         />
@@ -154,6 +169,8 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
           <p>Scegli tu dove salvarlo. Ci vanno i dati e le impostazioni di questa skill, nient'altro.</p>
         </Confirm>
       )}
+
+      {choosingImport && <ImportDialog skillName={skill.name} onChoose={importData} onCancel={() => setChoosingImport(false)} />}
 
       {asking && (
         <Confirm

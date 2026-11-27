@@ -145,6 +145,9 @@ export const backend: Backend = {
   async exportSkill() {
     throw new Error("Disponibile solo nell'app");
   },
+  async importSkill() {
+    throw new Error("Disponibile solo nell'app");
+  },
 
   async skillCall(skillId, method, params) {
     const ns = `skill:${skillId}`;

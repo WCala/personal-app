@@ -118,6 +118,7 @@ export interface Backend {
   uninstall(id: string, deleteData: boolean): Promise<void>;
   /** Il file lo sceglie l'utente nella finestra del sistema. `null` se annulla. */
   exportSkill(id: string): Promise<ExportOutcome | null>;
+  importSkill(id: string, mode: ImportMode): Promise<ImportOutcome | null>;
   skillCall(skillId: string, method: string, params: unknown): Promise<unknown>;
   skillUrl(skill: Installed, info: AppInfo): string;
   openExternal(url: string): Promise<void>;
