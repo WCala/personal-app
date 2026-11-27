@@ -391,14 +391,15 @@ mod tests {
 
     #[test]
     fn parse_sources() {
-        let gh = Source::parse("mario/skills").unwrap();
-        assert_eq!(gh.label(), "mario/skills");
-        assert_eq!(gh.base_url().unwrap().as_str(), "https://raw.githubusercontent.com/mario/skills/main/");
-        assert_eq!(gh.home_url().as_deref(), Some("https://github.com/mario/skills"));
-        assert_eq!(gh.owner(), Some("mario"));
-        let dev = Source::parse(" mario/skills@dev ").unwrap();
-        assert_eq!(dev.label(), "mario/skills@dev");
-        assert_eq!(dev.base_url().unwrap().as_str(), "https://raw.githubusercontent.com/mario/skills/dev/");
+        // Con il trattino basso non può essere un account GitHub vero.
+        let gh = Source::parse("un_utente/skills").unwrap();
+        assert_eq!(gh.label(), "un_utente/skills");
+        assert_eq!(gh.base_url().unwrap().as_str(), "https://raw.githubusercontent.com/un_utente/skills/main/");
+        assert_eq!(gh.home_url().as_deref(), Some("https://github.com/un_utente/skills"));
+        assert_eq!(gh.owner(), Some("un_utente"));
+        let dev = Source::parse(" un_utente/skills@dev ").unwrap();
+        assert_eq!(dev.label(), "un_utente/skills@dev");
+        assert_eq!(dev.base_url().unwrap().as_str(), "https://raw.githubusercontent.com/un_utente/skills/dev/");
         assert_eq!(Source::parse("https://example.com/catalogo").unwrap().label(), "https://example.com/catalogo/");
         assert!(matches!(Source::parse("/home/me/skills").unwrap(), Source::Local(_)));
         #[cfg(windows)]
