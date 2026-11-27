@@ -1,0 +1,47 @@
+# Su GitHub stanno solo i file che servono a costruire e far funzionare l'app.
+# Il numero tra parentesi dice perché una voce è qui:
+#   (2) lo ricrea un comando: build, cache, dipendenze, file dell'editor;
+#   (3) descrive una macchina, non il progetto: percorsi locali, segreti, chiavi di firma.
+
+# (2) Dipendenze, build e file generati
+node_modules
+dist
+target
+src-tauri/gen/schemas
+*.log
+
+# (2) File del sistema e dell'editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# (3) Segreti e variabili d'ambiente della macchina
+.env
+.env.*
+
+# (3) Autorizzazioni locali di Claude Code
+.claude/settings.local.json
+
+# (3) Chiavi, certificati e file di firma (Android, Windows, aggiornamenti), ovunque:
+# stanno solo sulla macchina che firma
+*.jks
+*.keystore
+keystore.properties
+key.properties
+*.pfx
+*.p12
+*.pem
+*.key
+# (2) Pacchetti Android costruiti, anche se copiati fuori da build/
+*.apk
+*.aab
+
+# (3) Progetto Android: si versiona (serve alla build Android, e lì andranno le sue
+# modifiche, come i permessi per le notifiche), tranne i file della macchina (sopra le
+# chiavi; qui il percorso dell'SDK) e quelli generati al suo interno.
+src-tauri/gen/android/**/local.properties
+# (2) generati dalla build Android
+src-tauri/gen/android/**/.gradle/
+src-tauri/gen/android/**/build/
+src-tauri/gen/android/**/.idea/

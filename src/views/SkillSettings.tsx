@@ -1,0 +1,285 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import Icon from "../components/Icon";
+import SkillIcon from "../components/SkillIcon";
+import { SKILL_SETTINGS_COLLECTION, type Backend, type Installed, type SettingSpec, type SettingValues } from "../lib/types";
+
+type Props = { skill: Installed; backend: Backend; onBack: () => void };
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const asNumber = (text: string) => Number(text.trim().replace(",", "."));
+const shown = (value: unknown) => (typeof value === "number" ? String(value).replace(".", ",") : typeof value === "string" ? value : "");
+
+type DraftProps = {
+  id: string;
+  value: unknown;
+  /** Cambia quando la pagina ha accolto ciò che è stato scritto in questo campo: la bozza torna al valore salvato. */
+  revision: number;
+  numeric: boolean;
+  describedBy?: string;
+  invalid: boolean;
+  onSave: (text: string) => void;
+};
+
+/** Un campo che si salva quando lo si lascia o si preme Invio, non a ogni tasto. */
+function Draft({ id, value, revision, numeric, describedBy, invalid, onSave }: DraftProps) {
+  const [draft, setDraft] = useState(shown(value));
+  // Vero da quando l'utente scrive a quando ciò che ha scritto parte per essere salvato.
+  // Si salva solo ciò che ha scritto lui: Invio e poi l'uscita dal campo sono una scrittura
+  // sola, e un campo mai toccato non riscrive nulla.
+  const dirty = useRef(false);
+  useEffect(() => {
+    // Il campo segue il valore salvato, ma ciò che l'utente sta scrivendo non si sovrascrive.
+    if (!dirty.current) setDraft(shown(value));
+  }, [value, revision]);
+  const commit = () => {
+    if (!dirty.current) return;
+    dirty.current = false;
+    onSave(draft);
+  };
+  return (
+    <input
+      id={id}
+      value={draft}
+      inputMode={numeric ? "decimal" : undefined}
+      maxLength={numeric ? 24 : 200}
+      autoComplete="off"
+      spellCheck={false}
+      aria-describedby={describedBy}
+      aria-invalid={invalid || undefined}
+      onChange={(e) => {
+        dirty.current = true;
+        setDraft(e.target.value);
+      }}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === "Enter" && commit()}
+    />
+  );
+}
+
+/**
+ * Le impostazioni che una skill ha dichiarato nel manifest. Qui non gira codice della
+ * skill: le voci le disegna l'app, e ogni testo che arriva dalla skill (etichette, scelte,
+ * elementi di un elenco) finisce in un nodo di testo, mai in HTML. I valori passano dal
+ * backend, che li controlla sul manifest approvato all'installazione.
+ */
+export default function SkillSettings({ skill, backend, onBack }: Props) {
+  const specs = skill.manifest.settings ?? [];
+  const [values, setValues] = useState<SettingValues | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
+  // Per ogni voce, quante volte la pagina ha accolto ciò che vi è stato scritto (vedi `Draft`).
+  const [revisions, setRevisions] = useState<ReadonlyMap<string, number>>(new Map());
+  const [pending, setPending] = useState(0);
+  const title = useRef<HTMLHeadingElement>(null);
+  // Letture e scritture vanno al backend una alla volta, nell'ordine in cui sono nate: ogni
+  // risposta porta tutti i valori, e così l'ultima applicata è sempre la più recente.
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const alive = useRef(true);
+  const inOrder = useCallback((work: () => Promise<void>) => {
+    setPending((n) => n + 1);
+    queue.current = queue.current.then(work).finally(() => alive.current && setPending((n) => n - 1));
+    return queue.current;
+  }, []);
+
+  const setError = (id: string, text: string) =>
+    setErrors((prev) => {
+      const next = new Map(prev);
+      if (text) next.set(id, text);
+      else next.delete(id);
+      return next;
+    });
+
+  const load = useCallback(
+    () =>
+      inOrder(async () => {
+        try {
+          const all = (await backend.skillCall(skill.id, "settings.get", {})) as SettingValues;
+          if (!alive.current) return;
+          setValues(all);
+          setLoadError("");
+        } catch (e) {
+          if (alive.current) setLoadError(message(e));
+        }
+      }),
+    [backend, skill.id, inOrder],
+  );
+
+  useEffect(() => {
+    alive.current = true;
+    load();
+    title.current?.focus();
+    // Una modifica fatta altrove (dalla skill, domani da un altro dispositivo) si rilegge.
+    const stop = backend.onStoreChanged((c) => {
+      if (c.ns === `skill:${skill.id}` && c.collection === SKILL_SETTINGS_COLLECTION) load();
+    });
+    return () => {
+      // Le risposte che arrivano dopo l'uscita dalla pagina non toccano più lo stato.
+      alive.current = false;
+      stop();
+    };
+  }, [backend, skill.id, load]);
+
+  /** La voce è a posto: via l'eventuale errore, e il suo campo torna a mostrare il valore salvato. */
+  const settled = (id: string) => {
+    setError(id, "");
+    setRevisions((prev) => new Map(prev).set(id, (prev.get(id) ?? 0) + 1));
+  };
+
+  const save = (id: string, value: unknown) =>
+    inOrder(async () => {
+      try {
+        const all = (await backend.skillCall(skill.id, "settings.set", { id, value })) as SettingValues;
+        if (!alive.current) return;
+        setValues(all);
+        settled(id);
+      } catch (e) {
+        if (!alive.current) return;
+        // Il backend nomina la voce con il suo id: qui il messaggio sta già sotto la voce.
+        const text = message(e).replace(`Impostazione «${id}»: `, "");
+        setError(id, text.charAt(0).toUpperCase() + text.slice(1));
+      }
+    });
+
+  const saveNumber = (id: string, text: string) => {
+    const n = asNumber(text);
+    if (text.trim() === "" || !Number.isFinite(n)) setError(id, "Scrivi un numero, per esempio 5,99.");
+    else save(id, n);
+  };
+
+  const range = (s: SettingSpec) =>
+    s.min !== undefined && s.max !== undefined
+      ? `Da ${shown(s.min)} a ${shown(s.max)}.`
+      : s.min !== undefined
+        ? `Almeno ${shown(s.min)}.`
+        : s.max !== undefined
+          ? `Al massimo ${shown(s.max)}.`
+          : "";
+
+  const control = (s: SettingSpec, value: unknown) => {
+    const id = `setting-${s.id}`;
+    const invalid = errors.has(s.id);
+    const errorId = invalid ? `${id}-errore` : undefined;
+    switch (s.type) {
+      case "boolean":
+        return (
+          <label className="check">
+            <input type="checkbox" checked={value === true} aria-describedby={errorId} onChange={(e) => save(s.id, e.target.checked)} />
+            {s.label}
+          </label>
+        );
+      case "number": {
+        const help = range(s);
+        const described = [help && `${id}-aiuto`, errorId].filter(Boolean).join(" ") || undefined;
+        return (
+          <>
+            <label htmlFor={id}>{s.label}</label>
+            {help && (
+              <p className="help" id={`${id}-aiuto`}>
+                {help}
+              </p>
+            )}
+            <div className="row">
+              <Draft id={id} value={value} revision={revisions.get(s.id) ?? 0} numeric describedBy={described} invalid={invalid} onSave={(text) => saveNumber(s.id, text)} />
+            </div>
+          </>
+        );
+      }
+      case "text":
+        return (
+          <>
+            <label htmlFor={id}>{s.label}</label>
+            <div className="row">
+              <Draft id={id} value={value} revision={revisions.get(s.id) ?? 0} numeric={false} describedBy={errorId} invalid={invalid} onSave={(text) => save(s.id, text)} />
+            </div>
+          </>
+        );
+      case "choice":
+        return (
+          <>
+            <label htmlFor={id}>{s.label}</label>
+            <select id={id} value={typeof value === "string" ? value : ""} aria-describedby={errorId} onChange={(e) => save(s.id, e.target.value)}>
+              {(s.options ?? []).map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </>
+        );
+      case "list": {
+        const items = Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+        const remove = async (index: number) => {
+          await save(
+            s.id,
+            items.filter((_, other) => other !== index),
+          );
+          // Il bottone premuto non c'è più: il fuoco va al titolo dell'elenco, non si perde.
+          document.getElementById(id)?.focus();
+        };
+        return (
+          <>
+            <h2 id={id} tabIndex={-1}>
+              {s.label}
+            </h2>
+            {items.length > 0 ? (
+              <ul className="repos" aria-labelledby={id}>
+                {items.map((item, i) => (
+                  <li key={`${i}:${item}`}>
+                    <div>{item}</div>
+                    {/* Si scrive l'elenco intero: finché un salvataggio è in corso non se ne avvia un altro. */}
+                    <button type="button" className="btn btn-quiet" disabled={pending > 0} onClick={() => remove(i)} aria-label={`Togli ${item}`}>
+                      Togli
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="help">Nessun elemento.</p>
+            )}
+          </>
+        );
+      }
+      default:
+        // Un tipo che questa versione dell'app non conosce: lo dice, senza provare a disegnarlo.
+        return <p className="help">{s.label}: questa voce richiede una versione più recente dell'app.</p>;
+    }
+  };
+
+  return (
+    <section className="page settings" aria-busy={values === null && !loadError}>
+      <header className="settings-head">
+        <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
+          <Icon name="back" />
+        </button>
+        <SkillIcon src={skill.icon} name={skill.name} size={44} />
+        <h1 ref={title} tabIndex={-1}>
+          {skill.name}
+        </h1>
+      </header>
+
+      {/* Le voci qui sotto le ha scritte la skill: l'app dice di chi sono, con parole sue. */}
+      <p className="help settings-origin">
+        Queste voci le ha definite la skill, non l'app. Ciò che scrivi qui lo legge la skill: non metterci password.
+        {skill.source?.label ? ` La skill arriva da ${skill.source.label}.` : ""}
+      </p>
+
+      {loadError && (
+        <p className="notice is-error" role="alert">
+          Le impostazioni non si leggono. {loadError}
+        </p>
+      )}
+
+      {values &&
+        specs.map((s) => (
+          <div className="field setting" key={s.id}>
+            {control(s, values[s.id])}
+            {errors.has(s.id) && (
+              <p className="notice is-error" role="alert" id={`setting-${s.id}-errore`}>
+                {errors.get(s.id)}
+              </p>
+            )}
+          </div>
+        ))}
+    </section>
+  );
+}

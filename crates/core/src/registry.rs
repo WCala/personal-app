@@ -1,0 +1,441 @@
+//! Il catalogo delle skill: un `index.json` più i file di ogni skill.
+//!
+//! La sorgente può essere un repository GitHub (letto da raw.githubusercontent.com)
+//! oppure una cartella locale, utile per sviluppare una skill senza pubblicarla.
+
+use crate::error::{Error, Result};
+use crate::manifest::{is_safe_path, is_valid_id, Manifest};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use url::Url;
+
+pub const SCHEMA: u32 = 1;
+const MAX_INDEX: usize = 2 * 1024 * 1024;
+const MAX_README: usize = 512 * 1024;
+const MAX_ICON: usize = 96 * 1024;
+pub const MAX_FILE: usize = 20 * 1024 * 1024;
+pub const MAX_TOTAL: u64 = 60 * 1024 * 1024;
+pub const MAX_FILES: usize = 500;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    GitHub { owner: String, repo: String, branch: String },
+    Http(Url),
+    Local(PathBuf),
+}
+
+impl Source {
+    /// Accetta `proprietario/repo`, `proprietario/repo@ramo`, un URL https che punta
+    /// alla radice del catalogo, oppure il percorso assoluto di una cartella.
+    pub fn parse(raw: &str) -> Result<Source> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(Error::invalid("Nessun repository configurato"));
+        }
+        if s.starts_with("https://") || s.starts_with("http://") {
+            let mut url = Url::parse(s).map_err(|_| Error::invalid("URL del repository non valido"))?;
+            let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+            if url.scheme() != "https" && !local {
+                return Err(Error::invalid("Il repository deve usare https"));
+            }
+            if !url.path().ends_with('/') {
+                url.set_path(&format!("{}/", url.path()));
+            }
+            url.set_query(None);
+            url.set_fragment(None);
+            return Ok(Source::Http(url));
+        }
+        let path_like = s.starts_with('/') || s.starts_with('~') || s.starts_with('.') || s.contains('\\')
+            || s.as_bytes().get(1) == Some(&b':');
+        if !path_like {
+            let (repo, branch) = s.split_once('@').unwrap_or((s, "main"));
+            let ok = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
+            if let Some((owner, name)) = repo.split_once('/') {
+                let branch_ok = !branch.is_empty() && !branch.contains("..")
+                    && branch.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'));
+                if ok(owner) && ok(name) && branch_ok {
+                    return Ok(Source::GitHub { owner: owner.into(), repo: name.into(), branch: branch.into() });
+                }
+            }
+            return Err(Error::invalid(
+                "Repository non valido: usa «proprietario/repo», un URL https o un percorso assoluto",
+            ));
+        }
+        let path = PathBuf::from(s);
+        if !path.is_absolute() {
+            return Err(Error::invalid("Il percorso della cartella deve essere assoluto"));
+        }
+        Ok(Source::Local(path))
+    }
+
+    /// Il nome con cui il repository compare nell'app: è anche ciò che identifica
+    /// la provenienza di una skill installata.
+    pub fn label(&self) -> String {
+        match self {
+            Source::GitHub { owner, repo, branch } if branch == "main" => format!("{owner}/{repo}"),
+            Source::GitHub { owner, repo, branch } => format!("{owner}/{repo}@{branch}"),
+            Source::Http(u) => u.to_string(),
+            Source::Local(p) => p.display().to_string(),
+        }
+    }
+
+    /// Da dove si scaricano i file (vuoto per una cartella locale).
+    pub fn base_url(&self) -> Option<Url> {
+        match self {
+            Source::GitHub { owner, repo, branch } => {
+                Url::parse(&format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/")).ok()
+            }
+            Source::Http(u) => Some(u.clone()),
+            Source::Local(_) => None,
+        }
+    }
+
+    /// La pagina del repository, da aprire nel browser.
+    pub fn home_url(&self) -> Option<String> {
+        match self {
+            Source::GitHub { owner, repo, .. } => Some(format!("https://github.com/{owner}/{repo}")),
+            _ => None,
+        }
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        match self {
+            Source::GitHub { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexEntry {
+    #[serde(flatten)]
+    pub manifest: Manifest,
+    #[serde(default)]
+    pub files: Vec<FileEntry>,
+}
+
+impl IndexEntry {
+    pub fn validate(&self) -> Result<()> {
+        self.manifest.validate()?;
+        let id = &self.manifest.id;
+        let bad = |m: &str| Err(Error::Invalid(format!("Skill «{id}»: {m}")));
+        if self.files.is_empty() || self.files.len() > MAX_FILES {
+            return bad("elenco dei file mancante o troppo lungo");
+        }
+        let mut total = 0u64;
+        let mut seen = std::collections::HashSet::new();
+        for f in &self.files {
+            if !is_safe_path(&f.path) {
+                return bad("percorso di un file non valido");
+            }
+            if !seen.insert(f.path.to_ascii_lowercase()) {
+                return bad("file duplicato nell'elenco");
+            }
+            if f.sha256.len() != 64 || !f.sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return bad("impronta sha256 non valida");
+            }
+            if f.size as usize > MAX_FILE {
+                return bad("un file supera i 20 MB");
+            }
+            total += f.size;
+        }
+        if total > MAX_TOTAL {
+            return bad("la skill supera i 60 MB");
+        }
+        let has = |p: &str| self.files.iter().any(|f| f.path == p);
+        if !has(&self.manifest.entry) {
+            return bad("il file `entry` non è nell'elenco");
+        }
+        if let Some(icon) = &self.manifest.icon {
+            if !has(icon) {
+                return bad("l'icona non è nell'elenco dei file");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Index {
+    /// Nome del catalogo e di chi lo cura, se il repository li dichiara.
+    pub name: Option<String>,
+    pub maintainer: Option<String>,
+    pub generated_at: String,
+    pub skills: Vec<IndexEntry>,
+    /// Voci scartate perché non valide, con il motivo.
+    pub skipped: Vec<String>,
+}
+
+impl Index {
+    pub fn parse(bytes: &[u8]) -> Result<Index> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            schema: u32,
+            #[serde(default)]
+            generated_at: String,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            maintainer: Option<String>,
+            #[serde(default)]
+            skills: Vec<serde_json::Value>,
+        }
+        let raw: Raw = serde_json::from_slice(bytes)
+            .map_err(|e| Error::Invalid(format!("index.json non leggibile: {e}")))?;
+        if raw.schema != SCHEMA {
+            return Err(Error::Invalid(format!(
+                "Il catalogo usa lo schema {} ma questa versione dell'app conosce lo schema {SCHEMA}",
+                raw.schema
+            )));
+        }
+        let short = |v: Option<String>| {
+            v.map(|s| s.trim().chars().filter(|c| !c.is_control()).take(80).collect::<String>())
+                .filter(|s| !s.is_empty())
+        };
+        let mut index = Index {
+            name: short(raw.name),
+            maintainer: short(raw.maintainer),
+            generated_at: raw.generated_at,
+            ..Default::default()
+        };
+        let mut ids = std::collections::HashSet::new();
+        // Una voce sbagliata non deve nascondere tutte le altre.
+        for value in raw.skills {
+            let label = value.get("id").and_then(|v| v.as_str()).unwrap_or("?").to_string();
+            match serde_json::from_value::<IndexEntry>(value).map_err(Error::from).and_then(|e| e.validate().map(|_| e)) {
+                Ok(entry) if ids.insert(entry.manifest.id.clone()) => index.skills.push(entry),
+                Ok(_) => index.skipped.push(format!("{label}: id duplicato")),
+                Err(e) => index.skipped.push(format!("{label}: {e}")),
+            }
+        }
+        Ok(index)
+    }
+
+    pub fn find(&self, id: &str) -> Option<&IndexEntry> {
+        self.skills.iter().find(|s| s.manifest.id == id)
+    }
+}
+
+struct Cached {
+    etag: Option<String>,
+    index: Arc<Index>,
+}
+
+pub struct Fetched {
+    pub index: Arc<Index>,
+    /// `true` se il catalogo è diverso da quello visto l'ultima volta.
+    pub changed: bool,
+}
+
+pub struct Registry {
+    source: Source,
+    client: reqwest::Client,
+    cache: Mutex<Option<Cached>>,
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Registry {
+    pub fn new(source: Source) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(40))
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(concat!("Personal/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self { source, client, cache: Mutex::new(None) })
+    }
+
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    pub fn cached(&self) -> Option<Arc<Index>> {
+        self.cache.lock().unwrap().as_ref().map(|c| c.index.clone())
+    }
+
+    /// Scarica il catalogo. Con GitHub usa l'ETag: se non è cambiato non riscarica nulla.
+    pub async fn index(&self) -> Result<Fetched> {
+        let (prev_etag, prev_index) = {
+            let c = self.cache.lock().unwrap();
+            (c.as_ref().and_then(|c| c.etag.clone()), c.as_ref().map(|c| c.index.clone()))
+        };
+        let (bytes, etag) = match (&self.source, self.source.base_url()) {
+            (Source::Local(dir), _) => {
+                let bytes = std::fs::read(dir.join("index.json")).map_err(|_| {
+                    Error::NotFound(format!("index.json in {}", dir.display()))
+                })?;
+                let etag = sha256_hex(&bytes);
+                (bytes, Some(etag))
+            }
+            (_, None) => return Err(Error::invalid("Repository non valido")),
+            (_, Some(base)) => {
+                let url = base.join("index.json").map_err(|_| Error::invalid("URL non valido"))?;
+                let mut req = self.client.get(url);
+                if let Some(tag) = &prev_etag {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+                }
+                let resp = req.send().await?;
+                if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                    if let Some(index) = prev_index {
+                        return Ok(Fetched { index, changed: false });
+                    }
+                }
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Err(Error::NotFound("index.json nel repository (controlla nome e ramo)".into()));
+                }
+                if !resp.status().is_success() {
+                    return Err(Error::Network(format!("il repository ha risposto {}", resp.status().as_u16())));
+                }
+                let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
+                (read_capped(resp, MAX_INDEX).await?, etag)
+            }
+        };
+        if let (Some(a), Some(b), Some(index)) = (&etag, &prev_etag, &prev_index) {
+            if a == b {
+                return Ok(Fetched { index: index.clone(), changed: false });
+            }
+        }
+        let index = Arc::new(Index::parse(&bytes)?);
+        *self.cache.lock().unwrap() = Some(Cached { etag, index: index.clone() });
+        Ok(Fetched { index, changed: true })
+    }
+
+    /// Un file della skill, così com'è nel catalogo.
+    pub async fn file(&self, id: &str, path: &str, max: usize) -> Result<Vec<u8>> {
+        if !is_valid_id(id) || !is_safe_path(path) {
+            return Err(Error::invalid("Percorso non valido"));
+        }
+        match (&self.source, self.source.base_url()) {
+            (Source::Local(dir), _) => {
+                let p = dir.join("skills").join(id).join(path);
+                let meta = std::fs::metadata(&p).map_err(|_| Error::NotFound(format!("{id}/{path}")))?;
+                if meta.len() as usize > max {
+                    return Err(Error::invalid(format!("{path}: file troppo grande")));
+                }
+                Ok(std::fs::read(p)?)
+            }
+            (_, None) => Err(Error::invalid("Repository non valido")),
+            (_, Some(base)) => {
+                let url = base
+                    .join(&format!("skills/{id}/{path}"))
+                    .map_err(|_| Error::invalid("URL non valido"))?;
+                let resp = self.client.get(url).send().await?;
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Err(Error::NotFound(format!("{id}/{path}")));
+                }
+                if !resp.status().is_success() {
+                    return Err(Error::Network(format!("{path}: risposta {}", resp.status().as_u16())));
+                }
+                read_capped(resp, max).await
+            }
+        }
+    }
+
+    pub async fn readme(&self, id: &str) -> Result<String> {
+        match self.file(id, "README.md", MAX_README).await {
+            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(Error::NotFound(_)) => Ok(String::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// L'icona come `data:` URI, pronta per un `<img>`.
+    pub async fn icon_data_uri(&self, entry: &IndexEntry) -> Result<Option<String>> {
+        let Some(icon) = &entry.manifest.icon else { return Ok(None) };
+        let mime = match icon.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref() {
+            Some("svg") => "image/svg+xml",
+            Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            _ => return Ok(None),
+        };
+        let bytes = self.file(&entry.manifest.id, icon, MAX_ICON).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(Some(format!("data:{mime};base64,{b64}")))
+    }
+
+    /// Indirizzo di base per i percorsi relativi del README (immagini, link).
+    pub fn base_url(&self, id: &str) -> Option<String> {
+        self.source.base_url()?.join(&format!("skills/{id}/")).ok().map(|u| u.to_string())
+    }
+}
+
+async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len() + chunk.len() > max {
+            return Err(Error::Network("risposta troppo grande".into()));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sources() {
+        let gh = Source::parse("mario/skills").unwrap();
+        assert_eq!(gh.label(), "mario/skills");
+        assert_eq!(gh.base_url().unwrap().as_str(), "https://raw.githubusercontent.com/mario/skills/main/");
+        assert_eq!(gh.home_url().as_deref(), Some("https://github.com/mario/skills"));
+        assert_eq!(gh.owner(), Some("mario"));
+        let dev = Source::parse(" mario/skills@dev ").unwrap();
+        assert_eq!(dev.label(), "mario/skills@dev");
+        assert_eq!(dev.base_url().unwrap().as_str(), "https://raw.githubusercontent.com/mario/skills/dev/");
+        assert_eq!(Source::parse("https://example.com/catalogo").unwrap().label(), "https://example.com/catalogo/");
+        assert!(matches!(Source::parse("/home/me/skills").unwrap(), Source::Local(_)));
+        #[cfg(windows)]
+        assert!(matches!(Source::parse("C:\\skills").unwrap(), Source::Local(_)));
+        for bad in ["", "http://example.com/x", "solo-nome", "a/b/c", "a/b@../x", "./relativo"] {
+            assert!(Source::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Source::parse("http://localhost:8080/cat").is_ok());
+    }
+
+    #[test]
+    fn index_keeps_valid_entries_and_reports_the_rest() {
+        let sha = "a".repeat(64);
+        let json = serde_json::json!({
+            "schema": 1, "generatedAt": "2026-11-26T18:00:00Z",
+            "skills": [
+                {"id": "buona", "name": "Buona", "version": "1.0.0",
+                 "files": [{"path": "index.html", "sha256": sha, "size": 10}]},
+                {"id": "senza-entry", "name": "X", "version": "1.0.0",
+                 "files": [{"path": "altro.html", "sha256": sha, "size": 10}]},
+                {"id": "fuga", "name": "X", "version": "1.0.0",
+                 "files": [{"path": "index.html", "sha256": sha, "size": 10},
+                           {"path": "../../etc/passwd", "sha256": sha, "size": 10}]},
+                {"id": "buona", "name": "Doppione", "version": "2.0.0",
+                 "files": [{"path": "index.html", "sha256": sha, "size": 10}]},
+                {"id": "permesso", "name": "X", "version": "1.0.0", "permissions": ["shell"],
+                 "files": [{"path": "index.html", "sha256": sha, "size": 10}]}
+            ]
+        });
+        let index = Index::parse(json.to_string().as_bytes()).unwrap();
+        assert_eq!(index.skills.len(), 1);
+        assert_eq!(index.skills[0].manifest.name, "Buona");
+        assert_eq!(index.skipped.len(), 4);
+    }
+
+    #[test]
+    fn unknown_schema_is_an_error() {
+        assert!(Index::parse(br#"{"schema": 2, "skills": []}"#).is_err());
+    }
+}

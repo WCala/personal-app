@@ -1,0 +1,392 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { renderReadme } from "../lib/markdown";
+import { describePermissions, describePlatforms, formatSize } from "../lib/permissions";
+import type { Backend, Catalog, CatalogSkill, Installed } from "../lib/types";
+import Confirm from "./Confirm";
+import Icon from "./Icon";
+import SkillIcon from "./SkillIcon";
+
+const REFRESH_MS = 30_000;
+
+type Props = {
+  backend: Backend;
+  installed: Installed[];
+  origin: { x: number; y: number };
+  initialSkill?: string | null;
+  onInstall: (id: string, onProgress: (done: number, total: number) => void, allowOriginChange?: boolean) => Promise<void>;
+  onOpenSkill: (id: string) => void;
+  onOpenSettings: () => void;
+  onClose: () => void;
+};
+
+/** L'elenco delle skill del repository. Compare allargandosi dal centro dell'anello. */
+export default function SkillMenu(props: Props) {
+  const { backend, installed, origin, onClose } = props;
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState("");
+  const [detail, setDetail] = useState<string | null>(props.initialSkill ?? null);
+  const [closing, setClosing] = useState(false);
+  const [icons, setIcons] = useState<Record<string, string | null>>({});
+  const asked = useRef(new Set<string>());
+  const panel = useRef<HTMLDivElement>(null);
+
+  const load = useCallback(
+    async (quiet: boolean) => {
+      if (!quiet) setLoading(true);
+      try {
+        const next = await backend.catalog();
+        setCatalog((prev) => (prev && !next.changed ? prev : next));
+        setError("");
+      } catch (e) {
+        // Durante un aggiornamento in sottofondo teniamo l'elenco che c'è già.
+        if (!quiet) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [backend],
+  );
+
+  // Il catalogo si ricarica da solo finché il menù è aperto.
+  useEffect(() => {
+    load(false);
+    const timer = setInterval(() => {
+      if (!document.hidden) load(true);
+    }, REFRESH_MS);
+    const onVisible = () => !document.hidden && load(true);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [load]);
+
+  useEffect(() => {
+    for (const s of catalog?.skills ?? []) {
+      const key = `${s.id}@${s.version}`;
+      if (asked.current.has(key)) continue;
+      asked.current.add(key);
+      backend
+        .catalogIcon(s.id)
+        .then((src) => setIcons((m) => ({ ...m, [s.id]: src })))
+        .catch(() => {});
+    }
+  }, [catalog, backend]);
+
+  const close = useCallback(() => {
+    setClosing(true);
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    setTimeout(onClose, reduce ? 0 : 300);
+  }, [onClose]);
+
+  useEffect(() => {
+    panel.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector("dialog[open]")) return;
+      if (detail) setDetail(null);
+      else close();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detail, close]);
+
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const all = catalog?.skills ?? [];
+    return q ? all.filter((s) => (s.name + " " + s.description).toLowerCase().includes(q)) : all;
+  }, [catalog, query]);
+
+  const selected = detail ? catalog?.skills.find((s) => s.id === detail) : undefined;
+
+  return (
+    <div
+      ref={panel}
+      className={"menu" + (closing ? " is-closing" : "")}
+      style={{ "--ox": `${origin.x}px`, "--oy": `${origin.y}px` } as React.CSSProperties}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Skill disponibili"
+      tabIndex={-1}
+    >
+      <header className="menu-bar">
+        {detail ? (
+          <button type="button" className="icon-btn" onClick={() => setDetail(null)} aria-label="Torna all'elenco">
+            <Icon name="back" />
+          </button>
+        ) : (
+          <span className="menu-spacer" />
+        )}
+        <h1>{selected ? selected.name : "Skill disponibili"}</h1>
+        <button type="button" className="icon-btn" onClick={close} aria-label="Chiudi">
+          <Icon name="close" />
+        </button>
+      </header>
+
+      {detail && selected ? (
+        <SkillDetail
+          key={selected.id}
+          skill={selected}
+          icon={icons[selected.id]}
+          current={installed.find((i) => i.id === selected.id)}
+          backend={backend}
+          onInstall={props.onInstall}
+          onOpenSkill={props.onOpenSkill}
+        />
+      ) : (
+        <div className="menu-body">
+          <div className="menu-tools">
+            <label className="search">
+              <Icon name="search" size={18} />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Cerca una skill"
+                aria-label="Cerca una skill"
+              />
+            </label>
+            <button type="button" className="btn btn-quiet" onClick={() => load(false)} disabled={loading}>
+              <Icon name="refresh" size={18} /> Aggiorna
+            </button>
+          </div>
+
+          {error ? (
+            <div className="empty">
+              <h2>Il catalogo non si carica</h2>
+              <p>{error}</p>
+              <div className="row">
+                <button type="button" className="btn btn-primary" onClick={() => load(false)}>
+                  Riprova
+                </button>
+                <button type="button" className="btn" onClick={props.onOpenSettings}>
+                  Apri le Impostazioni
+                </button>
+              </div>
+            </div>
+          ) : !catalog ? (
+            <p className="hint" role="status">Carico le skill dal repository…</p>
+          ) : visible.length === 0 ? (
+            <div className="empty">
+              <h2>{query ? "Nessuna skill con questo nome" : "Nessuna skill da mostrare"}</h2>
+              <p>{query ? "Prova con un'altra parola." : "Quando un repository pubblica una skill, compare qui."}</p>
+            </div>
+          ) : (
+            <ul className="tiles">
+              {visible.map((s, i) => {
+                const mine = installed.find((x) => x.id === s.id);
+                return (
+                  <li key={s.id} style={{ "--i": Math.min(i, 12) } as React.CSSProperties}>
+                    <button type="button" className="tile" onClick={() => setDetail(s.id)}>
+                      <SkillIcon src={icons[s.id]} name={s.name} filled={!!mine} />
+                      <strong>{s.name}</strong>
+                      <span className="tile-text">{s.description}</span>
+                      <span className="tile-from">{s.creator ? `di ${s.creator}` : s.source.label}</span>
+                      {s.originChanged ? (
+                        <span className="tag">Da un altro repository</span>
+                      ) : mine ? (
+                        <span className="tag is-on">
+                          <Icon name="check" size={14} />
+                          {mine.version !== s.version ? "Aggiornamento disponibile" : "Installata"}
+                        </span>
+                      ) : !s.supported ? (
+                        <span className="tag">Non disponibile qui</span>
+                      ) : null}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {catalog && (
+            <div className="menu-source">
+              <p>
+                {catalog.sources.length === 1 ? "Dal repository " : "Dai repository "}
+                {catalog.sources.filter((x) => x.ok).map((x) => x.label).join(", ") || "(nessuno raggiungibile)"}
+              </p>
+              {catalog.sources.filter((x) => !x.ok).map((x) => (
+                <p key={x.label} className="notice is-error">
+                  {x.label} non si carica. {x.error}
+                </p>
+              ))}
+              {catalog.notes.length > 0 && (
+                <details>
+                  <summary>
+                    {catalog.notes.length === 1 ? "1 skill ignorata" : `${catalog.notes.length} skill ignorate`}
+                  </summary>
+                  <ul>
+                    {catalog.notes.map((n) => (
+                      <li key={n}>{n}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type DetailProps = {
+  skill: CatalogSkill;
+  icon: string | null | undefined;
+  current: Installed | undefined;
+  backend: Backend;
+  onInstall: Props["onInstall"];
+  onOpenSkill: (id: string) => void;
+};
+
+function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: DetailProps) {
+  const [readme, setReadme] = useState<string | null>(null);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [error, setError] = useState("");
+  const [asking, setAsking] = useState(false);
+  const asks = describePermissions(skill);
+
+  useEffect(() => {
+    let alive = true;
+    backend
+      .catalogDetail(skill.id)
+      .then((d) => alive && setReadme(d.readme ? renderReadme(d.readme, d.baseUrl) : ""))
+      .catch(() => alive && setReadme(""));
+    return () => {
+      alive = false;
+    };
+  }, [backend, skill.id, skill.version]);
+
+  // Una skill con lo stesso id ma di un altro repository non è un aggiornamento di quella installata.
+  const ready = current?.present && current.version === skill.version && !skill.originChanged;
+  const isUpdate = !!current?.present && current.version !== skill.version && !skill.originChanged;
+
+  const install = async () => {
+    setAsking(false);
+    setError("");
+    setProgress({ done: 0, total: 1 });
+    try {
+      // La conferma mostrata prima del download copre anche il cambio di repository.
+      await onInstall(skill.id, (done, total) => setProgress({ done, total }), !!skill.originChanged);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setProgress(null);
+    }
+  };
+
+  // I link del README si aprono nel browser di sistema, mai dentro l'app.
+  const onReadmeClick = (e: React.MouseEvent) => {
+    const a = (e.target as HTMLElement).closest("a");
+    if (!a) return;
+    e.preventDefault();
+    const href = a.getAttribute("href");
+    if (href) backend.openExternal(href).catch(() => {});
+  };
+
+  return (
+    <div className="menu-body detail">
+      <div className="detail-head">
+        <SkillIcon src={icon} name={skill.name} size={96} filled={!!ready} />
+        <div className="detail-title">
+          <h2>{skill.name}</h2>
+          <p>{skill.description}</p>
+          <p className="meta">
+            {skill.creator ? `Di ${skill.creator}. ` : ""}Versione {skill.version}, {formatSize(skill.size)}
+            {skill.kind === "connector" && ", connettore"}
+          </p>
+        </div>
+        <div className="detail-action">
+          {progress ? (
+            <button type="button" className="btn btn-primary" disabled>
+              Scarico… {progress.done}/{progress.total}
+            </button>
+          ) : ready ? (
+            <button type="button" className="btn btn-primary" onClick={() => onOpenSkill(skill.id)}>
+              Apri
+            </button>
+          ) : !skill.supported ? (
+            <button type="button" className="btn" disabled>
+              Non disponibile su questo dispositivo
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => (asks.length || skill.originChanged ? setAsking(true) : install())}
+            >
+              <Icon name="download" size={18} /> {isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica"}
+            </button>
+          )}
+          {progress && (
+            <progress value={progress.done} max={progress.total} aria-label="Avanzamento del download" />
+          )}
+        </div>
+      </div>
+
+      {error && <p className="notice is-error" role="alert">Download non riuscito. {error}</p>}
+
+      <div className="detail-cols">
+        <article className="prose" onClick={onReadmeClick}>
+          {readme === null ? (
+            <p className="hint">Carico la descrizione…</p>
+          ) : readme ? (
+            <div dangerouslySetInnerHTML={{ __html: readme }} />
+          ) : (
+            <p className="hint">Questa skill non ha ancora una descrizione.</p>
+          )}
+        </article>
+        <aside className="facts">
+          <h3>Cosa può fare</h3>
+          <ul>
+            <li>Salvare i propri dati nell'app</li>
+            {asks.map((a) => (
+              <li key={a}>{a}</li>
+            ))}
+          </ul>
+          <h3>Dove funziona</h3>
+          <p>{describePlatforms(skill)}</p>
+          <h3>Creata da</h3>
+          <p>{skill.creator ?? "Non indicato"}</p>
+          <h3>Provenienza</h3>
+          <p>
+            {skill.source.home ? (
+              <a href={skill.source.home} onClick={onReadmeClick}>
+                {skill.source.label}
+              </a>
+            ) : (
+              skill.source.label
+            )}
+          </p>
+        </aside>
+      </div>
+
+      {asking && (
+        <Confirm
+          title={asks.length ? `${skill.name} chiede di:` : `Scaricare ${skill.name} da un altro repository?`}
+          confirmLabel={asks.length ? "Consenti e scarica" : "Scarica"}
+          onConfirm={install}
+          onCancel={() => setAsking(false)}
+        >
+          {asks.length > 0 && (
+            <>
+              <ul className="asks">
+                {asks.map((a) => (
+                  <li key={a}>{a}</li>
+                ))}
+              </ul>
+              <p>L'app blocca tutto ciò che non è in questo elenco.</p>
+            </>
+          )}
+          {skill.originChanged && (
+            <p className="notice">
+              Avevi già usato una skill con questo nome interno, arrivata da {skill.originChanged}. Questa arriva da{" "}
+              {skill.source.label} e potrà leggere i dati salvati dall'altra. Continua solo se ti fidi di questo repository.
+            </p>
+          )}
+        </Confirm>
+      )}
+    </div>
+  );
+}

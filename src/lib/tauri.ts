@@ -1,0 +1,72 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { AppInfo, Backend, Catalog, Installed, StoreChange } from "./types";
+
+// La chiave di sessione viene consegnata una sola volta per caricamento della pagina,
+// prima che esista qualsiasi riquadro di skill (vedi src-tauri/src/session.rs).
+// Con l'aggiornamento a caldo di Vite il modulo può essere rieseguito: la conserviamo.
+async function claim(): Promise<string> {
+  const kept = import.meta.hot?.data.token as string | undefined;
+  if (kept) return kept;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      const token = await invoke<string>("session_claim");
+      if (import.meta.hot) import.meta.hot.data.token = token;
+      return token;
+    } catch (e) {
+      lastError = e;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  throw lastError;
+}
+
+const session = claim();
+
+async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  try {
+    return await invoke<T>(cmd, { token: await session, ...args });
+  } catch (e) {
+    throw new Error(typeof e === "string" ? e : (e as Error)?.message ?? "Operazione non riuscita");
+  }
+}
+
+export const backend: Backend = {
+  info: () => call<AppInfo>("app_info"),
+  getDoc: (scope, collection, id) => call("doc_get", { scope, collection, id }),
+  putDoc: (scope, collection, id, data) => call("doc_put", { scope, collection, id, data }),
+  catalog: () => call<Catalog>("catalog_list"),
+  catalogDetail: (id) => call("catalog_detail", { id }),
+  catalogIcon: (id) => call("catalog_icon", { id }),
+  installed: () => call<Installed[]>("installed_list"),
+
+  async install(id, onProgress, allowOriginChange = false) {
+    const stop = await listen<{ id: string; done: number; total: number }>("install-progress", (e) => {
+      if (e.payload.id === id) onProgress(e.payload.done, e.payload.total);
+    });
+    try {
+      return await call<Installed>("skill_install", { id, allowOriginChange });
+    } finally {
+      stop();
+    }
+  },
+
+  uninstall: (id, deleteData) => call("skill_uninstall", { id, deleteData }),
+  skillCall: (skillId, method, params) => call("skill_call", { skillId, method, params }),
+  skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,
+  openExternal: (url) => call("open_external", { url }),
+
+  onStoreChanged(cb) {
+    let stop: (() => void) | undefined;
+    let cancelled = false;
+    listen<StoreChange>("store-changed", (e) => cb(e.payload)).then((un) => {
+      if (cancelled) un();
+      else stop = un;
+    });
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
+  },
+};

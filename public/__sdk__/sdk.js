@@ -1,0 +1,176 @@
+/*!
+ * SDK delle skill — Personal
+ *
+ * Una skill è una pagina web che gira in un riquadro isolato dentro l'app.
+ * Non ha accesso diretto a rete, file o memoria del browser: chiede tutto
+ * all'app attraverso `window.personal`, e l'app controlla i permessi
+ * dichiarati nel manifest.
+ *
+ *   <script src="/__sdk__/sdk.js"></script>
+ *   <script>
+ *     const ctx = await personal.ready();
+ *     const note = personal.storage.collection("note");
+ *     await note.add({ testo: "ciao" });
+ *   </script>
+ */
+(function () {
+  "use strict";
+  if (window.personal) return;
+
+  var PROTOCOL = 1;
+  var nextId = 1;
+  var pending = new Map();
+  var listeners = { theme: new Set(), storage: new Set() };
+  var context = null;
+
+  function post(message) {
+    // Il riquadro ha un'origine opaca e l'app cambia origine da una piattaforma
+    // all'altra: "*" è l'unico destinatario possibile. Chi riceve verifica la sorgente.
+    window.parent.postMessage(message, "*");
+  }
+
+  function call(method, params) {
+    return new Promise(function (resolve, reject) {
+      var id = nextId++;
+      pending.set(id, { resolve: resolve, reject: reject });
+      post({ gp: PROTOCOL, id: id, method: method, params: params || {} });
+    });
+  }
+
+  function applyTheme(theme) {
+    if (!theme) return;
+    var root = document.documentElement;
+    root.style.setProperty("--gp-accent", theme.accent);
+    root.style.setProperty("--gp-accent-ink", theme.accentInk);
+  }
+
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    var msg = event.data;
+    if (!msg || msg.gp !== PROTOCOL) return;
+
+    if (typeof msg.id === "number") {
+      var entry = pending.get(msg.id);
+      if (!entry) return;
+      pending.delete(msg.id);
+      if (msg.ok) entry.resolve(msg.result);
+      else entry.reject(new Error(msg.error || "Richiesta non riuscita"));
+      return;
+    }
+    if (msg.event === "theme") {
+      if (context) context.theme = msg.data;
+      applyTheme(msg.data);
+      listeners.theme.forEach(function (cb) { cb(msg.data); });
+    } else if (msg.event === "storage") {
+      listeners.storage.forEach(function (cb) { cb(msg.data); });
+    }
+  });
+
+  function subscribe(set, cb) {
+    set.add(cb);
+    return function () { set.delete(cb); };
+  }
+
+  // Id ordinabili nel tempo: elencando una raccolta i documenti escono in ordine di creazione.
+  function newId() {
+    var time = Date.now().toString(36).padStart(9, "0");
+    var rand = Array.from(crypto.getRandomValues(new Uint8Array(6)), function (b) {
+      return (b % 36).toString(36);
+    }).join("");
+    return time + "-" + rand;
+  }
+
+  var ready = null;
+
+  window.personal = {
+    /** Da chiamare una volta all'avvio. Restituisce { skill, theme, platform, locale }. */
+    ready: function () {
+      if (!ready) {
+        ready = call("app.ready").then(function (ctx) {
+          context = ctx;
+          applyTheme(ctx.theme);
+          return ctx;
+        });
+      }
+      return ready;
+    },
+
+    get context() { return context; },
+
+    /** Archivio privato della skill. I documenti si sincronizzano tra i dispositivi dell'utente. */
+    storage: {
+      collection: function (name) {
+        return {
+          get: function (id) {
+            return call("storage.get", { collection: name, id: id });
+          },
+          put: function (id, data) {
+            return call("storage.put", { collection: name, id: id, data: data });
+          },
+          add: function (data) {
+            return call("storage.put", { collection: name, id: newId(), data: data });
+          },
+          delete: function (id) {
+            return call("storage.delete", { collection: name, id: id });
+          },
+          /** options: { prefix, limit }. Restituisce [{ id, data, updated }] in ordine di id. */
+          list: function (options) {
+            var o = options || {};
+            return call("storage.list", { collection: name, prefix: o.prefix, limit: o.limit });
+          },
+          /** Avvisa quando un documento della raccolta cambia, anche da un altro dispositivo. */
+          onChange: function (cb) {
+            return subscribe(listeners.storage, function (change) {
+              if (change.collection === name) cb(change);
+            });
+          },
+        };
+      },
+    },
+
+    /** Rete: solo https e solo verso gli host elencati in `net.allow` nel manifest. */
+    net: {
+      fetch: function (url, options) {
+        var o = options || {};
+        return call("net.fetch", { url: String(url), method: o.method, headers: o.headers, body: o.body })
+          .then(function (r) {
+            return {
+              status: r.status,
+              ok: r.status >= 200 && r.status < 300,
+              url: r.url,
+              headers: r.headers,
+              text: function () { return Promise.resolve(r.body); },
+              json: function () { return Promise.resolve().then(function () { return JSON.parse(r.body); }); },
+            };
+          });
+      },
+    },
+
+    app: {
+      /** Il colore scelto dall'utente è disponibile anche in CSS come var(--gp-accent). */
+      onThemeChange: function (cb) { return subscribe(listeners.theme, cb); },
+      /**
+       * Apre un indirizzo nel browser del dispositivo. Serve il permesso `net`, e valgono
+       * le stesse regole di `net.fetch`: solo https, solo verso gli host in `net.allow`.
+       */
+      openExternal: function (url) { return call("app.openExternal", { url: String(url) }); },
+      /**
+       * Il paese dell'utente, come codice di due lettere ("IT"): quello scelto nelle
+       * Impostazioni dell'app, altrimenti quello del dispositivo. Non serve nessun permesso.
+       * Se cambia mentre la skill è aperta, l'app ricarica la skill.
+       */
+      paese: function () { return call("app.paese"); },
+    },
+
+    /**
+     * Le impostazioni dichiarate nel manifest (`settings`). L'utente le vede e le cambia
+     * nelle Impostazioni dell'app; la skill le legge e, se serve, le cambia da qui.
+     */
+    settings: {
+      /** Tutti i valori: { id: valore }. Per le voci mai toccate vale il predefinito del manifest. */
+      get: function () { return call("settings.get"); },
+      /** Cambia una voce. L'app rifiuta le voci non dichiarate e i valori fuori dai limiti. */
+      set: function (id, value) { return call("settings.set", { id: String(id), value: value }); },
+    },
+  };
+})();

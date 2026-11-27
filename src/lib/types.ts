@@ -1,0 +1,116 @@
+/** Una voce di `settings` nel manifest: l'app la disegna e ne custodisce il valore. */
+export type SettingSpec = {
+  id: string;
+  type: "boolean" | "number" | "text" | "choice" | "list";
+  label: string;
+  default: unknown;
+  min?: number;
+  max?: number;
+  options?: { value: string; label: string }[];
+};
+
+export type SettingValues = Record<string, unknown>;
+
+/** La raccolta, nel namespace di ogni skill, in cui l'app tiene i valori delle sue impostazioni. Lo stesso nome è in `crates/core/src/store.rs`. */
+export const SKILL_SETTINGS_COLLECTION = "_impostazioni";
+
+export type Manifest = {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string | null;
+  kind: "skill" | "connector";
+  entry: string;
+  icon?: string | null;
+  permissions: string[];
+  net?: { allow: string[] };
+  platforms: string[];
+  requires?: string[];
+  provides?: { id: string; description: string }[];
+  settings?: SettingSpec[];
+};
+
+/** Il repository da cui arriva una skill. `home` è la sua pagina web, se ne ha una. */
+export type SourceRef = { label: string; home: string | null };
+
+export type CatalogSkill = Manifest & {
+  supported: boolean;
+  size: number;
+  source: SourceRef;
+  /** Chi ha creato la skill: lo dichiara lei, altrimenti chi cura il repository. */
+  creator: string | null;
+  /** La skill ha già dei dati, salvati quando arrivava da quest'altro repository. */
+  originChanged: string | null;
+};
+
+export type SourceStatus = SourceRef & { ok: boolean; error?: string; name?: string | null; count: number };
+
+export type Catalog = {
+  skills: CatalogSkill[];
+  /** Voci scartate, con il motivo. */
+  notes: string[];
+  sources: SourceStatus[];
+  changed: boolean;
+};
+
+export type Installed = {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  kind: "skill" | "connector";
+  icon: string | null;
+  manifest: Manifest;
+  installedAt: string;
+  source?: SourceRef | null;
+  creator?: string | null;
+  /** I file sono su questo dispositivo (l'elenco delle skill, in futuro, arriva anche dagli altri). */
+  present: boolean;
+};
+
+export type AppInfo = {
+  platform: string;
+  version: string;
+  deviceId: string;
+  /** Il paese ricavato dalla lingua del sistema, se la lingua lo dice. */
+  deviceCountry: string | null;
+  skillBase: string;
+  /** Il repository è fissato dalla variabile PERSONAL_REGISTRY. */
+  registryLocked: boolean;
+};
+
+/** `country`: il paese scelto dall'utente; `null` = quello del dispositivo. */
+export type Settings = { accent: string; registries: string[]; country: string | null };
+
+/** Il catalogo proposto finché l'utente non sceglie i suoi repository. Lo stesso valore è in `src-tauri/src/state.rs`. */
+export const DEFAULT_REGISTRY = "WCala/personal-skills";
+
+export type HairStyle = "caschetto" | "corti" | "chignon" | "ricci" | "nessuno";
+export type Accessory = "nessuno" | "occhiali" | "cappellino" | "cuffie";
+
+export type AvatarConfig = {
+  skin: string;
+  hair: string;
+  hairStyle: HairStyle;
+  top: string;
+  accessory: Accessory;
+};
+
+export type StoreChange = { ns: string; collection: string; id: string };
+
+export interface Backend {
+  info(): Promise<AppInfo>;
+  getDoc<T>(scope: "app" | "local", collection: string, id: string): Promise<T | null>;
+  putDoc(scope: "app" | "local", collection: string, id: string, data: unknown): Promise<void>;
+  catalog(): Promise<Catalog>;
+  catalogDetail(id: string): Promise<{ readme: string; baseUrl: string | null }>;
+  catalogIcon(id: string): Promise<string | null>;
+  installed(): Promise<Installed[]>;
+  install(id: string, onProgress: (done: number, total: number) => void, allowOriginChange?: boolean): Promise<Installed>;
+  uninstall(id: string, deleteData: boolean): Promise<void>;
+  skillCall(skillId: string, method: string, params: unknown): Promise<unknown>;
+  skillUrl(skill: Installed, info: AppInfo): string;
+  openExternal(url: string): Promise<void>;
+  onStoreChanged(cb: (change: StoreChange) => void): () => void;
+}

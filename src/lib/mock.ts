@@ -1,0 +1,203 @@
+// Backend finto per l'anteprima nel browser (`npm run dev` senza Tauri).
+// Legge il catalogo da /demo-registry (la prima cartella di PERSONAL_REGISTRY, oppure un
+// catalogo vuoto: vedi vite.config.ts) e tiene i dati in localStorage. Serve a lavorare
+// sull'interfaccia; i controlli veri (impronte dei file, permessi, isolamento) stanno nel
+// backend Rust.
+
+import { SKILL_SETTINGS_COLLECTION, type AppInfo, type Backend, type Catalog, type CatalogSkill, type Installed, type SourceRef, type StoreChange } from "./types";
+import { countryInUse, isCountryCode } from "./countries";
+import { allowedUrl } from "./permissions";
+
+const REGISTRY = "/demo-registry";
+const SOURCE: SourceRef = { label: "anteprima", home: null };
+const key = (ns: string, collection: string, id: string) => `gp:${ns}/${collection}/${id}`;
+const listeners = new Set<(c: StoreChange) => void>();
+
+/** Il paese scritto nella lingua del browser (`it-IT` → `IT`), come fa il backend con quella del sistema. */
+function deviceCountry(): string | null {
+  try {
+    const region = new Intl.Locale(navigator.language).region;
+    return isCountryCode(region) ? region : null;
+  } catch {
+    return null;
+  }
+}
+
+function read<T>(ns: string, collection: string, id: string): T | null {
+  const raw = localStorage.getItem(key(ns, collection, id));
+  return raw ? (JSON.parse(raw) as { data: T }).data : null;
+}
+
+function write(ns: string, collection: string, id: string, data: unknown) {
+  const updated = Date.now().toString(16).padStart(12, "0") + "-0000-browser";
+  localStorage.setItem(key(ns, collection, id), JSON.stringify({ data, updated }));
+  listeners.forEach((cb) => cb({ ns, collection, id }));
+  return { id, data, updated };
+}
+
+function remove(ns: string, collection: string, id: string) {
+  const k = key(ns, collection, id);
+  const existed = localStorage.getItem(k) !== null;
+  localStorage.removeItem(k);
+  if (existed) listeners.forEach((cb) => cb({ ns, collection, id }));
+  return existed;
+}
+
+function list(ns: string, collection: string, prefix = "") {
+  const start = `gp:${ns}/${collection}/`;
+  return Object.keys(localStorage)
+    .filter((k) => k.startsWith(start + prefix))
+    .sort()
+    .map((k) => ({ id: k.slice(start.length), ...JSON.parse(localStorage.getItem(k)!) }));
+}
+
+let cached: { skills: (CatalogSkill & { files?: unknown[] })[] } | null = null;
+
+async function fetchCatalog(): Promise<Catalog> {
+  const res = await fetch(`${REGISTRY}/index.json`, { cache: "no-cache" });
+  if (!res.ok) throw new Error("Non trovato: index.json nel repository");
+  const index = await res.json();
+  const before = JSON.stringify(cached?.skills ?? null);
+  cached = {
+    skills: index.skills.map((s: CatalogSkill & { files: { size: number }[] }) => ({
+      ...s,
+      permissions: s.permissions ?? [],
+      platforms: s.platforms ?? [],
+      supported: true,
+      size: s.files.reduce((n, f) => n + f.size, 0),
+      source: SOURCE,
+      creator: s.author ?? index.maintainer ?? null,
+      originChanged: null,
+    })),
+  };
+  return {
+    skills: cached.skills,
+    notes: [],
+    sources: [{ ...SOURCE, ok: true, name: index.name ?? null, count: cached.skills.length }],
+    changed: before !== JSON.stringify(cached.skills),
+  };
+}
+
+const iconUrl = (s: { id: string; icon?: string | null }) => (s.icon ? `${REGISTRY}/skills/${s.id}/${s.icon}` : null);
+
+export const backend: Backend = {
+  info: async (): Promise<AppInfo> => ({
+    platform: "browser",
+    version: "0.1.0",
+    deviceId: "anteprima",
+    deviceCountry: deviceCountry(),
+    skillBase: `${REGISTRY}/skills/`,
+    registryLocked: true,
+  }),
+  getDoc: async <T,>(scope: string, collection: string, id: string) => read<T>(scope, collection, id),
+  putDoc: async (scope, collection, id, data) => void write(scope, collection, id, data),
+  catalog: fetchCatalog,
+
+  async catalogDetail(id) {
+    const res = await fetch(`${REGISTRY}/skills/${id}/README.md`, { cache: "no-cache" });
+    return { readme: res.ok ? await res.text() : "", baseUrl: `${location.origin}${REGISTRY}/skills/${id}/` };
+  },
+
+  async catalogIcon(id) {
+    const skill = (cached ?? (await fetchCatalog(), cached!)).skills.find((s) => s.id === id);
+    return skill ? iconUrl(skill) : null;
+  },
+
+  installed: async () => list("app", "installed").map((d) => ({ ...(d.data as Installed), present: true })),
+
+  async install(id, onProgress) {
+    await fetchCatalog();
+    const skill = cached!.skills.find((s) => s.id === id);
+    if (!skill) throw new Error(`Non trovato: la skill «${id}» non è più nel catalogo`);
+    const total = skill.files?.length ?? 1;
+    for (let done = 0; done <= total; done++) {
+      onProgress(done, total);
+      await new Promise((r) => setTimeout(r, 90));
+    }
+    const { files: _files, supported: _s, size: _z, source, creator, originChanged: _o, ...manifest } = skill;
+    const record: Installed = {
+      id,
+      name: skill.name,
+      version: skill.version,
+      description: skill.description,
+      kind: skill.kind ?? "skill",
+      icon: iconUrl(skill),
+      manifest,
+      installedAt: String(Math.floor(Date.now() / 1000)),
+      source,
+      creator,
+      present: true,
+    };
+    write("app", "installed", id, record);
+    return record;
+  },
+
+  async uninstall(id, deleteData) {
+    remove("app", "installed", id);
+    if (deleteData) {
+      Object.keys(localStorage)
+        .filter((k) => k.startsWith(`gp:skill:${id}/`))
+        .forEach((k) => localStorage.removeItem(k));
+    }
+  },
+
+  async skillCall(skillId, method, params) {
+    const ns = `skill:${skillId}`;
+    const p = params as { collection: string; id?: string; data?: unknown; prefix?: string; limit?: number };
+    const installed = read<Installed>("app", "installed", skillId);
+    if (!installed) throw new Error(`Non trovato: la skill «${skillId}» non è installata`);
+    // I valori salvati sopra i predefiniti del manifest. I controlli veri (tipo, limiti)
+    // li fa il backend Rust: nell'anteprima si salva ciò che arriva.
+    const settingValues = () => ({
+      ...Object.fromEntries((installed.manifest.settings ?? []).map((s) => [s.id, s.default])),
+      ...(read<Record<string, unknown>>(ns, SKILL_SETTINGS_COLLECTION, "main") ?? {}),
+    });
+    if ((method === "storage.put" || method === "storage.delete") && p.collection.startsWith("_")) {
+      throw new Error("Permesso mancante: le raccolte che iniziano con «_» sono riservate all'app");
+    }
+    switch (method) {
+      case "app.paese":
+        return countryInUse(read<{ country?: string | null }>("app", "settings", "main")?.country, deviceCountry());
+      case "settings.get":
+        return settingValues();
+      case "settings.set": {
+        const { id, value } = params as { id: string; value: unknown };
+        if (!(installed.manifest.settings ?? []).some((s) => s.id === id)) throw new Error(`La skill non ha dichiarato l'impostazione «${id}»`);
+        return write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...settingValues(), [id]: value }).data;
+      }
+      case "storage.get": {
+        const raw = localStorage.getItem(key(ns, p.collection, p.id!));
+        return raw ? { id: p.id, ...JSON.parse(raw) } : null;
+      }
+      case "storage.put":
+        return write(ns, p.collection, p.id!, p.data);
+      case "storage.delete":
+        return remove(ns, p.collection, p.id!);
+      case "storage.list":
+        return list(ns, p.collection, p.prefix).slice(0, p.limit ?? 5000);
+      case "net.fetch":
+      case "app.openExternal": {
+        const req = params as { url: string; method?: string; headers?: Record<string, string>; body?: string };
+        const url = allowedUrl(installed.manifest, req.url);
+        if (!url) throw new Error("Permesso mancante: l'indirizzo non è tra quelli che la skill può raggiungere");
+        if (method === "app.openExternal") {
+          window.open(url, "_blank", "noopener,noreferrer");
+          return null;
+        }
+        // Nel browser vale il CORS del sito: nell'app la richiesta parte dal backend e non ha questo limite.
+        const res = await fetch(url, { method: req.method, headers: req.headers, body: req.body });
+        return { status: res.status, url: res.url, headers: {}, body: await res.text() };
+      }
+      default:
+        throw new Error(`Funzione sconosciuta: ${method}`);
+    }
+  },
+
+  skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,
+  openExternal: async (url) => void window.open(url, "_blank", "noopener,noreferrer"),
+
+  onStoreChanged(cb) {
+    listeners.add(cb);
+    return () => listeners.delete(cb);
+  },
+};

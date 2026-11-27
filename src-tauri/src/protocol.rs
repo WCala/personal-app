@@ -1,0 +1,124 @@
+//! Protocollo `skill://`: serve i file delle skill installate ai loro riquadri.
+//!
+//! Ogni risposta porta una Content-Security-Policy costruita dal manifest: la skill
+//! può caricare solo i propri file e le immagini degli host che ha dichiarato. Non
+//! può aprire connessioni di rete da sé: passa da `personal.net.fetch`.
+
+use crate::state::AppState;
+use personal_core::manifest::Manifest;
+use http::{header, Response, StatusCode};
+use tauri::{Manager, Runtime, UriSchemeContext};
+
+pub const SCHEME: &str = "skill";
+const SDK_JS: &str = include_str!("../../public/__sdk__/sdk.js");
+
+fn mime(path: &str) -> &'static str {
+    match path.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("wasm") => "application/wasm",
+        Some("txt" | "md") => "text/plain; charset=utf-8",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg") => "audio/ogg",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn csp_for(manifest: &Manifest) -> String {
+    // 'self' più le due forme dell'indirizzo: skill://localhost (Linux, macOS)
+    // e http://skill.localhost (Windows, Android).
+    let own = "'self' skill: http://skill.localhost";
+    let remote: String = if manifest.has_permission("net") {
+        manifest.net.allow.iter().map(|h| format!(" https://{h}")).collect()
+    } else {
+        String::new()
+    };
+    format!(
+        "default-src 'none'; \
+         script-src {own} 'unsafe-inline' 'wasm-unsafe-eval'; \
+         style-src {own} 'unsafe-inline'; \
+         img-src {own} data: blob:{remote}; \
+         media-src {own} data: blob:{remote}; \
+         font-src {own} data:; \
+         connect-src {own}; \
+         worker-src {own} blob:; \
+         frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    )
+}
+
+fn respond(status: StatusCode, content_type: &str, csp: Option<&str>, body: Vec<u8>) -> Response<Vec<u8>> {
+    let mut b = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "no-cache");
+    if let Some(csp) = csp {
+        b = b.header(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    b.body(body).expect("risposta valida")
+}
+
+fn not_found() -> Response<Vec<u8>> {
+    respond(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", None, b"Non trovato".to_vec())
+}
+
+pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: http::Request<Vec<u8>>) -> Response<Vec<u8>> {
+    if request.method() != http::Method::GET {
+        return respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", None, Vec::new());
+    }
+    let path = request.uri().path().trim_start_matches('/');
+    if path == "__sdk__/sdk.js" {
+        return respond(StatusCode::OK, mime(path), None, SDK_JS.as_bytes().to_vec());
+    }
+    let Some((id, file)) = path.split_once('/') else { return not_found() };
+    let state = ctx.app_handle().state::<AppState>();
+    // Il manifest serve sia a sapere che la skill esiste, sia a costruire la CSP.
+    let Ok(manifest) = state.installer.manifest(id) else { return not_found() };
+    let Ok(disk) = state.installer.resolve(id, file) else { return not_found() };
+    match std::fs::read(disk) {
+        Ok(bytes) => respond(StatusCode::OK, mime(file), Some(&csp_for(&manifest)), bytes),
+        Err(_) => not_found(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(json: serde_json::Value) -> Manifest {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn csp_without_net_has_no_remote_hosts() {
+        let csp = csp_for(&manifest(serde_json::json!({"id": "note", "name": "Note", "version": "1"})));
+        assert!(!csp.contains("https://"));
+        assert!(csp.contains("frame-src 'none'"));
+        assert!(csp.contains("connect-src 'self' skill: http://skill.localhost;"));
+    }
+
+    #[test]
+    fn csp_lists_only_declared_hosts_for_images() {
+        let csp = csp_for(&manifest(serde_json::json!({
+            "id": "lista", "name": "Lista", "version": "1",
+            "permissions": ["net"], "net": {"allow": ["www.allkeyshop.com", "*.example.org"]}
+        })));
+        assert!(csp.contains("img-src 'self' skill: http://skill.localhost data: blob: https://www.allkeyshop.com https://*.example.org;"));
+        // Le connessioni dirette restano chiuse anche con il permesso di rete.
+        assert!(csp.contains("connect-src 'self' skill: http://skill.localhost;"));
+    }
+}

@@ -1,0 +1,152 @@
+use crate::limiter::OpenLimiter;
+use crate::session::Session;
+use personal_core::catalog::Merged;
+use personal_core::installer::Installer;
+use personal_core::registry::{Registry, Source};
+use personal_core::store::{Store, NS_APP};
+use personal_core::Result;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Il catalogo proposto finché l'utente non sceglie i suoi repository nelle Impostazioni.
+/// Lo stesso valore è in `src/lib/types.ts`.
+pub const DEFAULT_REGISTRY: &str = "WCala/personal-skills";
+
+/// L'elenco dei repository dalle Impostazioni salvate. Se l'utente non l'ha mai toccato
+/// vale il catalogo predefinito; un elenco svuotato apposta resta vuoto.
+fn registries_from(settings: Option<&serde_json::Value>) -> Vec<String> {
+    let text = |v: &serde_json::Value| v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let field = |name| settings.and_then(|s| s.get(name));
+    let mut list: Vec<String> = match (field("registries").and_then(|v| v.as_array()), field("registry")) {
+        (Some(items), _) => items.iter().filter_map(text).collect(),
+        // Versioni precedenti dell'app salvavano un solo repository.
+        (None, Some(one)) => text(one).into_iter().collect(),
+        (None, None) => vec![DEFAULT_REGISTRY.to_string()],
+    };
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|s| seen.insert(s.clone()));
+    list.truncate(20);
+    list
+}
+
+/// Un repository tra quelli scelti dall'utente: pronto all'uso, oppure scritto male.
+pub enum Repo {
+    Ready(Arc<Registry>),
+    Invalid { setting: String, error: String },
+}
+
+/// L'ultimo catalogo composto: serve a ritrovare da quale repository arriva una skill.
+pub struct CatalogView {
+    pub repos: Vec<Arc<Registry>>,
+    pub merged: Merged,
+    pub labels: Vec<String>,
+    /// Chi cura ciascun repository, se lo dichiara.
+    pub maintainers: Vec<Option<String>>,
+}
+
+pub struct AppState {
+    pub store: Store,
+    pub installer: Installer,
+    pub net: reqwest::Client,
+    pub session: Session,
+    /// Freno ai link che le skill chiedono di aprire nel browser.
+    pub opens: OpenLimiter,
+    /// Il paese ricavato all'avvio dalla lingua del sistema. Resta in memoria: nell'archivio
+    /// va solo la scelta dell'utente, così la sincronizzazione non lo porta su un altro dispositivo.
+    pub device_country: Option<String>,
+    /// Leggere e riscrivere le impostazioni di una skill è un'operazione sola.
+    pub settings_lock: Mutex<()>,
+    pub view: Mutex<Option<Arc<CatalogView>>>,
+    registries: Mutex<HashMap<String, Arc<Registry>>>,
+}
+
+impl AppState {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        Ok(Self {
+            store: Store::open(&data_dir.join("data.sqlite"))?,
+            installer: Installer::new(data_dir.join("skills"))?,
+            net: personal_core::net::client()?,
+            session: Session::default(),
+            opens: OpenLimiter::default(),
+            device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
+            settings_lock: Mutex::new(()),
+            view: Mutex::new(None),
+            registries: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn env_registries() -> Option<Vec<String>> {
+        let raw = std::env::var("PERSONAL_REGISTRY").ok()?;
+        let list: Vec<String> = raw.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        (!list.is_empty()).then_some(list)
+    }
+
+    /// I repository da cui leggere, in ordine: la variabile PERSONAL_REGISTRY (comoda in
+    /// sviluppo, più voci separate da `;`), altrimenti quelli scelti nelle Impostazioni.
+    pub fn registry_settings(&self) -> Result<Vec<String>> {
+        if let Some(list) = Self::env_registries() {
+            return Ok(list);
+        }
+        let doc = self.store.get(NS_APP, "settings", "main")?;
+        Ok(registries_from(doc.as_ref().map(|d| &d.data)))
+    }
+
+    /// Un `Registry` per ogni voce; quelli già creati vengono riusati (tengono l'ETag).
+    pub fn repos(&self) -> Result<Vec<Repo>> {
+        let settings = self.registry_settings()?;
+        let mut cache = self.registries.lock().unwrap();
+        cache.retain(|k, _| settings.contains(k));
+        let mut out = Vec::new();
+        for setting in settings {
+            if let Some(r) = cache.get(&setting) {
+                out.push(Repo::Ready(r.clone()));
+                continue;
+            }
+            match Source::parse(&setting).and_then(Registry::new) {
+                Ok(r) => {
+                    let r = Arc::new(r);
+                    cache.insert(setting, r.clone());
+                    out.push(Repo::Ready(r));
+                }
+                Err(e) => out.push(Repo::Invalid { setting, error: e.to_string() }),
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn senza_impostazioni_vale_il_catalogo_predefinito() {
+        assert_eq!(registries_from(None), vec![DEFAULT_REGISTRY]);
+        // Impostazioni salvate per altro (il colore), elenco mai toccato.
+        assert_eq!(registries_from(Some(&json!({ "accent": "#123456" }))), vec![DEFAULT_REGISTRY]);
+    }
+
+    #[test]
+    fn l_elenco_scelto_dall_utente_vince_anche_se_vuoto() {
+        assert_eq!(registries_from(Some(&json!({ "registries": [] }))), Vec::<String>::new());
+        assert_eq!(
+            registries_from(Some(&json!({ "registries": [" a/b ", "", "c/d", "a/b", 7] }))),
+            vec!["a/b", "c/d"]
+        );
+    }
+
+    #[test]
+    fn il_vecchio_campo_registry_vale_ancora() {
+        assert_eq!(registries_from(Some(&json!({ "registry": "a/b" }))), vec!["a/b"]);
+        assert_eq!(registries_from(Some(&json!({ "registry": "" }))), Vec::<String>::new());
+    }
+
+    #[test]
+    fn al_massimo_venti_repository() {
+        let many: Vec<String> = (0..30).map(|i| format!("u/r{i}")).collect();
+        assert_eq!(registries_from(Some(&json!({ "registries": many }))).len(), 20);
+    }
+}

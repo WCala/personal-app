@@ -1,0 +1,204 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { DEFAULT_AVATAR, normalizeAvatar } from "./avatar/presets";
+import AmbientLights from "./components/AmbientLights";
+import Sidebar, { type Section } from "./components/Sidebar";
+import SkillHost from "./components/SkillHost";
+import SkillMenu from "./components/SkillMenu";
+import { backendReady } from "./lib/backend";
+import { applyAccent, DEFAULT_ACCENT, isHexColor } from "./lib/color";
+import { countryInUse, isCountryCode } from "./lib/countries";
+import { DEFAULT_REGISTRY, type AppInfo, type AvatarConfig, type Backend, type Installed, type Settings as SettingsData } from "./lib/types";
+import Home from "./views/Home";
+import Profile from "./views/Profile";
+import Settings from "./views/Settings";
+
+type View = { name: Section } | { name: "skill"; id: string };
+type MenuState = { origin: { x: number; y: number }; skill?: string } | null;
+type Loaded = { backend: Backend; info: AppInfo };
+
+const normalizeSettings = (raw: unknown): SettingsData => {
+  const r = (raw ?? {}) as Partial<SettingsData> & { registry?: unknown };
+  // Le prime versioni salvavano un solo repository, nel campo `registry`. Elenco mai
+  // toccato: il catalogo predefinito (stessa regola di `registries_from` nel backend).
+  const list = Array.isArray(r.registries)
+    ? r.registries
+    : typeof r.registry === "string"
+      ? [r.registry]
+      : [DEFAULT_REGISTRY];
+  const registries = [...new Set(list.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))];
+  // Il paese salvato può arrivare da un altro dispositivo: vale solo se è un codice di due lettere.
+  return { accent: isHexColor(r.accent) ? r.accent : DEFAULT_ACCENT, registries, country: isCountryCode(r.country) ? r.country : null };
+};
+
+export default function App() {
+  const [app, setApp] = useState<Loaded | null>(null);
+  const [bootError, setBootError] = useState("");
+  const [settings, setSettings] = useState<SettingsData>(normalizeSettings(null));
+  const [avatar, setAvatar] = useState<AvatarConfig>(DEFAULT_AVATAR);
+  const [installed, setInstalled] = useState<Installed[]>([]);
+  const [view, setView] = useState<View>({ name: "home" });
+  const [menu, setMenu] = useState<MenuState>(null);
+  const ring = useRef<HTMLButtonElement>(null);
+  const saveTimer = useRef<number>(0);
+
+  const boot = useCallback(async () => {
+    setBootError("");
+    try {
+      const backend = await backendReady;
+      const [info, s, p, list] = await Promise.all([
+        backend.info(),
+        backend.getDoc("app", "settings", "main"),
+        backend.getDoc("app", "profile", "main"),
+        backend.installed(),
+      ]);
+      const loaded = normalizeSettings(s);
+      applyAccent(loaded.accent);
+      setSettings(loaded);
+      setAvatar(normalizeAvatar((p as { avatar?: unknown } | null)?.avatar));
+      setInstalled(list);
+      setApp({ backend, info });
+    } catch (e) {
+      setBootError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    boot();
+  }, [boot]);
+
+  // Quando l'archivio cambia (oggi da qui, domani anche da un altro dispositivo)
+  // l'interfaccia rilegge ciò che mostra.
+  useEffect(() => {
+    if (!app) return;
+    return app.backend.onStoreChanged(async (c) => {
+      if (c.ns !== "app") return;
+      if (c.collection === "installed") setInstalled(await app.backend.installed());
+      if (c.collection === "settings") {
+        const next = normalizeSettings(await app.backend.getDoc("app", "settings", "main"));
+        setSettings((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : (applyAccent(next.accent), next)));
+      }
+      if (c.collection === "profile") {
+        const doc = await app.backend.getDoc<{ avatar?: unknown }>("app", "profile", "main");
+        const next = normalizeAvatar(doc?.avatar);
+        setAvatar((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+      }
+    });
+  }, [app]);
+
+  const changeSettings = useCallback(
+    async (patch: Partial<SettingsData>) => {
+      const next = { ...settings, ...patch };
+      setSettings(next);
+      applyAccent(next.accent);
+      // Senza una scelta il paese non si salva: ogni dispositivo usa il suo.
+      const { country, ...rest } = next;
+      try {
+        await app!.backend.putDoc("app", "settings", "main", country ? next : rest);
+      } catch (e) {
+        // Non salvato: l'interfaccia torna a ciò che c'è nell'archivio, che è ciò che vedono le skill.
+        const saved = normalizeSettings(await app!.backend.getDoc("app", "settings", "main").catch(() => null));
+        setSettings(saved);
+        applyAccent(saved.accent);
+        throw e;
+      }
+    },
+    [app, settings],
+  );
+
+  const changeAvatar = useCallback(
+    (next: AvatarConfig) => {
+      setAvatar(next);
+      window.clearTimeout(saveTimer.current);
+      saveTimer.current = window.setTimeout(() => app!.backend.putDoc("app", "profile", "main", { avatar: next }), 250);
+    },
+    [app],
+  );
+
+  const install = useCallback(
+    async (id: string, onProgress: (done: number, total: number) => void, allowOriginChange = false) => {
+      await app!.backend.install(id, onProgress, allowOriginChange);
+      setInstalled(await app!.backend.installed());
+    },
+    [app],
+  );
+
+  const closeMenu = useCallback(() => {
+    setMenu(null);
+    ring.current?.focus();
+  }, []);
+
+  if (bootError) {
+    return (
+      <main className="boot">
+        <h1>L'app non si è avviata</h1>
+        <p>{bootError}</p>
+        <button type="button" className="btn btn-primary" onClick={boot}>
+          Riprova
+        </button>
+      </main>
+    );
+  }
+  if (!app) return <main className="boot" aria-busy="true" />;
+
+  const { backend, info } = app;
+  const skill = view.name === "skill" ? installed.find((s) => s.id === view.id) : undefined;
+  const centre = () => ({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
+
+  return (
+    <div className="app">
+      <Sidebar current={view.name === "skill" ? null : view.name} onSelect={(name) => setView({ name })} />
+      <main className={"main" + (skill ? " is-skill" : "")}>
+        {!skill && <AmbientLights />}
+        {skill ? (
+          <SkillHost
+            // Il paese entra nella chiave: se cambia mentre la skill è aperta, il riquadro riparte.
+            key={`${skill.id}:${countryInUse(settings.country, info.deviceCountry)}`}
+            skill={skill}
+            info={info}
+            backend={backend}
+            accent={settings.accent}
+            onBack={() => setView({ name: "home" })}
+            onDownload={() => setMenu({ origin: centre(), skill: skill.id })}
+            onUninstall={async (deleteData) => {
+              await backend.uninstall(skill.id, deleteData);
+              setInstalled(await backend.installed());
+              setView({ name: "home" });
+            }}
+          />
+        ) : view.name === "profile" ? (
+          <Profile avatar={avatar} accent={settings.accent} onChange={changeAvatar} />
+        ) : view.name === "settings" ? (
+          <Settings settings={settings} info={info} backend={backend} installed={installed} onChange={changeSettings} />
+        ) : (
+          <Home
+            avatar={avatar}
+            accent={settings.accent}
+            installed={installed}
+            ringRef={ring}
+            onOpenMenu={(origin) => setMenu({ origin })}
+            onOpenSkill={(id) => setView({ name: "skill", id })}
+          />
+        )}
+      </main>
+
+      {menu && (
+        <SkillMenu
+          backend={backend}
+          installed={installed}
+          origin={menu.origin}
+          initialSkill={menu.skill}
+          onInstall={install}
+          onOpenSkill={(id) => {
+            setMenu(null);
+            setView({ name: "skill", id });
+          }}
+          onOpenSettings={() => {
+            setMenu(null);
+            setView({ name: "settings" });
+          }}
+          onClose={closeMenu}
+        />
+      )}
+    </div>
+  );
+}

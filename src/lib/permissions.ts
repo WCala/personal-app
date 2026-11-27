@@ -1,0 +1,54 @@
+import type { Manifest } from "./types";
+
+const PLATFORM_NAMES: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "macOS", android: "Android" };
+
+/** I permessi di una skill, detti in parole semplici. Vuoto = non chiede nulla di particolare. */
+export function describePermissions(m: Manifest): string[] {
+  const out: string[] = [];
+  if (m.permissions.includes("net")) {
+    const hosts = m.net?.allow ?? [];
+    out.push(
+      hosts.length
+        ? `Collegarsi a ${hosts.join(", ")} e proporti di aprirne le pagine nel browser (ogni volta chiede conferma)`
+        : "Usare la rete (nessun sito dichiarato: non potrà collegarsi a nulla)",
+    );
+  }
+  if (m.permissions.includes("notifications")) {
+    out.push("Leggere le notifiche delle app che sceglierai");
+  }
+  return out;
+}
+
+/**
+ * L'indirizzo, se la skill può raggiungerlo: anticipa i controlli di `net::check_url` nel
+ * backend (https, nessuna credenziale o porta, host tra quelli del manifest). Serve
+ * all'interfaccia per non mostrare richieste destinate a essere rifiutate: a decidere resta
+ * il backend, e se le due regole divergono vale la sua.
+ */
+export function allowedUrl(m: Manifest, raw: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (!m.permissions.includes("net") || url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  const host = url.hostname.toLowerCase();
+  const allowed = (m.net?.allow ?? []).some((h) => {
+    const pattern = h.toLowerCase();
+    // `*.dominio.it` vale per i sottodomini: serve almeno un carattere prima del punto.
+    return pattern.startsWith("*.") ? host.length > pattern.length - 1 && host.endsWith(pattern.slice(1)) : host === pattern;
+  });
+  return allowed ? url : null;
+}
+
+export function describePlatforms(m: Manifest): string {
+  if (!m.platforms.length) return "Tutti i dispositivi";
+  return m.platforms.map((p) => PLATFORM_NAMES[p] ?? p).join(", ");
+}
+
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1).replace(".", ",")} MB`;
+}

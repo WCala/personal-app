@@ -1,0 +1,231 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import SkillIcon from "../components/SkillIcon";
+import { ACCENTS } from "../lib/color";
+import { COUNTRIES, countryInUse, countryName } from "../lib/countries";
+import type { AppInfo, Backend, Installed, Settings as SettingsData, SourceStatus } from "../lib/types";
+import SkillSettings from "./SkillSettings";
+
+type Props = {
+  settings: SettingsData;
+  info: AppInfo;
+  backend: Backend;
+  installed: Installed[];
+  onChange: (patch: Partial<SettingsData>) => Promise<void>;
+};
+
+const PLATFORMS: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "macOS", android: "Android", browser: "Anteprima nel browser" };
+
+const describe = (s: SourceStatus) =>
+  s.ok ? `${s.name ? s.name + ". " : ""}${s.count === 1 ? "1 skill" : `${s.count} skill`}` : `Non si carica. ${s.error ?? ""}`;
+
+export default function Settings({ settings, info, backend, installed, onChange }: Props) {
+  // La skill di cui si stanno guardando le impostazioni, se una è aperta.
+  const [openSkill, setOpenSkill] = useState<string | null>(null);
+  const [countryError, setCountryError] = useState("");
+  // Tornando dalle impostazioni di una skill il fuoco riprende dal suo bottone.
+  const lastSkill = useRef<string | null>(null);
+  useEffect(() => {
+    if (openSkill) lastSkill.current = openSkill;
+    else if (lastSkill.current) document.getElementById(`skill-link-${lastSkill.current}`)?.focus();
+  }, [openSkill]);
+
+  const chooseCountry = async (country: string | null) => {
+    setCountryError("");
+    try {
+      await onChange({ country });
+    } catch (err) {
+      setCountryError(`Il paese non è stato salvato. ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState<SourceStatus[] | null>(null);
+
+  // Lo stato di ogni repository: quante skill pubblica, o perché non si carica.
+  const check = useCallback(async () => {
+    try {
+      setStatus((await backend.catalog()).sources);
+    } catch {
+      setStatus([]);
+    }
+  }, [backend]);
+
+  useEffect(() => {
+    check();
+  }, [check, settings.registries]);
+
+  const add = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const value = draft.trim();
+    if (!value) return;
+    if (settings.registries.includes(value)) {
+      setError("Questo repository è già nell'elenco.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await onChange({ registries: [...settings.registries, value] });
+      setDraft("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = (value: string) => onChange({ registries: settings.registries.filter((r) => r !== value) });
+
+  // Con PERSONAL_REGISTRY (o nell'anteprima) l'elenco non viene dalle Impostazioni: mostriamo quello in uso.
+  const rows = info.registryLocked
+    ? (status ?? []).map((s) => ({ value: s.label, status: s as SourceStatus | undefined }))
+    : settings.registries.map((value, i) => ({ value, status: status?.[i] }));
+
+  // Solo le skill che dichiarano impostazioni e hanno i file qui: i controlli si fanno sul manifest installato.
+  const withSettings = installed.filter((s) => s.present && (s.manifest.settings?.length ?? 0) > 0);
+  const skill = withSettings.find((s) => s.id === openSkill);
+  if (skill) return <SkillSettings key={skill.id} skill={skill} backend={backend} onBack={() => setOpenSkill(null)} />;
+
+  return (
+    <section className="page settings">
+      <h1>Impostazioni</h1>
+
+      <fieldset className="field">
+        <legend>Colore delle luci</legend>
+        <p className="help">Vale per le luci agli angoli, l'anello e i bottoni, anche dentro le skill.</p>
+        <div className="swatches">
+          {ACCENTS.map((a) => (
+            <button
+              key={a.value}
+              type="button"
+              className="swatch is-large"
+              style={{ background: a.value }}
+              aria-label={a.name}
+              title={a.name}
+              aria-pressed={settings.accent.toLowerCase() === a.value}
+              onClick={() => onChange({ accent: a.value })}
+            />
+          ))}
+          <label className="swatch is-large is-custom" title="Un altro colore">
+            <input type="color" value={settings.accent} onChange={(e) => onChange({ accent: e.target.value })} aria-label="Un altro colore" />
+          </label>
+        </div>
+      </fieldset>
+
+      <div className="field">
+        <label htmlFor="country">Paese</label>
+        <p className="help">
+          Le skill che installi possono leggerlo, per mostrarti ciò che vale dove vivi. L'app non usa la tua posizione:
+          parte dalla lingua del dispositivo, e puoi cambiarlo qui.
+        </p>
+        <select id="country" value={settings.country ?? ""} onChange={(e) => chooseCountry(e.target.value || null)}>
+          <option value="">Quello del dispositivo ({countryName(countryInUse(null, info.deviceCountry))})</option>
+          {settings.country && !COUNTRIES.some((c) => c.code === settings.country) && (
+            <option value={settings.country}>{countryName(settings.country)}</option>
+          )}
+          {COUNTRIES.map((c) => (
+            <option key={c.code} value={c.code}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+        {countryError && (
+          <p className="notice is-error" role="alert">
+            {countryError}
+          </p>
+        )}
+      </div>
+
+      <form className="field" onSubmit={add}>
+        <label htmlFor="registry">Repository delle skill</label>
+        <p className="help">
+          L'app somma le skill di tutti i repository in elenco. Scrivi un repository GitHub come{" "}
+          <code>proprietario/repo</code> (per un ramo diverso da main, <code>proprietario/repo@ramo</code>). Aggiungi solo
+          repository di cui ti fidi: decidono quali skill ti vengono proposte.
+        </p>
+
+        {rows.length > 0 ? (
+          <ul className="repos">
+            {rows.map(({ value, status: s }) => (
+              <li key={value}>
+                <div>
+                  {value}
+                  {s && <small className={s.ok ? "" : "is-error"}>{describe(s)}</small>}
+                </div>
+                {!info.registryLocked && (
+                  <button type="button" className="btn btn-quiet" onClick={() => remove(value)} aria-label={`Togli ${value}`}>
+                    Togli
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="notice">Nessun repository: aggiungine uno per vedere le skill.</p>
+        )}
+
+        {info.registryLocked ? (
+          <p className="help">
+            {info.platform === "browser"
+              ? "Nell'anteprima nel browser il catalogo è la prima cartella indicata in PERSONAL_REGISTRY, oppure un catalogo vuoto."
+              : "L'elenco è fissato dalla variabile PERSONAL_REGISTRY con cui hai avviato l'app."}
+          </p>
+        ) : (
+          <div className="row">
+            <input
+              id="registry"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder="proprietario/repo"
+              spellCheck={false}
+              autoCapitalize="off"
+            />
+            <button type="submit" className="btn btn-primary" disabled={busy || !draft.trim()}>
+              Aggiungi
+            </button>
+          </div>
+        )}
+        {error && (
+          <p className="notice is-error" role="alert">
+            {error}
+          </p>
+        )}
+      </form>
+
+      {withSettings.length > 0 && (
+        <div className="field">
+          <h2>Impostazioni delle skill</h2>
+          <p className="help">Ogni skill può avere le sue. Le tiene l'app: qui non gira codice delle skill.</p>
+          <div className="skill-links">
+            {withSettings.map((s) => (
+              <button key={s.id} id={`skill-link-${s.id}`} type="button" className="btn" onClick={() => setOpenSkill(s.id)}>
+                <SkillIcon src={s.icon} name={s.name} size={28} />
+                {s.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="field">
+        <h2>Sincronizzazione tra dispositivi</h2>
+        <p className="help">
+          Non ancora attiva in questa versione. I dati sono già salvati in un formato pronto per essere sincronizzati.
+        </p>
+      </div>
+
+      <div className="field">
+        <h2>Questo dispositivo</h2>
+        <dl className="facts-list">
+          <dt>Sistema</dt>
+          <dd>{PLATFORMS[info.platform] ?? info.platform}</dd>
+          <dt>Versione dell'app</dt>
+          <dd>{info.version}</dd>
+          <dt>Codice del dispositivo</dt>
+          <dd>{info.deviceId}</dd>
+        </dl>
+      </div>
+    </section>
+  );
+}

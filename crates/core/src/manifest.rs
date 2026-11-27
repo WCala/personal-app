@@ -1,0 +1,275 @@
+//! Il manifest descrive una skill: chi è, cosa può fare, dove gira.
+
+use crate::error::{Error, Result};
+use crate::settings::{self, Setting};
+use serde::{Deserialize, Serialize};
+
+/// Permessi che una skill può chiedere. L'archivio privato della skill non ne richiede.
+pub const KNOWN_PERMISSIONS: &[&str] = &["net", "notifications"];
+pub const KNOWN_PLATFORMS: &[&str] = &["windows", "linux", "macos", "android"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Skill,
+    Connector,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetPolicy {
+    /// Host raggiungibili con `personal.net.fetch`. Ammesso il prefisso `*.`.
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+/// Dato che la skill mette a disposizione dei connettori, in sola lettura.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Export {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    /// Chi ha creato la skill, come vuole essere chiamato.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub kind: Kind,
+    #[serde(default = "default_entry")]
+    pub entry: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub net: NetPolicy,
+    /// Vuoto = tutte le piattaforme.
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// Solo per i connettori: le skill di cui leggono i dati.
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub provides: Vec<Export>,
+    /// Le impostazioni che l'app mostra e custodisce per la skill (vedi `settings.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<Setting>,
+}
+
+fn default_entry() -> String {
+    "index.html".into()
+}
+
+pub fn is_valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (2..=48).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && !id.ends_with('-')
+}
+
+/// Un percorso dentro la cartella della skill: relativo, senza `..`, senza caratteri strani.
+pub fn is_safe_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 200 || path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    path.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.starts_with('.')
+            && seg
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    })
+}
+
+/// Caratteri che non si vedono o che cambiano il verso della scrittura: in un testo che
+/// l'app mostra così com'è servirebbero solo a ingannare (una riga finta, un nome letto al
+/// contrario). I due «leganti» U+200C e U+200D restano ammessi: servono a emoji e ad alcune lingue.
+fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}' | '\u{3164}' | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// Vero se il testo si può mostrare così com'è: nessun carattere di controllo o nascosto.
+pub fn is_shown_as_written(s: &str) -> bool {
+    !s.chars().any(is_hidden_char)
+}
+
+/// Vero se nel testo c'è qualcosa da leggere, non solo spazi.
+pub fn has_visible_text(s: &str) -> bool {
+    s.chars().any(|c| !c.is_whitespace() && !matches!(c, '\u{200C}' | '\u{200D}'))
+}
+
+pub fn is_valid_host_pattern(p: &str) -> bool {
+    let host = p.strip_prefix("*.").unwrap_or(p);
+    !host.is_empty()
+        && host.len() <= 253
+        && host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
+        // Niente indirizzi IP: solo nomi.
+        && host.bytes().any(|c| c.is_ascii_lowercase())
+}
+
+impl Manifest {
+    pub fn validate(&self) -> Result<()> {
+        let bad = |m: String| Err(Error::Invalid(format!("Manifest di «{}»: {m}", self.id)));
+        if !is_valid_id(&self.id) {
+            return bad("id non valido (minuscole, cifre e trattini, 2–48 caratteri)".into());
+        }
+        if !has_visible_text(&self.name) || self.name.len() > 60 {
+            return bad("nome mancante o troppo lungo".into());
+        }
+        if !is_shown_as_written(&self.name) {
+            return bad("il nome contiene caratteri di controllo o nascosti".into());
+        }
+        if self.version.is_empty()
+            || self.version.len() > 32
+            || !self.version.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+        {
+            return bad("versione non valida".into());
+        }
+        if self.description.len() > 300 {
+            return bad("descrizione troppo lunga (max 300 caratteri)".into());
+        }
+        if let Some(a) = &self.author {
+            if a.trim().is_empty() || a.chars().count() > 80 || a.chars().any(|c| c.is_control()) {
+                return bad("`author` non valido (max 80 caratteri)".into());
+            }
+        }
+        if !is_safe_path(&self.entry) || !self.entry.ends_with(".html") {
+            return bad("`entry` deve essere un file .html dentro la skill".into());
+        }
+        if let Some(icon) = &self.icon {
+            if !is_safe_path(icon) {
+                return bad("percorso dell'icona non valido".into());
+            }
+        }
+        for p in &self.permissions {
+            if !KNOWN_PERMISSIONS.contains(&p.as_str()) {
+                return bad(format!("permesso sconosciuto «{p}»"));
+            }
+        }
+        for p in &self.platforms {
+            if !KNOWN_PLATFORMS.contains(&p.as_str()) {
+                return bad(format!("piattaforma sconosciuta «{p}»"));
+            }
+        }
+        for h in &self.net.allow {
+            if !is_valid_host_pattern(h) {
+                return bad(format!("host non valido in net.allow: «{h}»"));
+            }
+        }
+        if !self.net.allow.is_empty() && !self.has_permission("net") {
+            return bad("net.allow richiede il permesso «net»".into());
+        }
+        for r in &self.requires {
+            if !is_valid_id(r) {
+                return bad(format!("id non valido in requires: «{r}»"));
+            }
+        }
+        if self.kind == Kind::Skill && !self.requires.is_empty() {
+            return bad("`requires` è riservato ai connettori".into());
+        }
+        for e in &self.provides {
+            if !is_valid_id(&e.id) {
+                return bad(format!("id non valido in provides: «{}»", e.id));
+            }
+        }
+        if let Err(e) = settings::check_declarations(&self.settings) {
+            return bad(e);
+        }
+        Ok(())
+    }
+
+    pub fn has_permission(&self, p: &str) -> bool {
+        self.permissions.iter().any(|x| x == p)
+    }
+
+    pub fn supports(&self, platform: &str) -> bool {
+        self.platforms.is_empty() || self.platforms.iter().any(|p| p == platform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Manifest {
+        serde_json::from_value(serde_json::json!({
+            "id": "blocco-note", "name": "Blocco note", "version": "1.0.0"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn defaults_and_valid() {
+        let m = base();
+        assert_eq!(m.entry, "index.html");
+        assert_eq!(m.kind, Kind::Skill);
+        m.validate().unwrap();
+        assert!(m.supports("android"));
+    }
+
+    #[test]
+    fn rejects_bad_ids_and_paths() {
+        for id in ["A", "a", "-ab", "ab-", "a b", "../x", "ab/cd"] {
+            assert!(!is_valid_id(id), "{id}");
+        }
+        for p in ["../a", "/a", "a/../b", "a//b", ".git/config", "a\\b", "a/", "con fig.js"] {
+            assert!(!is_safe_path(p), "{p}");
+        }
+        assert!(is_safe_path("assets/img/logo-1.svg"));
+    }
+
+    #[test]
+    fn net_rules() {
+        let mut m = base();
+        m.net.allow = vec!["www.allkeyshop.com".into()];
+        assert!(m.validate().is_err(), "net.allow senza permesso net");
+        m.permissions = vec!["net".into()];
+        m.validate().unwrap();
+        for h in ["localhost", "10.0.0.1", "*.com.", "EXAMPLE.com", "a b.com", "*"] {
+            assert!(!is_valid_host_pattern(h), "{h}");
+        }
+        assert!(is_valid_host_pattern("*.example.com"));
+    }
+
+    #[test]
+    fn il_nome_non_puo_nascondere_caratteri() {
+        // Il nome si mostra nella pagina dell'app: niente a capo, niente testo che cambia verso o non si vede.
+        for nome in ["Riga\nfinta", "Nome\u{0000}", "Nome \u{202E}otuia", "Nome\u{2028}sotto", "\u{200B}\u{200B}"] {
+            let mut m = base();
+            m.name = nome.into();
+            assert!(m.validate().is_err(), "{nome:?}");
+        }
+        let mut m = base();
+        m.name = "Città & caffè, 2ª edizione".into();
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn unknown_permission_rejected() {
+        let mut m = base();
+        m.permissions = vec!["shell".into()];
+        assert!(m.validate().is_err());
+    }
+}

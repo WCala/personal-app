@@ -1,0 +1,638 @@
+//! I comandi che l'interfaccia può chiamare. Tutti, tranne `session_claim`,
+//! chiedono la chiave di sessione (vedi `session.rs`).
+
+use crate::state::{AppState, CatalogView, Repo};
+use personal_core::catalog;
+use personal_core::country::effective_country;
+use personal_core::manifest::Manifest;
+use personal_core::registry::{IndexEntry, Registry};
+use personal_core::net::NetRequest;
+use personal_core::settings;
+use personal_core::store::{is_reserved_collection, skill_ns, Doc, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
+use personal_core::{Error, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+pub fn platform() -> &'static str {
+    std::env::consts::OS
+}
+
+/// Avvisa l'interfaccia che un documento è cambiato. La sincronizzazione tra
+/// dispositivi userà lo stesso evento per i cambiamenti in arrivo.
+fn notify(app: &AppHandle, ns: &str, collection: &str, id: &str) {
+    let _ = app.emit("store-changed", json!({ "ns": ns, "collection": collection, "id": id }));
+}
+
+fn now_iso() -> String {
+    // Secondi dall'epoca: l'interfaccia li formatta nella lingua dell'utente.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs.to_string()
+}
+
+#[tauri::command]
+pub fn session_claim(state: State<'_, AppState>) -> Result<String> {
+    state.session.claim()
+}
+
+#[tauri::command]
+pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
+    state.session.check(&token)?;
+    let skill_base = if cfg!(any(windows, target_os = "android")) {
+        "http://skill.localhost/"
+    } else {
+        "skill://localhost/"
+    };
+    Ok(json!({
+        "platform": platform(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "deviceId": state.store.device_id(),
+        "deviceCountry": state.device_country,
+        "skillBase": skill_base,
+        "registryLocked": AppState::env_registries().is_some(),
+    }))
+}
+
+/// Raccolte dell'app che l'interfaccia può leggere e scrivere liberamente.
+/// `installed` no: cambia solo installando o disinstallando.
+fn app_scope(scope: &str, collection: &str) -> Result<&'static str> {
+    match (scope, collection) {
+        ("app", "settings" | "profile") => Ok(NS_APP),
+        ("local", "ui") => Ok(NS_LOCAL),
+        _ => Err(Error::Permission("raccolta non accessibile".into())),
+    }
+}
+
+#[tauri::command]
+pub fn doc_get(state: State<'_, AppState>, token: String, scope: String, collection: String, id: String) -> Result<Option<Value>> {
+    state.session.check(&token)?;
+    let ns = app_scope(&scope, &collection)?;
+    Ok(state.store.get(ns, &collection, &id)?.map(|d| d.data))
+}
+
+#[tauri::command]
+pub fn doc_put(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+    scope: String,
+    collection: String,
+    id: String,
+    data: Value,
+) -> Result<()> {
+    state.session.check(&token)?;
+    let ns = app_scope(&scope, &collection)?;
+    state.store.put(ns, &collection, &id, &data)?;
+    notify(&app, ns, &collection, &id);
+    Ok(())
+}
+
+/// Chi ha creato la skill: lo dichiara lei, altrimenti vale chi cura il catalogo.
+fn creator(entry: &IndexEntry, index_maintainer: Option<&str>, registry: &Registry) -> Option<String> {
+    entry
+        .manifest
+        .author
+        .clone()
+        .or_else(|| index_maintainer.map(String::from))
+        .or_else(|| registry.source().owner().map(String::from))
+}
+
+fn source_json(registry: &Registry) -> Value {
+    json!({ "label": registry.source().label(), "home": registry.source().home_url() })
+}
+
+/// Legge tutti i repository scelti e li unisce in un solo catalogo.
+/// Restituisce anche lo stato di ciascun repository: uno irraggiungibile non nasconde gli altri.
+async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>, bool)> {
+    let repos = state.repos()?;
+    if repos.is_empty() {
+        return Err(Error::invalid("Nessun repository di skill configurato: aggiungine uno nelle Impostazioni"));
+    }
+    let mut pending = Vec::new();
+    for repo in repos {
+        match repo {
+            Repo::Ready(r) => {
+                let task = r.clone();
+                pending.push((Some(r), None, Some(tauri::async_runtime::spawn(async move { task.index().await }))));
+            }
+            Repo::Invalid { setting, error } => pending.push((None, Some((setting, error)), None)),
+        }
+    }
+
+    let mut ready: Vec<Arc<Registry>> = Vec::new();
+    let mut indices = Vec::new();
+    let mut sources = Vec::new();
+    let mut maintainers = Vec::new();
+    let mut changed = false;
+    for (registry, invalid, handle) in pending {
+        if let Some((setting, error)) = invalid {
+            sources.push(json!({ "label": setting, "home": null, "ok": false, "error": error, "count": 0 }));
+            continue;
+        }
+        let (registry, handle) = (registry.unwrap(), handle.unwrap());
+        let fetched = handle.await.map_err(|e| Error::Network(e.to_string())).and_then(|r| r);
+        let mut status = source_json(&registry);
+        match fetched {
+            Ok(f) => {
+                changed |= f.changed;
+                status["ok"] = json!(true);
+                status["name"] = json!(f.index.name);
+                status["count"] = json!(f.index.skills.len());
+                maintainers.push(f.index.maintainer.clone());
+                indices.push((registry.source().label(), f.index));
+                ready.push(registry);
+            }
+            Err(e) => {
+                status["ok"] = json!(false);
+                status["error"] = json!(e.to_string());
+                status["count"] = json!(0);
+            }
+        }
+        sources.push(status);
+    }
+
+    let origins: HashMap<String, String> = state
+        .store
+        .list(NS_APP, "origins", None, None)?
+        .into_iter()
+        .filter_map(|d| Some((d.id, d.data.get("source")?.as_str()?.to_string())))
+        .collect();
+    let merged = catalog::merge(&indices, &origins);
+    let labels: Vec<String> = indices.iter().map(|(l, _)| l.clone()).collect();
+
+    let mut slot = state.view.lock().unwrap();
+    changed |= slot.as_ref().is_none_or(|v| v.labels != labels);
+    let view = Arc::new(CatalogView { repos: ready, merged, labels, maintainers });
+    *slot = Some(view.clone());
+    Ok((view, sources, changed))
+}
+
+/// La skill nel catalogo già caricato (o caricandolo ora).
+async fn find_in_catalog(state: &AppState, id: &str, fresh: bool) -> Result<(Arc<CatalogView>, usize)> {
+    let cached = if fresh { None } else { state.view.lock().unwrap().clone() };
+    let view = match cached {
+        Some(v) => v,
+        None => load_catalog(state).await?.0,
+    };
+    let pos = view
+        .merged
+        .skills
+        .iter()
+        .position(|s| s.entry.manifest.id == id)
+        .ok_or_else(|| Error::NotFound(format!("la skill «{id}» non è più nel catalogo")))?;
+    Ok((view, pos))
+}
+
+#[tauri::command]
+pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<Value> {
+    state.session.check(&token)?;
+    let (view, sources, changed) = load_catalog(&state).await?;
+    let skills: Vec<Value> = view
+        .merged
+        .skills
+        .iter()
+        .map(|s| {
+            let registry = &view.repos[s.source];
+            let mut v = serde_json::to_value(&s.entry.manifest).unwrap_or(Value::Null);
+            v["supported"] = json!(s.entry.manifest.supports(platform()));
+            v["size"] = json!(s.entry.files.iter().map(|f| f.size).sum::<u64>());
+            v["source"] = source_json(registry);
+            v["creator"] = json!(creator(&s.entry, view.maintainers[s.source].as_deref(), registry));
+            v["originChanged"] = json!(s.origin_changed);
+            v
+        })
+        .collect();
+    Ok(json!({ "skills": skills, "notes": view.merged.notes, "sources": sources, "changed": changed }))
+}
+
+#[tauri::command]
+pub async fn catalog_detail(state: State<'_, AppState>, token: String, id: String) -> Result<Value> {
+    state.session.check(&token)?;
+    let (view, pos) = find_in_catalog(&state, &id, false).await?;
+    let registry = &view.repos[view.merged.skills[pos].source];
+    let readme = registry.readme(&id).await?;
+    Ok(json!({ "readme": readme, "baseUrl": registry.base_url(&id) }))
+}
+
+#[tauri::command]
+pub async fn catalog_icon(state: State<'_, AppState>, token: String, id: String) -> Result<Option<String>> {
+    state.session.check(&token)?;
+    let Ok((view, pos)) = find_in_catalog(&state, &id, false).await else { return Ok(None) };
+    let skill = &view.merged.skills[pos];
+    // Un'icona mancante o rotta non deve bloccare il catalogo.
+    Ok(view.repos[skill.source].icon_data_uri(&skill.entry).await.unwrap_or(None))
+}
+
+fn installed_record(state: &AppState, mut data: Value) -> Value {
+    let id = data["id"].as_str().unwrap_or_default().to_string();
+    let version = data["version"].as_str().unwrap_or_default().to_string();
+    data["present"] = json!(state.installer.is_present(&id, &version));
+    data
+}
+
+#[tauri::command]
+pub fn installed_list(state: State<'_, AppState>, token: String) -> Result<Vec<Value>> {
+    state.session.check(&token)?;
+    let docs = state.store.list(NS_APP, "installed", None, None)?;
+    Ok(docs.into_iter().map(|d| installed_record(&state, d.data)).collect())
+}
+
+#[tauri::command]
+pub async fn skill_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+    id: String,
+    allow_origin_change: bool,
+) -> Result<Value> {
+    state.session.check(&token)?;
+    // Sempre dal catalogo aggiornato: si installa la versione che l'utente sta vedendo.
+    let (view, pos) = find_in_catalog(&state, &id, true).await?;
+    let skill = &view.merged.skills[pos];
+    let registry = view.repos[skill.source].clone();
+    let entry = skill.entry.clone();
+    if !entry.manifest.supports(platform()) {
+        return Err(Error::invalid("Questa skill non è disponibile su questo dispositivo"));
+    }
+    // I dati di una skill sono legati al suo id: se arriva da un altro repository
+    // rispetto a quello che li ha creati, serve il consenso esplicito dell'utente.
+    if let Some(previous) = &skill.origin_changed {
+        if !allow_origin_change {
+            return Err(Error::Permission(format!(
+                "«{id}» era arrivata da {previous}: serve una conferma per installarla da {}",
+                registry.source().label()
+            )));
+        }
+    }
+
+    let progress_app = app.clone();
+    let progress_id = id.clone();
+    state
+        .installer
+        .install(&registry, &entry, move |done, total| {
+            let _ = progress_app.emit("install-progress", json!({ "id": progress_id, "done": done, "total": total }));
+        })
+        .await?;
+
+    let icon = registry.icon_data_uri(&entry).await.unwrap_or(None);
+    let m = &entry.manifest;
+    let record = json!({
+        "id": m.id, "name": m.name, "version": m.version, "description": m.description,
+        "kind": m.kind, "icon": icon, "manifest": m, "installedAt": now_iso(),
+        "source": source_json(&registry),
+        "creator": creator(&entry, view.maintainers[skill.source].as_deref(), &registry),
+    });
+    state.store.put(NS_APP, "installed", &id, &record)?;
+    state.store.put(NS_APP, "origins", &id, &json!({ "source": registry.source().label() }))?;
+    notify(&app, NS_APP, "installed", &id);
+    Ok(installed_record(&state, record))
+}
+
+#[tauri::command]
+pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String, id: String, delete_data: bool) -> Result<()> {
+    state.session.check(&token)?;
+    state.installer.uninstall(&id)?;
+    state.store.delete(NS_APP, "installed", &id)?;
+    if delete_data {
+        state.store.purge_namespace(&skill_ns(&id))?;
+        // Senza più dati, la skill non è più legata a un repository.
+        state.store.delete(NS_APP, "origins", &id)?;
+    }
+    notify(&app, NS_APP, "installed", &id);
+    Ok(())
+}
+
+/// Apre un link nel browser di sistema. Il plugin non è esposto all'interfaccia:
+/// si passa solo da qui, con la chiave di sessione e solo per indirizzi web.
+#[tauri::command]
+pub fn open_external(app: AppHandle, state: State<'_, AppState>, token: String, url: String) -> Result<()> {
+    use tauri_plugin_opener::OpenerExt;
+    state.session.check(&token)?;
+    let parsed = tauri::Url::parse(&url).map_err(|_| Error::invalid("Indirizzo non valido"))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(Error::invalid("Si possono aprire solo indirizzi web"));
+    }
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| Error::Invalid(format!("Impossibile aprire il link: {e}")))
+}
+
+// ---- Richieste delle skill ------------------------------------------------
+
+#[derive(Deserialize)]
+struct StorageParams {
+    collection: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+fn need_id(p: &StorageParams) -> Result<&str> {
+    p.id.as_deref().ok_or_else(|| Error::invalid("Manca l'id del documento"))
+}
+
+#[derive(Deserialize)]
+struct OpenParams {
+    url: String,
+}
+
+/// L'indirizzo che una skill può far aprire nel browser: solo con il permesso `net` e
+/// solo verso gli host del manifest approvato, con gli stessi controlli di `net.fetch`.
+/// Questo limita il *primo* indirizzo: da lì il browser segue i reindirizzamenti del sito,
+/// con i cookie dell'utente. Per questo l'interfaccia chiede conferma a ogni apertura
+/// (`src/lib/bridge.ts`) prima di arrivare qui.
+fn external_url(manifest: &Manifest, raw: &str) -> Result<tauri::Url> {
+    if !manifest.has_permission("net") {
+        return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()));
+    }
+    personal_core::net::check_url(raw, &manifest.net.allow)
+}
+
+#[derive(Deserialize)]
+struct SettingParams {
+    id: String,
+    value: Value,
+}
+
+/// Il paese in uso: la scelta salvata nelle Impostazioni dell'app, se è un codice di
+/// paese, altrimenti quello del dispositivo, altrimenti l'Italia.
+fn country_in_use(store: &Store, device: Option<&str>) -> Result<String> {
+    let doc = store.get(NS_APP, "settings", "main")?;
+    let choice = doc.as_ref().and_then(|d| d.data.get("country")).and_then(Value::as_str);
+    Ok(effective_country(choice, device))
+}
+
+/// Le raccolte riservate le scrive solo l'app: una skill che ci scrivesse con `storage`
+/// salterebbe i controlli fatti sulle sue impostazioni.
+fn writable_collection(collection: &str) -> Result<()> {
+    if is_reserved_collection(collection) {
+        return Err(Error::Permission("le raccolte che iniziano con «_» sono riservate all'app".into()));
+    }
+    Ok(())
+}
+
+/// `storage.put` di una skill: scrive un documento in una sua raccolta, mai in una riservata.
+fn storage_put(store: &Store, ns: &str, p: &StorageParams) -> Result<Doc> {
+    writable_collection(&p.collection)?;
+    let id = need_id(p)?;
+    let data = p.data.as_ref().ok_or_else(|| Error::invalid("Manca il contenuto del documento"))?;
+    store.put(ns, &p.collection, id, data)
+}
+
+/// `storage.delete` di una skill. Restituisce `true` se il documento esisteva.
+fn storage_delete(store: &Store, ns: &str, p: &StorageParams) -> Result<bool> {
+    writable_collection(&p.collection)?;
+    store.delete(ns, &p.collection, need_id(p)?)
+}
+
+/// I valori delle impostazioni dichiarate nel manifest approvato: ciò che è salvato si
+/// ricontrolla, perché può arrivare da un altro dispositivo o da una versione precedente.
+fn settings_read(store: &Store, manifest: &Manifest, ns: &str) -> Result<Value> {
+    let doc = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?;
+    Ok(Value::Object(settings::values(&manifest.settings, doc.as_ref().map(|d| &d.data))))
+}
+
+/// Scrive una voce, se il manifest approvato la dichiara e il valore supera i controlli, e
+/// restituisce tutti i valori. Nell'archivio vanno solo le voci scelte, non i predefiniti.
+/// Chi chiama tiene `settings_lock`: tra la lettura e la scrittura non deve entrare nessuno.
+fn settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value: Value) -> Result<Value> {
+    let saved = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?;
+    let doc = Value::Object(settings::with_value(&manifest.settings, saved.as_ref().map(|d| &d.data), id, value)?);
+    store.put(ns, SETTINGS_COLLECTION, SETTINGS_DOC, &doc)?;
+    Ok(Value::Object(settings::values(&manifest.settings, Some(&doc))))
+}
+
+/// Una skill installata su questo dispositivo, con il manifest approvato dall'utente.
+fn approved_manifest(state: &AppState, skill_id: &str) -> Result<Manifest> {
+    if state.store.get(NS_APP, "installed", skill_id)?.is_none() {
+        return Err(Error::NotFound(format!("la skill «{skill_id}» non è installata")));
+    }
+    state.installer.manifest(skill_id)
+}
+
+/// L'unica porta d'ingresso per le skill. L'interfaccia inoltra qui ogni richiesta
+/// indicando da quale riquadro arriva; i permessi si controllano sul manifest salvato.
+/// Le Impostazioni dell'app passano da qui (`settings.get`, `settings.set`) per leggere e
+/// cambiare le impostazioni di una skill: un solo percorso, gli stessi controlli.
+#[tauri::command]
+pub async fn skill_call(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+    skill_id: String,
+    method: String,
+    params: Value,
+) -> Result<Value> {
+    state.session.check(&token)?;
+    let manifest = approved_manifest(&state, &skill_id)?;
+    let ns = skill_ns(&skill_id);
+
+    match method.as_str() {
+        "storage.get" => {
+            let p: StorageParams = serde_json::from_value(params)?;
+            Ok(json!(state.store.get(&ns, &p.collection, need_id(&p)?)?))
+        }
+        "storage.put" => {
+            let p: StorageParams = serde_json::from_value(params)?;
+            let doc = storage_put(&state.store, &ns, &p)?;
+            notify(&app, &ns, &p.collection, &doc.id);
+            Ok(json!(doc))
+        }
+        "storage.delete" => {
+            let p: StorageParams = serde_json::from_value(params)?;
+            let existed = storage_delete(&state.store, &ns, &p)?;
+            if existed {
+                notify(&app, &ns, &p.collection, need_id(&p)?);
+            }
+            Ok(json!(existed))
+        }
+        "storage.list" => {
+            let p: StorageParams = serde_json::from_value(params)?;
+            Ok(json!(state.store.list(&ns, &p.collection, p.prefix.as_deref(), p.limit)?))
+        }
+        "net.fetch" => {
+            if !manifest.has_permission("net") {
+                return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()));
+            }
+            let req: NetRequest = serde_json::from_value(params)?;
+            Ok(json!(personal_core::net::fetch(&state.net, req, &manifest.net.allow).await?))
+        }
+        "app.openExternal" => {
+            use tauri_plugin_opener::OpenerExt;
+            let p: OpenParams = serde_json::from_value(params)?;
+            let url = external_url(&manifest, &p.url)?;
+            state.opens.check(&skill_id, std::time::Instant::now())?;
+            app.opener()
+                .open_url(url.as_str(), None::<&str>)
+                .map_err(|_| Error::invalid("Impossibile aprire il link nel browser"))?;
+            Ok(Value::Null)
+        }
+        // Nessun permesso: il riquadro vede già la lingua del sistema.
+        "app.paese" => Ok(json!(country_in_use(&state.store, state.device_country.as_deref())?)),
+        "settings.get" => settings_read(&state.store, &manifest, &ns),
+        "settings.set" => {
+            let p: SettingParams = serde_json::from_value(params)?;
+            let all = {
+                // Il mutex non custodisce dati: se un panico lo avesse «avvelenato» si può riprendere.
+                let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+                settings_write(&state.store, &manifest, &ns, &p.id, p.value)?
+            };
+            notify(&app, &ns, SETTINGS_COLLECTION, SETTINGS_DOC);
+            Ok(all)
+        }
+        other => Err(Error::Invalid(format!("Funzione sconosciuta: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(permissions: &[&str], allow: &[&str]) -> Manifest {
+        serde_json::from_value(json!({
+            "id": "prova", "name": "Prova", "version": "1.0.0",
+            "permissions": permissions, "net": { "allow": allow },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn una_skill_apre_solo_link_https_verso_i_suoi_host() {
+        let m = manifest(&["net"], &["www.allkeyshop.com"]);
+        let url = external_url(&m, "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS").unwrap();
+        assert_eq!(url.as_str(), "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS");
+    }
+
+    #[test]
+    fn link_fuori_dagli_host_dichiarati_sono_rifiutati() {
+        let m = manifest(&["net"], &["www.allkeyshop.com"]);
+        for bad in [
+            "http://www.allkeyshop.com/",
+            "https://example.com/",
+            "https://www.allkeyshop.com.evil.net/",
+            "https://user:pw@www.allkeyshop.com/",
+            "https://www.allkeyshop.com:8443/",
+            "https://127.0.0.1/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "non un indirizzo",
+        ] {
+            assert!(external_url(&m, bad).is_err(), "{bad}");
+        }
+    }
+
+    fn archivio() -> Store {
+        Store::open_in_memory("prova").unwrap()
+    }
+
+    fn con_impostazioni() -> Manifest {
+        serde_json::from_value(json!({
+            "id": "prova", "name": "Prova", "version": "1.0.0",
+            "settings": [
+                { "id": "siti-evitati", "type": "list", "label": "Siti da evitare", "default": [] },
+                { "id": "soglia", "type": "number", "label": "Soglia", "default": 5.99, "min": 0, "max": 50 }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn il_paese_in_uso_e_la_scelta_salvata_o_quello_del_dispositivo() {
+        let store = archivio();
+        assert_eq!(country_in_use(&store, Some("FR")).unwrap(), "FR");
+        assert_eq!(country_in_use(&store, None).unwrap(), "IT");
+        store.put(NS_APP, "settings", "main", &json!({ "accent": "#123456", "country": "ES" })).unwrap();
+        assert_eq!(country_in_use(&store, Some("FR")).unwrap(), "ES");
+        // Una scelta salvata che non è un codice di paese non vale.
+        for rotta in [json!("Spagna"), json!(34), json!(null)] {
+            store.put(NS_APP, "settings", "main", &json!({ "country": rotta })).unwrap();
+            assert_eq!(country_in_use(&store, Some("FR")).unwrap(), "FR");
+        }
+    }
+
+    #[test]
+    fn le_impostazioni_si_leggono_e_si_scrivono_nella_raccolta_riservata() {
+        let (store, m) = (archivio(), con_impostazioni());
+        let ns = skill_ns("prova");
+        assert_eq!(settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
+
+        let dopo = settings_write(&store, &m, &ns, "siti-evitati", json!(["GAMESEAL"])).unwrap();
+        assert_eq!(dopo, json!({ "siti-evitati": ["GAMESEAL"], "soglia": 5.99 }));
+        assert_eq!(settings_read(&store, &m, &ns).unwrap(), dopo);
+        // Nell'archivio va solo la voce scritta: la soglia mai toccata resta al predefinito del manifest.
+        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap().data, json!({ "siti-evitati": ["GAMESEAL"] }));
+        // Le impostazioni di una skill non toccano quelle di un'altra.
+        assert_eq!(settings_read(&store, &m, &skill_ns("altra")).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
+    }
+
+    #[test]
+    fn una_scrittura_rifiutata_non_cambia_l_archivio() {
+        let (store, m) = (archivio(), con_impostazioni());
+        let ns = skill_ns("prova");
+        settings_write(&store, &m, &ns, "soglia", json!(10)).unwrap();
+        for (id, valore) in [("soglia", json!(51)), ("soglia", json!("10")), ("colore", json!("rosso")), ("siti-evitati", json!(vec!["x"; 201]))] {
+            assert!(settings_write(&store, &m, &ns, id, valore).is_err(), "{id}");
+        }
+        assert_eq!(settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 10 }));
+    }
+
+    #[test]
+    fn una_skill_senza_impostazioni_non_ne_puo_scrivere() {
+        let (store, m) = (archivio(), manifest(&[], &[]));
+        let ns = skill_ns("prova");
+        assert_eq!(settings_read(&store, &m, &ns).unwrap(), json!({}));
+        assert!(settings_write(&store, &m, &ns, "soglia", json!(1)).is_err());
+        assert!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().is_none());
+    }
+
+    fn parametri(collection: &str, data: Option<Value>) -> StorageParams {
+        StorageParams { collection: collection.into(), id: Some("main".into()), data, prefix: None, limit: None }
+    }
+
+    #[test]
+    fn storage_put_e_delete_lasciano_stare_le_impostazioni() {
+        let (store, m) = (archivio(), con_impostazioni());
+        let ns = skill_ns("prova");
+        settings_write(&store, &m, &ns, "soglia", json!(10)).unwrap();
+
+        let scrittura = storage_put(&store, &ns, &parametri(SETTINGS_COLLECTION, Some(json!({ "soglia": 999 })))).unwrap_err();
+        assert!(matches!(scrittura, Error::Permission(_)), "{scrittura}");
+        let cancellazione = storage_delete(&store, &ns, &parametri(SETTINGS_COLLECTION, None)).unwrap_err();
+        assert!(matches!(cancellazione, Error::Permission(_)), "{cancellazione}");
+        assert_eq!(settings_read(&store, &m, &ns).unwrap()["soglia"], json!(10));
+
+        // Le raccolte della skill si scrivono e si cancellano come prima.
+        assert_eq!(storage_put(&store, &ns, &parametri("note", Some(json!({ "testo": "ciao" })))).unwrap().data["testo"], "ciao");
+        assert!(storage_delete(&store, &ns, &parametri("note", None)).unwrap());
+        assert!(!storage_delete(&store, &ns, &parametri("note", None)).unwrap());
+    }
+
+    #[test]
+    fn con_storage_una_skill_non_scrive_nelle_raccolte_riservate() {
+        for riservata in ["_impostazioni", "_", "_altro"] {
+            let errore = writable_collection(riservata).unwrap_err();
+            assert!(matches!(errore, Error::Permission(_)), "{riservata}: {errore}");
+        }
+        for libera in ["impostazioni", "desideri", "note_2026"] {
+            writable_collection(libera).unwrap();
+        }
+    }
+
+    #[test]
+    fn senza_il_permesso_net_non_si_apre_niente() {
+        // L'host è in elenco: a fermare la richiesta deve essere proprio il permesso mancante.
+        let m = manifest(&[], &["www.allkeyshop.com"]);
+        let errore = external_url(&m, "https://www.allkeyshop.com/").unwrap_err();
+        assert!(errore.to_string().contains("non ha chiesto l'accesso alla rete"), "{errore}");
+    }
+}

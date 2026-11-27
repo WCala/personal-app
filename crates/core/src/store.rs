@@ -1,0 +1,517 @@
+//! Archivio a documenti su SQLite, pensato per la sincronizzazione tra dispositivi.
+//!
+//! Ogni documento vive in `(ns, collection, id)` e porta con sé un orologio logico
+//! ibrido (HLC). Tra due versioni dello stesso documento vince quella con l'HLC più
+//! alto, su qualunque dispositivo: applicando gli stessi cambiamenti in qualsiasi
+//! ordine tutti arrivano allo stesso stato. Le cancellazioni restano come "lapidi",
+//! così si propagano anche loro.
+//!
+//! Namespace:
+//! - `app`        impostazioni, profilo, elenco delle skill installate (sincronizzato)
+//! - `skill:<id>` dati privati di una skill (sincronizzato)
+//! - `local`      dati di questo solo dispositivo (mai sincronizzato)
+
+use crate::error::{Error, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const NS_APP: &str = "app";
+pub const NS_LOCAL: &str = "local";
+pub const MAX_DOC_BYTES: usize = 256 * 1024;
+const MAX_LIST: u32 = 5000;
+
+pub fn skill_ns(id: &str) -> String {
+    format!("skill:{id}")
+}
+
+/// La raccolta, nel namespace di ogni skill, in cui l'app tiene le impostazioni che la
+/// skill ha dichiarato nel manifest (documento `main`).
+pub const SETTINGS_COLLECTION: &str = "_impostazioni";
+pub const SETTINGS_DOC: &str = "main";
+
+/// Le raccolte che iniziano con `_` sono dell'app: una skill non le scrive con `storage`,
+/// altrimenti salterebbe i controlli fatti sul manifest.
+pub fn is_reserved_collection(name: &str) -> bool {
+    name.starts_with('_')
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Doc {
+    pub id: String,
+    pub data: Value,
+    /// HLC dell'ultima modifica: ordinabile come stringa.
+    pub updated: String,
+}
+
+/// Un cambiamento da scambiare con un altro dispositivo. `data: None` = cancellato.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub ns: String,
+    pub collection: String,
+    pub id: String,
+    pub data: Option<Value>,
+    pub hlc: String,
+}
+
+struct Clock {
+    ms: u64,
+    counter: u32,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    clock: Mutex<Clock>,
+    device_id: String,
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn parse_hlc(h: &str) -> Option<(u64, u32)> {
+    // Formato fisso (12 + 4 cifre esadecimali minuscole): così l'ordine tra stringhe
+    // coincide con l'ordine nel tempo.
+    let mut it = h.splitn(3, '-');
+    let (a, b, device) = (it.next()?, it.next()?, it.next()?);
+    let hex = |s: &str| s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    if a.len() != 12 || b.len() != 4 || !hex(a) || !hex(b) || !valid_name(device, 40) {
+        return None;
+    }
+    Some((u64::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?))
+}
+
+fn valid_name(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
+}
+
+fn check_key(collection: &str, id: &str) -> Result<()> {
+    if !valid_name(collection, 64) {
+        return Err(Error::invalid("Nome della raccolta non valido"));
+    }
+    if !valid_name(id, 128) {
+        return Err(Error::invalid("Id del documento non valido"));
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::init(Connection::open(path)?, None)
+    }
+
+    /// Per i test: archivio in memoria con un id dispositivo scelto.
+    pub fn open_in_memory(device_id: &str) -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, Some(device_id.to_string()))
+    }
+
+    fn init(conn: Connection, device: Option<String>) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS docs (
+               ns TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL,
+               data TEXT NOT NULL, hlc TEXT NOT NULL,
+               deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL,
+               PRIMARY KEY (ns, collection, id)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS docs_seq ON docs(seq);
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        let device_id = match device {
+            Some(d) => d,
+            None => {
+                let found: Option<String> = conn
+                    .query_row("SELECT value FROM meta WHERE key = 'device_id'", [], |r| r.get(0))
+                    .optional()?;
+                match found {
+                    Some(d) => d,
+                    None => {
+                        let d = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+                        conn.execute("INSERT INTO meta (key, value) VALUES ('device_id', ?1)", [&d])?;
+                        d
+                    }
+                }
+            }
+        };
+        // L'orologio riparte dal più recente HLC già scritto: se l'ora di sistema
+        // torna indietro, le nuove modifiche non perdono contro quelle vecchie.
+        let last: Option<String> = conn.query_row("SELECT MAX(hlc) FROM docs", [], |r| r.get(0))?;
+        let (ms, counter) = last.as_deref().and_then(parse_hlc).unwrap_or((0, 0));
+        Ok(Self {
+            conn: Mutex::new(conn),
+            clock: Mutex::new(Clock { ms, counter }),
+            device_id,
+        })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    fn tick(&self) -> String {
+        let mut c = self.clock.lock().unwrap();
+        let now = wall_ms();
+        if now > c.ms {
+            c.ms = now;
+            c.counter = 0;
+        } else if c.counter >= 0xfffe {
+            c.ms += 1;
+            c.counter = 0;
+        } else {
+            c.counter += 1;
+        }
+        format!("{:012x}-{:04x}-{}", c.ms, c.counter, self.device_id)
+    }
+
+    fn observe(&self, hlc: &str) {
+        if let Some((ms, counter)) = parse_hlc(hlc) {
+            let mut c = self.clock.lock().unwrap();
+            if (ms, counter) > (c.ms, c.counter) {
+                c.ms = ms;
+                c.counter = counter;
+            }
+        }
+    }
+
+    pub fn get(&self, ns: &str, collection: &str, id: &str) -> Result<Option<Doc>> {
+        check_key(collection, id)?;
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT data, hlc FROM docs WHERE ns=?1 AND collection=?2 AND id=?3 AND deleted=0",
+                params![ns, collection, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(data, updated)| {
+            Ok(Doc { id: id.to_string(), data: serde_json::from_str(&data)?, updated })
+        })
+        .transpose()
+    }
+
+    pub fn put(&self, ns: &str, collection: &str, id: &str, data: &Value) -> Result<Doc> {
+        check_key(collection, id)?;
+        let text = serde_json::to_string(data)?;
+        if text.len() > MAX_DOC_BYTES {
+            return Err(Error::invalid("Documento troppo grande (max 256 KB)"));
+        }
+        let hlc = self.tick();
+        self.write(ns, collection, id, &text, &hlc, false)?;
+        Ok(Doc { id: id.to_string(), data: data.clone(), updated: hlc })
+    }
+
+    /// Restituisce `true` se il documento esisteva.
+    pub fn delete(&self, ns: &str, collection: &str, id: &str) -> Result<bool> {
+        check_key(collection, id)?;
+        if self.get(ns, collection, id)?.is_none() {
+            return Ok(false);
+        }
+        let hlc = self.tick();
+        self.write(ns, collection, id, "null", &hlc, true)?;
+        Ok(true)
+    }
+
+    fn write(&self, ns: &str, coll: &str, id: &str, data: &str, hlc: &str, deleted: bool) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM docs", [], |r| r.get(0))?;
+        tx.execute(
+            "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (ns, collection, id) DO UPDATE SET
+               data = excluded.data, hlc = excluded.hlc, deleted = excluded.deleted, seq = excluded.seq",
+            params![ns, coll, id, data, hlc, deleted as i32, seq],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Documenti di una raccolta in ordine di id, con filtro opzionale sul prefisso dell'id.
+    pub fn list(&self, ns: &str, collection: &str, prefix: Option<&str>, limit: Option<u32>) -> Result<Vec<Doc>> {
+        if !valid_name(collection, 64) {
+            return Err(Error::invalid("Nome della raccolta non valido"));
+        }
+        let prefix = prefix.unwrap_or("");
+        if !prefix.is_empty() && !valid_name(prefix, 128) {
+            return Err(Error::invalid("Prefisso non valido"));
+        }
+        let limit = limit.unwrap_or(MAX_LIST).min(MAX_LIST);
+        let conn = self.conn.lock().unwrap();
+        // I caratteri ammessi negli id non includono % né _ come jolly da proteggere,
+        // tranne `_`: usiamo un confronto per intervallo invece di LIKE.
+        let upper = format!("{prefix}\u{10FFFF}");
+        let mut stmt = conn.prepare(
+            "SELECT id, data, hlc FROM docs
+             WHERE ns=?1 AND collection=?2 AND deleted=0 AND id >= ?3 AND id < ?4
+             ORDER BY id LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(params![ns, collection, prefix, upper, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, data, updated) = row?;
+            out.push(Doc { id, data: serde_json::from_str(&data)?, updated });
+        }
+        Ok(out)
+    }
+
+    /// Cancella (con lapide) tutti i documenti di un namespace. Restituisce quanti erano.
+    pub fn purge_namespace(&self, ns: &str) -> Result<usize> {
+        let keys: Vec<(String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT collection, id FROM docs WHERE ns=?1 AND deleted=0")?;
+            let rows = stmt.query_map([ns], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (coll, id) in &keys {
+            let hlc = self.tick();
+            self.write(ns, coll, id, "null", &hlc, true)?;
+        }
+        Ok(keys.len())
+    }
+
+    // ---- Sincronizzazione -------------------------------------------------
+
+    /// Cambiamenti locali successivi a `seq` (escluso `local`), con il nuovo cursore.
+    pub fn changes_since(&self, seq: i64, limit: u32) -> Result<(Vec<Change>, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT ns, collection, id, data, hlc, deleted, seq FROM docs
+             WHERE seq > ?1 AND ns != 'local' ORDER BY seq LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![seq, limit])?;
+        let mut out = Vec::new();
+        let mut cursor = seq;
+        while let Some(r) = rows.next()? {
+            let deleted: i32 = r.get(5)?;
+            let data: String = r.get(3)?;
+            cursor = r.get(6)?;
+            out.push(Change {
+                ns: r.get(0)?,
+                collection: r.get(1)?,
+                id: r.get(2)?,
+                data: if deleted != 0 { None } else { Some(serde_json::from_str(&data)?) },
+                hlc: r.get(4)?,
+            });
+        }
+        Ok((out, cursor))
+    }
+
+    /// Applica cambiamenti arrivati da un altro dispositivo. Vince l'HLC più alto.
+    /// Restituisce solo quelli che hanno davvero modificato l'archivio.
+    pub fn apply_remote(&self, changes: &[Change]) -> Result<Vec<Change>> {
+        let mut applied = Vec::new();
+        for ch in changes {
+            if ch.ns == NS_LOCAL || !valid_name(&ch.ns, 80) || parse_hlc(&ch.hlc).is_none() {
+                continue;
+            }
+            if check_key(&ch.collection, &ch.id).is_err() {
+                continue;
+            }
+            let text = match &ch.data {
+                Some(v) => serde_json::to_string(v)?,
+                None => "null".to_string(),
+            };
+            if text.len() > MAX_DOC_BYTES {
+                continue;
+            }
+            self.observe(&ch.hlc);
+            let current: Option<String> = {
+                let conn = self.conn.lock().unwrap();
+                conn.query_row(
+                    "SELECT hlc FROM docs WHERE ns=?1 AND collection=?2 AND id=?3",
+                    params![ch.ns, ch.collection, ch.id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            };
+            if current.as_deref().is_some_and(|cur| cur >= ch.hlc.as_str()) {
+                continue;
+            }
+            self.write(&ch.ns, &ch.collection, &ch.id, &text, &ch.hlc, ch.data.is_none())?;
+            applied.push(ch.clone());
+        }
+        Ok(applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sync(from: &Store, to: &Store) -> usize {
+        let (changes, _) = from.changes_since(0, 10_000).unwrap();
+        to.apply_remote(&changes).unwrap().len()
+    }
+
+    fn dump(s: &Store) -> Vec<Change> {
+        let (mut c, _) = s.changes_since(0, 10_000).unwrap();
+        c.sort_by(|a, b| (&a.ns, &a.collection, &a.id).cmp(&(&b.ns, &b.collection, &b.id)));
+        c
+    }
+
+    #[test]
+    fn put_get_list_delete() {
+        let s = Store::open_in_memory("aaa").unwrap();
+        s.put("skill:x", "note", "n-2", &json!({"t": "due"})).unwrap();
+        s.put("skill:x", "note", "n-1", &json!({"t": "uno"})).unwrap();
+        s.put("skill:x", "note", "z-1", &json!({"t": "zeta"})).unwrap();
+        s.put("skill:y", "note", "n-1", &json!({"t": "altra skill"})).unwrap();
+
+        assert_eq!(s.get("skill:x", "note", "n-1").unwrap().unwrap().data["t"], "uno");
+        let all = s.list("skill:x", "note", None, None).unwrap();
+        assert_eq!(all.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["n-1", "n-2", "z-1"]);
+        assert_eq!(s.list("skill:x", "note", Some("n-"), None).unwrap().len(), 2);
+        assert_eq!(s.list("skill:x", "note", None, Some(1)).unwrap().len(), 1);
+
+        assert!(s.delete("skill:x", "note", "n-1").unwrap());
+        assert!(!s.delete("skill:x", "note", "n-1").unwrap());
+        assert!(s.get("skill:x", "note", "n-1").unwrap().is_none());
+        // I namespace sono separati.
+        assert!(s.get("skill:y", "note", "n-1").unwrap().is_some());
+    }
+
+    #[test]
+    fn le_raccolte_con_il_trattino_basso_sono_riservate() {
+        assert!(is_reserved_collection(SETTINGS_COLLECTION));
+        assert!(is_reserved_collection("_altro"));
+        for libera in ["impostazioni", "note_2026", "a_"] {
+            assert!(!is_reserved_collection(libera), "{libera}");
+        }
+        // Il nome riservato resta un nome valido per l'archivio: lo scrive l'app.
+        let s = Store::open_in_memory("aaa").unwrap();
+        s.put("skill:x", SETTINGS_COLLECTION, "main", &json!({})).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_keys_and_big_docs() {
+        let s = Store::open_in_memory("aaa").unwrap();
+        assert!(s.put("app", "bad name", "x", &json!(1)).is_err());
+        assert!(s.put("app", "c", "a/b", &json!(1)).is_err());
+        let big = json!("x".repeat(MAX_DOC_BYTES + 1));
+        assert!(s.put("app", "c", "x", &big).is_err());
+    }
+
+    #[test]
+    fn hlc_is_monotonic() {
+        let s = Store::open_in_memory("aaa").unwrap();
+        let mut prev = String::new();
+        for i in 0..200 {
+            let d = s.put("app", "c", "x", &json!(i)).unwrap();
+            assert!(d.updated > prev);
+            prev = d.updated;
+        }
+    }
+
+    #[test]
+    fn two_devices_converge() {
+        let pc = Store::open_in_memory("pc").unwrap();
+        let phone = Store::open_in_memory("tel").unwrap();
+        pc.put("app", "settings", "main", &json!({"accent": "#1597a8"})).unwrap();
+        phone.put("skill:pagamenti", "mov", "m1", &json!({"importo": -12.5})).unwrap();
+        phone.put("local", "cache", "x", &json!("solo qui")).unwrap();
+
+        assert_eq!(sync(&pc, &phone), 1);
+        assert_eq!(sync(&phone, &pc), 1);
+        assert_eq!(dump(&pc), dump(&phone));
+        // `local` non viaggia.
+        assert!(pc.get("local", "cache", "x").unwrap().is_none());
+        // Ripetere la sincronizzazione non cambia nulla.
+        assert_eq!(sync(&pc, &phone), 0);
+        assert_eq!(sync(&phone, &pc), 0);
+    }
+
+    #[test]
+    fn last_write_wins_in_any_order() {
+        let a = Store::open_in_memory("a").unwrap();
+        let b = Store::open_in_memory("b").unwrap();
+        a.put("app", "c", "x", &json!("da A")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        b.put("app", "c", "x", &json!("da B, dopo")).unwrap();
+
+        sync(&a, &b);
+        sync(&b, &a);
+        assert_eq!(a.get("app", "c", "x").unwrap().unwrap().data, json!("da B, dopo"));
+        assert_eq!(dump(&a), dump(&b));
+    }
+
+    #[test]
+    fn deletions_propagate_and_do_not_resurrect() {
+        let a = Store::open_in_memory("a").unwrap();
+        let b = Store::open_in_memory("b").unwrap();
+        a.put("skill:x", "c", "doc", &json!(1)).unwrap();
+        sync(&a, &b);
+        let (old, _) = a.changes_since(0, 100).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert!(b.delete("skill:x", "c", "doc").unwrap());
+        sync(&b, &a);
+        assert!(a.get("skill:x", "c", "doc").unwrap().is_none());
+        // Un cambiamento vecchio arrivato in ritardo non riporta in vita il documento.
+        assert!(b.apply_remote(&old).unwrap().is_empty());
+        assert!(b.get("skill:x", "c", "doc").unwrap().is_none());
+    }
+
+    #[test]
+    fn relays_through_a_third_device() {
+        let a = Store::open_in_memory("a").unwrap();
+        let b = Store::open_in_memory("b").unwrap();
+        let c = Store::open_in_memory("c").unwrap();
+        a.put("app", "c", "x", &json!("ciao")).unwrap();
+        sync(&a, &b);
+        sync(&b, &c);
+        assert_eq!(c.get("app", "c", "x").unwrap().unwrap().data, json!("ciao"));
+    }
+
+    #[test]
+    fn cursor_returns_only_new_changes() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put("app", "c", "1", &json!(1)).unwrap();
+        let (first, cur) = s.changes_since(0, 100).unwrap();
+        assert_eq!(first.len(), 1);
+        s.put("app", "c", "2", &json!(2)).unwrap();
+        let (next, _) = s.changes_since(cur, 100).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].id, "2");
+    }
+
+    #[test]
+    fn purge_namespace_leaves_tombstones() {
+        let a = Store::open_in_memory("a").unwrap();
+        let b = Store::open_in_memory("b").unwrap();
+        a.put("skill:x", "c", "1", &json!(1)).unwrap();
+        a.put("skill:x", "d", "2", &json!(2)).unwrap();
+        sync(&a, &b);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert_eq!(a.purge_namespace("skill:x").unwrap(), 2);
+        sync(&a, &b);
+        assert!(b.list("skill:x", "c", None, None).unwrap().is_empty());
+        assert!(b.list("skill:x", "d", None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clock_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.sqlite");
+        let (id, first) = {
+            let s = Store::open(&path).unwrap();
+            let d = s.put("app", "c", "x", &json!(1)).unwrap();
+            (s.device_id().to_string(), d.updated)
+        };
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.device_id(), id);
+        assert!(s.put("app", "c", "x", &json!(2)).unwrap().updated > first);
+    }
+}
