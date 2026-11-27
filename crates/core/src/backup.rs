@@ -23,9 +23,14 @@ pub struct BackupSkill {
     pub id: String,
     #[serde(rename = "versione")]
     pub version: String,
-    /// Il repository da cui arrivava la skill. È solo un'informazione.
-    #[serde(rename = "provenienza")]
+    /// Il repository da cui arrivava la skill, o `null`. È solo un'informazione.
+    #[serde(rename = "provenienza", deserialize_with = "present")]
     pub origin: Option<String>,
+}
+
+/// Un campo che può valere `null` ma deve esserci (senza questo, serde lo darebbe per `null`).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    Option::deserialize(d)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,9 +52,7 @@ pub struct Backup {
 /// Solo ciò che serve a capire che file è, prima di pretendere che abbia la forma giusta.
 #[derive(Deserialize)]
 struct Head {
-    #[serde(default)]
     formato: Option<String>,
-    #[serde(default)]
     versione: Option<u64>,
 }
 
@@ -195,10 +198,11 @@ pub fn file_name(skill_id: &str, date: &str) -> String {
 /// Legge un file fino a `max` byte; oltre, errore. Non si fida della dimensione dichiarata:
 /// un file speciale può dichiarare zero byte e non finire mai.
 pub fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
+    // Prima di aprirlo: aprire un file speciale può restare in attesa per sempre.
+    if !std::fs::metadata(path)?.is_file() {
         return Err(Error::invalid("Quello scelto non è un file"));
     }
+    let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
@@ -207,16 +211,26 @@ pub fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Scrive il file. Se lo crea, su Unix è leggibile solo dall'utente: dentro ci sono i suoi dati.
+/// Scrive il file in un colpo solo: prima un file provvisorio accanto, poi lo scambio. Se
+/// qualcosa va storto a metà (disco pieno, chiavetta tolta), il file che c'era prima resta
+/// intero. Su Unix lo legge solo l'utente: dentro ci sono i suoi dati.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
+    let name = path.file_name().ok_or_else(|| Error::invalid("Quello scelto non è un file"))?;
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", name.to_string_lossy(), uuid::Uuid::new_v4().simple()));
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    Ok(file.sync_all()?)
+    let written = options.open(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
 }
 
 #[cfg(test)]
@@ -265,6 +279,9 @@ mod tests {
         v["skill"]["provenienza"] = Value::Null;
         v["documenti"] = json!([]);
         assert!(parse(&v).unwrap().docs.is_empty());
+        // «Può mancare» vuol dire `null`: il campo deve esserci.
+        v["skill"].as_object_mut().unwrap().remove("provenienza");
+        assert!(refused(&v).starts_with("Il backup non è leggibile"));
     }
 
     #[test]
@@ -472,11 +489,12 @@ mod tests {
         std::fs::write(&path, b"0123456789").unwrap();
         assert_eq!(read_capped(&path, 10).unwrap(), b"0123456789");
         assert!(read_capped(&path, 9).unwrap_err().to_string().starts_with("Il file è troppo grande"));
-        assert!(read_capped(dir.path(), 10).is_err());
         assert!(read_capped(&dir.path().join("non-esiste.json"), 10).is_err());
-        // Un file speciale dichiara zero byte e non finisce mai: non si apre nemmeno.
+        // Una cartella, o un file speciale (che dichiara zero byte e non finisce mai, o
+        // resta in attesa di chi scrive): rifiutati prima di aprirli.
+        assert_eq!(read_capped(dir.path(), 10).unwrap_err().to_string(), "Quello scelto non è un file");
         #[cfg(unix)]
-        assert!(read_capped(Path::new("/dev/zero"), 10).is_err());
+        assert_eq!(read_capped(Path::new("/dev/zero"), 10).unwrap_err().to_string(), "Quello scelto non è un file");
     }
 
     #[test]
@@ -493,5 +511,44 @@ mod tests {
         // Riscriverlo sostituisce il contenuto, anche se più corto.
         write_private(&path, b"2").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"2");
+    }
+
+    #[test]
+    fn la_scrittura_sostituisce_il_file_in_un_colpo_solo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dati.json");
+        std::fs::write(&path, b"il backup di ieri").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_private(&path, b"il backup di oggi").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"il backup di oggi");
+        // Anche un file che c'era già, leggibile da tutti, ora lo legge solo l'utente.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Nella cartella resta solo il file: nessun pezzo provvisorio.
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["dati.json"]);
+    }
+
+    #[test]
+    fn se_la_scrittura_non_riesce_il_file_di_prima_resta_intero() {
+        let dir = tempfile::tempdir().unwrap();
+        // Al posto del file c'è una cartella non vuota: non si può sostituire.
+        let path = dir.path().join("dati.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("dentro"), b"x").unwrap();
+        assert!(write_private(&path, b"nuovo").is_err());
+        assert_eq!(std::fs::read(path.join("dentro")).unwrap(), b"x");
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["dati.json"]);
+        // Una cartella che non esiste: errore, e non nasce nulla.
+        assert!(write_private(&dir.path().join("non-esiste").join("dati.json"), b"nuovo").is_err());
+        assert!(!dir.path().join("non-esiste").exists());
     }
 }
