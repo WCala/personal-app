@@ -1,4 +1,5 @@
 mod commands;
+mod files;
 mod limiter;
 mod protocol;
 mod session;
@@ -25,6 +26,9 @@ fn is_app_page(url: &tauri::Url) -> bool {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        // Solo per le finestre «Salva» e «Apri», chiamate da `files.rs`: all'interfaccia non
+        // va nessun permesso del plugin.
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(AppState::open(&dir)?);
@@ -71,6 +75,20 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+
+    /// I comandi dei plugin non chiedono la chiave di sessione: li ferma solo la capability, e
+    /// su Linux e Android un riquadro di skill potrebbe chiamarli come la pagina principale.
+    /// Le finestre dei file si aprono dal backend (`files.rs`), quindi all'interfaccia non
+    /// servono permessi né per le finestre né per i file.
+    #[test]
+    fn all_interfaccia_non_va_nessun_permesso_per_finestre_e_file() {
+        let capability: Value = serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+        for permission in capability["permissions"].as_array().unwrap() {
+            // Un permesso può essere un nome oppure un oggetto con `identifier`.
+            let name = permission.as_str().or_else(|| permission["identifier"].as_str()).unwrap();
+            assert!(!name.starts_with("dialog:") && !name.starts_with("fs:"), "{name}");
+        }
+    }
 
     /// tauri.linux.conf.json sostituisce l'elenco delle finestre, non lo completa: una voce
     /// cambiata in tauri.conf.json va ripetuta lì, altrimenti su Linux resta quella vecchia.

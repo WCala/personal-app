@@ -57,6 +57,8 @@ pub struct AppState {
     pub device_country: Option<String>,
     /// Leggere e riscrivere le impostazioni di una skill è un'operazione sola.
     pub settings_lock: Mutex<()>,
+    /// Una sola finestra di scelta del file alla volta (`files.rs`).
+    pub dialog_lock: Mutex<()>,
     pub view: Mutex<Option<Arc<CatalogView>>>,
     registries: Mutex<HashMap<String, Arc<Registry>>>,
 }
@@ -75,6 +77,7 @@ impl AppState {
             opens: OpenLimiter::default(),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
             settings_lock: Mutex::new(()),
+            dialog_lock: Mutex::new(()),
             view: Mutex::new(None),
             registries: Mutex::new(HashMap::new()),
         })
