@@ -67,6 +67,26 @@ pub struct StoredDoc {
     pub hlc: String,
 }
 
+/// Come entrano in archivio i documenti di un file di backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    /// Unisce: dove c'è già una versione più recente, anche una lapide, resta quella.
+    Merge,
+    /// Ripristina: ogni documento del file viene riscritto come una modifica fatta ora.
+    Restore,
+}
+
+/// Com'è andata un'importazione.
+#[derive(Debug, Default, PartialEq)]
+pub struct ImportOutcome {
+    /// Raccolta e id dei documenti scritti.
+    pub written: Vec<(String, String)>,
+    /// Lasciati stare perché nell'archivio c'è una versione più recente.
+    pub older: usize,
+    /// Lasciati stare perché nell'archivio c'è la stessa versione.
+    pub same: usize,
+}
+
 /// Di quanto l'HLC di un cambiamento che arriva da fuori (un file, un altro dispositivo)
 /// può stare avanti rispetto all'orologio di questo dispositivo.
 pub const MAX_FUTURE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -301,6 +321,71 @@ impl Store {
         for row in rows {
             let (collection, id, data, hlc) = row?;
             out.push(StoredDoc { collection, id, data: serde_json::from_str(&data)?, hlc });
+        }
+        Ok(out)
+    }
+
+    /// Scrive in un namespace i documenti di un file di backup, tutti in una transazione: se
+    /// uno non è valido non entra nulla. Chi chiama ha già controllato il file; qui si
+    /// ricontrolla ciò che l'archivio non può accettare da nessuno.
+    pub fn import(&self, ns: &str, docs: &[StoredDoc], mode: ImportMode) -> Result<ImportOutcome> {
+        let mut out = ImportOutcome::default();
+        let mut newest: Option<&str> = None;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM docs", [], |r| r.get(0))?;
+        for doc in docs {
+            check_key(&doc.collection, &doc.id)?;
+            if doc.data.is_null() {
+                return Err(Error::invalid("Un documento senza contenuto non si può importare"));
+            }
+            let text = serde_json::to_string(&doc.data)?;
+            if text.len() > MAX_DOC_BYTES {
+                return Err(Error::invalid("Documento troppo grande (max 256 KB)"));
+            }
+            if !is_hlc(&doc.hlc) {
+                return Err(Error::invalid("Data di modifica di un documento non valida"));
+            }
+            let hlc = match mode {
+                ImportMode::Restore => self.tick(),
+                ImportMode::Merge => {
+                    let current: Option<String> = tx
+                        .query_row(
+                            "SELECT hlc FROM docs WHERE ns=?1 AND collection=?2 AND id=?3",
+                            params![ns, doc.collection, doc.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match current.as_deref() {
+                        Some(cur) if cur == doc.hlc => {
+                            out.same += 1;
+                            continue;
+                        }
+                        Some(cur) if cur > doc.hlc.as_str() => {
+                            out.older += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    newest = newest.max(Some(doc.hlc.as_str()));
+                    doc.hlc.clone()
+                }
+            };
+            seq += 1;
+            tx.execute(
+                "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                 ON CONFLICT (ns, collection, id) DO UPDATE SET
+                   data = excluded.data, hlc = excluded.hlc, deleted = 0, seq = excluded.seq",
+                params![ns, doc.collection, doc.id, text, hlc, seq],
+            )?;
+            out.written.push((doc.collection.clone(), doc.id.clone()));
+        }
+        tx.commit()?;
+        drop(conn);
+        // Solo a cose fatte: un file rifiutato non deve spostare l'orologio.
+        if let Some(hlc) = newest {
+            self.observe(hlc);
         }
         Ok(out)
     }
@@ -695,6 +780,111 @@ mod tests {
         }
         assert_eq!(s.list("skill:x", "note", None, None).unwrap().len(), MAX_LIST as usize);
         assert_eq!(s.export_ns("skill:x").unwrap().len(), MAX_LIST as usize + 1);
+    }
+
+    fn stored(collection: &str, id: &str, data: Value, hlc: &str) -> StoredDoc {
+        StoredDoc { collection: collection.into(), id: id.into(), data, hlc: hlc.into() }
+    }
+
+    /// Un HLC di un altro dispositivo, `ms` millisecondi dopo (o prima di) adesso.
+    fn hlc_at(delta_ms: i64) -> String {
+        format!("{:012x}-0000-altro", (wall_ms() as i64 + delta_ms) as u64)
+    }
+
+    #[test]
+    fn importa_scrive_cio_che_manca_con_l_hlc_del_file() {
+        let s = Store::open_in_memory("qui").unwrap();
+        let docs = [stored("note", "a", json!("uno"), &hlc_at(-5000)), stored(SETTINGS_COLLECTION, SETTINGS_DOC, json!({ "soglia": 3 }), &hlc_at(-4000))];
+
+        let out = s.import("skill:x", &docs, ImportMode::Merge).unwrap();
+        assert_eq!(out.written, [("note".to_string(), "a".to_string()), (SETTINGS_COLLECTION.to_string(), SETTINGS_DOC.to_string())]);
+        assert_eq!((out.older, out.same), (0, 0));
+        assert_eq!(s.get("skill:x", "note", "a").unwrap().unwrap(), Doc { id: "a".into(), data: json!("uno"), updated: docs[0].hlc.clone() });
+        // Solo nel namespace indicato.
+        assert_eq!(rows(&s).iter().filter(|r| r.0 != "skill:x").count(), 0);
+    }
+
+    #[test]
+    fn importa_non_perde_una_versione_locale_piu_recente() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "a", &json!("la mia, più recente")).unwrap();
+        s.put("skill:x", "note", "b", &json!("cancellata dopo il backup")).unwrap();
+        s.delete("skill:x", "note", "b").unwrap();
+        let before = rows(&s);
+
+        let docs = [stored("note", "a", json!("dal file"), &hlc_at(-60_000)), stored("note", "b", json!("dal file"), &hlc_at(-60_000))];
+        let out = s.import("skill:x", &docs, ImportMode::Merge).unwrap();
+        assert!(out.written.is_empty());
+        assert_eq!((out.older, out.same), (2, 0));
+        // Né il documento né la lapide sono cambiati.
+        assert_eq!(rows(&s), before);
+    }
+
+    #[test]
+    fn importa_non_riscrive_un_documento_identico() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "a", &json!("uno")).unwrap();
+        let docs = s.export_ns("skill:x").unwrap();
+        let before = rows(&s);
+
+        let out = s.import("skill:x", &docs, ImportMode::Merge).unwrap();
+        assert!(out.written.is_empty());
+        assert_eq!((out.older, out.same), (0, 1));
+        assert_eq!(rows(&s), before);
+    }
+
+    #[test]
+    fn importa_sostituisce_una_versione_locale_piu_vecchia_e_porta_avanti_l_orologio() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "a", &json!("la mia, vecchia")).unwrap();
+        let ahead = hlc_at(3_600_000);
+
+        let out = s.import("skill:x", &[stored("note", "a", json!("dal file"), &ahead)], ImportMode::Merge).unwrap();
+        assert_eq!(out.written.len(), 1);
+        assert_eq!(s.get("skill:x", "note", "a").unwrap().unwrap().updated, ahead);
+        // La prossima modifica fatta qui deve vincere su ciò che è appena entrato.
+        assert!(s.put("skill:x", "note", "a", &json!("di nuovo mia")).unwrap().updated > ahead);
+    }
+
+    #[test]
+    fn ripristina_vince_sulle_versioni_piu_recenti_e_sulle_lapidi() {
+        let s = Store::open_in_memory("qui").unwrap();
+        let newer = s.put("skill:x", "note", "a", &json!("la mia, più recente")).unwrap();
+        s.put("skill:x", "note", "b", &json!("cancellata dopo il backup")).unwrap();
+        s.delete("skill:x", "note", "b").unwrap();
+        s.put("skill:x", "note", "c", &json!("nata dopo il backup")).unwrap();
+
+        let docs = [stored("note", "a", json!("dal file"), &hlc_at(-60_000)), stored("note", "b", json!("dal file"), &hlc_at(-60_000))];
+        let out = s.import("skill:x", &docs, ImportMode::Restore).unwrap();
+        assert_eq!(out.written.len(), 2);
+        assert_eq!((out.older, out.same), (0, 0));
+        let a = s.get("skill:x", "note", "a").unwrap().unwrap();
+        assert_eq!(a.data, json!("dal file"));
+        // Un HLC nuovo, di questo dispositivo: vincerà anche sugli altri dispositivi.
+        assert!(a.updated > newer.updated && a.updated.ends_with("-qui"), "{}", a.updated);
+        assert_eq!(s.get("skill:x", "note", "b").unwrap().unwrap().data, json!("dal file"));
+        // Ciò che non è nel file resta.
+        assert_eq!(s.get("skill:x", "note", "c").unwrap().unwrap().data, json!("nata dopo il backup"));
+    }
+
+    #[test]
+    fn un_importazione_che_fallisce_a_meta_non_lascia_nulla() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "z", &json!("già qui")).unwrap();
+        let before = rows(&s);
+        let good = stored("note", "a", json!("uno"), &hlc_at(-1000));
+        for bad in [
+            stored("nome non valido", "b", json!(2), &hlc_at(-1000)),
+            stored("note", "a/b", json!(2), &hlc_at(-1000)),
+            stored("note", "b", json!(null), &hlc_at(-1000)),
+            stored("note", "b", json!("x".repeat(MAX_DOC_BYTES + 1)), &hlc_at(-1000)),
+            stored("note", "b", json!(2), "non è un hlc"),
+        ] {
+            for mode in [ImportMode::Merge, ImportMode::Restore] {
+                assert!(s.import("skill:x", &[good.clone(), bad.clone()], mode).is_err(), "{bad:?}");
+                assert_eq!(rows(&s), before, "{bad:?}");
+            }
+        }
     }
 
     #[test]
