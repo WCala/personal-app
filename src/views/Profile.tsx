@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { ACCESSORIES, HAIR_COLORS, HAIR_STYLES, PRESETS, SKIN_TONES, TOP_COLORS } from "../avatar/presets";
+import { ACCESSORIES, HAIR_COLORS, HAIR_STYLES, PRESETS, SKIN_TONES, TOP_COLORS, sameAvatar } from "../avatar/presets";
 import AvatarFallback from "../components/AvatarFallback";
 import type { AvatarConfig } from "../lib/types";
 
@@ -45,7 +45,6 @@ function Choices<T extends string>({ label, options, value, onPick }: { label: s
 
 export default function Profile({ avatar, accent, onChange }: Props) {
   const set = (patch: Partial<AvatarConfig>) => onChange({ ...avatar, ...patch });
-  const same = (a: AvatarConfig) => JSON.stringify(a) === JSON.stringify(avatar);
   return (
     <section className="page profile">
       <div className="profile-stage">
@@ -61,7 +60,7 @@ export default function Profile({ avatar, accent, onChange }: Props) {
           <legend>Personaggi pronti</legend>
           <div className="choices">
             {PRESETS.map((p) => (
-              <button key={p.name} type="button" className="choice preset" aria-pressed={same(p.config)} onClick={() => onChange(p.config)}>
+              <button key={p.name} type="button" className="choice preset" aria-pressed={sameAvatar(p.config, avatar)} onClick={() => onChange(p.config)}>
                 <i style={{ background: p.config.skin }} />
                 <i style={{ background: p.config.hair }} />
                 <i style={{ background: p.config.top }} />

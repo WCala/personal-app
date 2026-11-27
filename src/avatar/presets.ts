@@ -29,6 +29,15 @@ export const ACCESSORIES: { value: Accessory; label: string }[] = [
   { value: "cuffie", label: "Cuffie" },
 ];
 
+/**
+ * Lo stesso avatar, voce per voce. L'ordine delle chiavi non conta: quello di un personaggio
+ * pronto e quello di `normalizeAvatar` sono diversi.
+ */
+export function sameAvatar(a: AvatarConfig, b: AvatarConfig): boolean {
+  const keys = Object.keys(a) as (keyof AvatarConfig)[];
+  return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
+}
+
 const HEX = /^#[0-9a-f]{6}$/i;
 
 /** Rende valido un profilo letto dall'archivio, qualunque cosa contenga. */
