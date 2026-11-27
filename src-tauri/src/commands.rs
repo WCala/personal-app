@@ -1,7 +1,9 @@
 //! I comandi che l'interfaccia può chiamare. Tutti, tranne `session_claim`,
 //! chiedono la chiave di sessione (vedi `session.rs`).
 
+use crate::files;
 use crate::state::{AppState, CatalogView, Repo};
+use personal_core::backup::{self, Backup, MAX_BACKUP_BYTES};
 use personal_core::catalog;
 use personal_core::country::effective_country;
 use personal_core::manifest::Manifest;
@@ -312,6 +314,56 @@ pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String
     forget_skill(&state.store, &id, delete_data)?;
     notify(&app, NS_LOCAL, "installed", &id);
     Ok(())
+}
+
+/// Come si chiama questo dispositivo in un file di backup, finché l'utente non gli dà un nome.
+fn device_label(platform: &str) -> &str {
+    match platform {
+        "linux" => "PC Linux",
+        "windows" => "PC Windows",
+        "android" => "Telefono Android",
+        other => other,
+    }
+}
+
+/// Il backup dei dati di una skill installata qui: il nome proposto per il file, il suo
+/// contenuto e quanti documenti contiene. Solo `skill:<id>`: mai `app` né `local`.
+fn export_backup(store: &Store, skill_id: &str, device: &str, epoch_secs: u64, utc_offset_minutes: i32) -> Result<(String, Vec<u8>, usize)> {
+    let record = store
+        .get(NS_LOCAL, "installed", skill_id)?
+        .ok_or_else(|| Error::NotFound(format!("la skill «{skill_id}» non è installata")))?;
+    let version = record.data["version"].as_str().unwrap_or_default();
+    let origin = record.data["source"]["label"].as_str();
+    let (exported, date) = backup::local_time(epoch_secs, utc_offset_minutes)?;
+    let docs = store.export_ns(&skill_ns(skill_id))?;
+    let count = docs.len();
+    let bytes = Backup::new(skill_id, version, origin, &exported, device, docs).to_bytes(MAX_BACKUP_BYTES)?;
+    Ok((backup::file_name(skill_id, &date), bytes, count))
+}
+
+/// Esporta i dati di una skill in un file scelto dall'utente nella finestra del sistema.
+/// Lo fa solo l'app, dalla sua pagina: non è un metodo di `skill_call`, e il ponte non lo
+/// inoltra. `None` se l'utente annulla. `async` perché la finestra blocca finché è aperta.
+#[tauri::command]
+pub async fn skill_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+    id: String,
+    utc_offset_minutes: i32,
+) -> Result<Option<Value>> {
+    state.session.check(&token)?;
+    approved_manifest(&state, &id)?;
+    let epoch_secs = personal_core::store::wall_ms() / 1000;
+    // Prima il contenuto, poi la finestra: se i dati sono troppi lo si dice subito.
+    let (file_name, bytes, documents) = export_backup(&state.store, &id, device_label(platform()), epoch_secs, utc_offset_minutes)?;
+    let Some(path) = files::ask_save(&app, &state, "Esporta i dati", &file_name)? else {
+        return Ok(None);
+    };
+    backup::write_private(&path, &bytes)?;
+    // All'interfaccia torna solo il nome del file, per il messaggio.
+    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(file_name);
+    Ok(Some(json!({ "file": file, "documents": documents })))
 }
 
 /// Apre un link nel browser di sistema. Il plugin non è esposto all'interfaccia:
@@ -679,6 +731,51 @@ mod tests {
         assert!(store.get(NS_LOCAL, "installed", "prova").unwrap().is_none());
         assert_eq!(store.get(&ns, "note", "a").unwrap().unwrap().data, json!(1));
         assert!(store.get(NS_APP, "origins", "prova").unwrap().is_some());
+    }
+
+    fn installata(store: &Store) {
+        let record = json!({ "id": "prova", "version": "1.2.0", "source": { "label": "un_utente/skills", "home": null } });
+        store.put(NS_LOCAL, "installed", "prova", &record).unwrap();
+    }
+
+    #[test]
+    fn l_esportazione_contiene_solo_i_dati_di_quella_skill() {
+        let store = archivio();
+        installata(&store);
+        store.put(&skill_ns("prova"), "note", "a", &json!({ "testo": "uno" })).unwrap();
+        store.put(&skill_ns("prova"), SETTINGS_COLLECTION, SETTINGS_DOC, &json!({ "soglia": 10 })).unwrap();
+        store.put(&skill_ns("altra"), "note", "a", &json!({ "testo": "di un'altra" })).unwrap();
+        store.put(NS_APP, "settings", "main", &json!({ "accent": "#123456" })).unwrap();
+
+        let (name, bytes, count) = export_backup(&store, "prova", "PC Linux", 1_795_801_330, 60).unwrap();
+        assert_eq!(name, "prova-2026-11-27.personal.json");
+        assert_eq!(count, 2);
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["skill"], json!({ "id": "prova", "versione": "1.2.0", "provenienza": "un_utente/skills" }));
+        assert_eq!(file["esportato"], "2026-11-27T18:42:10+01:00");
+        assert_eq!(file["dispositivo"], "PC Linux");
+        let text = String::from_utf8(bytes).unwrap();
+        for absent in ["di un'altra", "#123456", "installed"] {
+            assert!(!text.contains(absent), "{absent}");
+        }
+    }
+
+    #[test]
+    fn non_si_esporta_una_skill_non_installata_ne_con_un_fuso_impossibile() {
+        let store = archivio();
+        store.put(&skill_ns("prova"), "note", "a", &json!(1)).unwrap();
+        assert!(matches!(export_backup(&store, "prova", "PC Linux", 0, 0), Err(Error::NotFound(_))));
+        installata(&store);
+        assert!(export_backup(&store, "prova", "PC Linux", 0, 100_000).is_err());
+        export_backup(&store, "prova", "PC Linux", 0, 0).unwrap();
+    }
+
+    #[test]
+    fn il_nome_del_dispositivo_viene_dalla_piattaforma() {
+        assert_eq!(device_label("linux"), "PC Linux");
+        assert_eq!(device_label("windows"), "PC Windows");
+        assert_eq!(device_label("android"), "Telefono Android");
+        assert_eq!(device_label("freebsd"), "freebsd");
     }
 
     #[test]
