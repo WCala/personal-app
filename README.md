@@ -15,16 +15,7 @@ e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
 - Profilo (mascotte modificabile) e Impostazioni (colore, paese, repository).
 - Paese dell'utente, ricavato dalla lingua del dispositivo o scelto nelle Impostazioni: le skill lo leggono senza chiedere permessi.
 - Impostazioni delle skill: ogni skill dichiara le sue nel manifest, e l'app le mostra e le custodisce.
-- Archivio già pronto per la sincronizzazione tra dispositivi (vedi «Cosa manca»).
-
-## Cosa manca
-
-- **Sincronizzazione telefono–PC.** L'archivio sa già produrre e applicare i cambiamenti
-  (`changes_since`, `apply_remote` in `crates/core/src/store.rs`, con i test); manca il
-  trasporto: abbinamento dei dispositivi e scambio cifrato in rete locale.
-- **Lettura delle notifiche su Android** (serve alla skill dei pagamenti).
-- **Connettori** tra skill: il manifest ha già `kind`, `requires` e `provides`, ma l'app non li usa ancora.
-- Le skill vere: pagamenti e lista desideri.
+- Archivio già pronto per la sincronizzazione tra dispositivi.
 
 ## Avvio
 
@@ -126,22 +117,6 @@ Le skill sono codice scaricato, quindi l'app non si fida:
 Chi controlla un repository controlla comunque quali skill arrivano e con quali permessi:
 proteggi il tuo (ramo `main` protetto, niente collaboratori di cui non ti fidi) e aggiungi
 repository di altri solo se ti fidi di chi li cura.
-
-## Come si lavora sul progetto
-
-- `main` è sempre la versione stabile: ci arriva solo codice che compila e passa i test.
-- Ogni novità nasce su un ramo (`feat/…`, `fix/…`) e arriva su `main` con una pull request.
-- Il progetto non usa i workflow di GitHub: i controlli si lanciano a mano prima di ogni
-  pull request e di nuovo dopo il merge, prima di spingere `main`: `npm run build`
-  (interfaccia) e `npm run test:core` (backend). Prima di lanciarli `git status` non deve
-  mostrare file fuori dal commit: i controlli leggono la cartella, non ciò che finirà su
-  GitHub.
-- Una versione si costruisce sul computer con `npm run tauri build`, una volta per sistema
-  (su Linux escono i pacchetti per Linux, su Windows quelli per Windows), e si allega a
-  mano a una release di GitHub. Il numero di versione è in `src-tauri/tauri.conf.json`; i
-  pacchetti escono in `target/release/bundle/`. Questa procedura non è ancora stata
-  provata; i pacchetti per Linux funzionano solo su sistemi recenti almeno quanto quello
-  su cui sono stati costruiti.
 
 ## Licenza
 
