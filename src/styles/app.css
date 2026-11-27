@@ -401,8 +401,12 @@ code {
   background: none;
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   background: var(--accent-soft);
+}
+
+.icon-btn:disabled {
+  opacity: 0.45;
 }
 
 .row {
@@ -1152,6 +1156,9 @@ select {
 }
 
 .host-bar {
+  /* Sopra il riquadro della skill: il menu «Altre azioni» scende sopra di lui. */
+  position: relative;
+  z-index: 1;
   flex: none;
   display: flex;
   align-items: center;
@@ -1170,12 +1177,7 @@ select {
 }
 
 /* Il menu «Altre azioni» della skill aperta. Cresce dal bottone che lo apre, come il
-   catalogo cresce dall'anello; sta sopra il riquadro della skill. */
-.host-bar {
-  position: relative;
-  z-index: 1;
-}
-
+   catalogo cresce dall'anello. */
 .actions {
   position: relative;
   flex: none;
@@ -1241,20 +1243,20 @@ select {
   margin: 12px 14px 0;
 }
 
-/* L'esito di un'esportazione o di un'importazione: resta finché non lo si chiude. */
-.host-done {
+/* L'esito di un'azione, o il suo errore: resta finché non lo si chiude. */
+.host-notice {
   display: flex;
   align-items: center;
   gap: 8px;
   padding-right: 6px;
 }
 
-.host-done span {
+.host-notice span {
   flex: 1;
   min-width: 0;
 }
 
-.host-done .icon-btn {
+.host-notice .icon-btn {
   flex: none;
   width: 34px;
   height: 34px;

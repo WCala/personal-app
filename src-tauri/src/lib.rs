@@ -80,15 +80,17 @@ mod tests {
 
     /// I comandi dei plugin non chiedono la chiave di sessione: li ferma solo la capability, e
     /// su Linux e Android un riquadro di skill potrebbe chiamarli come la pagina principale.
-    /// Le finestre dei file si aprono dal backend (`files.rs`), quindi all'interfaccia non
-    /// servono permessi né per le finestre né per i file.
+    /// All'interfaccia vanno quindi solo gli eventi e i comandi dell'app (`allow-…`, quelli di
+    /// `build.rs`, che la chiave la chiedono): nessun permesso di un plugin o del nucleo di
+    /// Tauri (hanno tutti un prefisso con i due punti). Le finestre dei file si aprono dal
+    /// backend (`files.rs`), e non ne hanno bisogno.
     #[test]
-    fn all_interfaccia_non_va_nessun_permesso_per_finestre_e_file() {
+    fn all_interfaccia_vanno_solo_gli_eventi_e_i_comandi_dell_app() {
         let capability: Value = serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
         for permission in capability["permissions"].as_array().unwrap() {
-            // Un permesso può essere un nome oppure un oggetto con `identifier`.
-            let name = permission.as_str().or_else(|| permission["identifier"].as_str()).unwrap();
-            assert!(!name.starts_with("dialog:") && !name.starts_with("fs:"), "{name}");
+            let name = permission.as_str().expect("un permesso con un ambito va discusso prima");
+            let event = matches!(name, "core:event:allow-listen" | "core:event:allow-unlisten");
+            assert!(event || (name.starts_with("allow-") && !name.contains(':')), "{name}");
         }
     }
 

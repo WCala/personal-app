@@ -9,7 +9,7 @@ export type Action = {
 };
 
 /** Il bottone «Altre azioni» con il suo menu, che cresce dal bottone. */
-export default function ActionsMenu({ actions }: { actions: Action[] }) {
+export default function ActionsMenu({ actions, disabled }: { actions: Action[]; disabled?: boolean }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
@@ -44,7 +44,10 @@ export default function ActionsMenu({ actions }: { actions: Action[] }) {
     e.preventDefault();
     const items = [...(root.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]") ?? [])];
     const at = items.indexOf(document.activeElement as HTMLButtonElement);
-    items[(at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
+    const down = e.key === "ArrowDown";
+    // Con il fuoco fuori dalle voci si parte dalla prima, o dall'ultima andando in su.
+    const next = at < 0 ? (down ? 0 : items.length - 1) : (at + (down ? 1 : items.length - 1)) % items.length;
+    items[next]?.focus();
   };
 
   return (
@@ -56,6 +59,7 @@ export default function ActionsMenu({ actions }: { actions: Action[] }) {
         aria-label="Altre azioni"
         aria-haspopup="menu"
         aria-expanded={open}
+        disabled={disabled}
         onClick={() => setOpen((v) => !v)}
       >
         <Icon name="more" />
@@ -69,6 +73,9 @@ export default function ActionsMenu({ actions }: { actions: Action[] }) {
                 role="menuitem"
                 className={"actions-item" + (a.danger ? " is-danger" : "")}
                 onClick={() => {
+                  // Il fuoco torna al bottone prima che la voce sparisca: la finestra che
+                  // si apre ora lo ritroverà lì quando si chiude.
+                  toggle.current?.focus();
                   setOpen(false);
                   a.onSelect();
                 }}
