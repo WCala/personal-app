@@ -7,9 +7,9 @@
 //! così si propagano anche loro.
 //!
 //! Namespace:
-//! - `app`        impostazioni, profilo, elenco delle skill installate (sincronizzato)
+//! - `app`        impostazioni, profilo, provenienza delle skill (sincronizzato)
 //! - `skill:<id>` dati privati di una skill (sincronizzato)
-//! - `local`      dati di questo solo dispositivo (mai sincronizzato)
+//! - `local`      dati di questo solo dispositivo, tra cui le skill installate (mai sincronizzato)
 
 use crate::error::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -57,6 +57,51 @@ pub struct Change {
     pub hlc: String,
 }
 
+/// Un documento vivo con il suo HLC: ciò che entra in un file di backup e ne esce.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredDoc {
+    pub collection: String,
+    pub id: String,
+    pub data: Value,
+    pub hlc: String,
+}
+
+/// Come entrano in archivio i documenti di un file di backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    /// Unisce: dove c'è già una versione più recente, anche una lapide, resta quella.
+    Merge,
+    /// Ripristina: ogni documento del file viene riscritto come una modifica fatta ora.
+    Restore,
+}
+
+/// Com'è andata un'importazione.
+#[derive(Debug, Default, PartialEq)]
+pub struct ImportOutcome {
+    /// Raccolta e id dei documenti scritti.
+    pub written: Vec<(String, String)>,
+    /// Lasciati stare perché nell'archivio c'è una versione più recente.
+    pub older: usize,
+    /// Lasciati stare perché nell'archivio c'è la stessa versione.
+    pub same: usize,
+}
+
+/// Di quanto l'HLC di un cambiamento che arriva da fuori (un file, un altro dispositivo)
+/// può stare avanti rispetto all'orologio di questo dispositivo.
+pub const MAX_FUTURE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// L'HLC ha la forma che scrive l'archivio.
+pub fn is_hlc(hlc: &str) -> bool {
+    parse_hlc(hlc).is_some()
+}
+
+/// L'HLC ha la forma giusta e non sta oltre 24 ore nel futuro rispetto a `now_ms`: un
+/// orologio sbagliato, o un file scritto apposta, non deve vincere per sempre.
+pub fn is_acceptable_hlc(hlc: &str, now_ms: u64) -> bool {
+    parse_hlc(hlc).is_some_and(|(ms, _)| ms <= now_ms.saturating_add(MAX_FUTURE_MS))
+}
+
 struct Clock {
     ms: u64,
     counter: u32,
@@ -68,7 +113,7 @@ pub struct Store {
     device_id: String,
 }
 
-fn wall_ms() -> u64 {
+pub fn wall_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -94,13 +139,36 @@ fn valid_name(s: &str, max: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
 }
 
-fn check_key(collection: &str, id: &str) -> Result<()> {
+pub(crate) fn check_key(collection: &str, id: &str) -> Result<()> {
     if !valid_name(collection, 64) {
         return Err(Error::invalid("Nome della raccolta non valido"));
     }
     if !valid_name(id, 128) {
         return Err(Error::invalid("Id del documento non valido"));
     }
+    Ok(())
+}
+
+/// L'ultimo numero d'ordine dato a una modifica. Di solito è il più alto tra le righe; ma
+/// le righe si possono anche cancellare davvero (`drop_namespace`, la migrazione), e allora
+/// vale quello messo da parte in `meta`: chi ha già ricevuto i cambiamenti fino a un certo
+/// numero non deve perdersi una modifica nuova che lo riprende.
+fn last_seq(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(seq) FROM docs), 0),
+                    COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq'), 0))",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Da chiamare prima di cancellare righe: mette da parte l'ultimo numero d'ordine.
+fn keep_seq(conn: &Connection) -> rusqlite::Result<()> {
+    let last = last_seq(conn)?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('seq', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [last.to_string()],
+    )?;
     Ok(())
 }
 
@@ -224,7 +292,7 @@ impl Store {
     fn write(&self, ns: &str, coll: &str, id: &str, data: &str, hlc: &str, deleted: bool) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM docs", [], |r| r.get(0))?;
+        let seq = last_seq(&tx)? + 1;
         tx.execute(
             "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -266,6 +334,93 @@ impl Store {
         Ok(out)
     }
 
+    /// Quanti byte occupano, come testo JSON, i documenti vivi di un namespace: per dire che
+    /// sono troppi da esportare prima di caricarli tutti in memoria.
+    pub fn ns_bytes(&self, ns: &str) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
+        Ok(bytes as u64)
+    }
+
+    /// Tutti i documenti vivi di un namespace con il loro HLC, in ordine di raccolta e di id.
+    /// Niente lapidi e nessun tetto: è ciò che si esporta.
+    pub fn export_ns(&self, ns: &str) -> Result<Vec<StoredDoc>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT collection, id, data, hlc FROM docs WHERE ns=?1 AND deleted=0 ORDER BY collection, id")?;
+        let rows = stmt.query_map([ns], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (collection, id, data, hlc) = row?;
+            out.push(StoredDoc { collection, id, data: serde_json::from_str(&data)?, hlc });
+        }
+        Ok(out)
+    }
+
+    /// Scrive in un namespace i documenti di un file di backup, tutti in una transazione: se
+    /// uno non è valido non entra nulla. Chi chiama ha già controllato il file; qui si
+    /// ricontrolla ciò che l'archivio non può accettare da nessuno.
+    pub fn import(&self, ns: &str, docs: &[StoredDoc], mode: ImportMode) -> Result<ImportOutcome> {
+        let mut out = ImportOutcome::default();
+        let mut newest: Option<&str> = None;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut seq = last_seq(&tx)?;
+        for doc in docs {
+            check_key(&doc.collection, &doc.id)?;
+            if doc.data.is_null() {
+                return Err(Error::invalid("Un documento senza contenuto non si può importare"));
+            }
+            let text = serde_json::to_string(&doc.data)?;
+            if text.len() > MAX_DOC_BYTES {
+                return Err(Error::invalid("Documento troppo grande (max 256 KB)"));
+            }
+            if !is_hlc(&doc.hlc) {
+                return Err(Error::invalid("Data di modifica di un documento non valida"));
+            }
+            let hlc = match mode {
+                ImportMode::Restore => self.tick(),
+                ImportMode::Merge => {
+                    let current: Option<String> = tx
+                        .query_row(
+                            "SELECT hlc FROM docs WHERE ns=?1 AND collection=?2 AND id=?3",
+                            params![ns, doc.collection, doc.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match current.as_deref() {
+                        Some(cur) if cur == doc.hlc => {
+                            out.same += 1;
+                            continue;
+                        }
+                        Some(cur) if cur > doc.hlc.as_str() => {
+                            out.older += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    newest = newest.max(Some(doc.hlc.as_str()));
+                    doc.hlc.clone()
+                }
+            };
+            seq += 1;
+            tx.execute(
+                "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                 ON CONFLICT (ns, collection, id) DO UPDATE SET
+                   data = excluded.data, hlc = excluded.hlc, deleted = 0, seq = excluded.seq",
+                params![ns, doc.collection, doc.id, text, hlc, seq],
+            )?;
+            out.written.push((doc.collection.clone(), doc.id.clone()));
+        }
+        tx.commit()?;
+        drop(conn);
+        // Solo a cose fatte: un file rifiutato non deve spostare l'orologio.
+        if let Some(hlc) = newest {
+            self.observe(hlc);
+        }
+        Ok(out)
+    }
+
     /// Cancella (con lapide) tutti i documenti di un namespace. Restituisce quanti erano.
     pub fn purge_namespace(&self, ns: &str) -> Result<usize> {
         let keys: Vec<(String, String)> = {
@@ -279,6 +434,35 @@ impl Store {
             self.write(ns, coll, id, "null", &hlc, true)?;
         }
         Ok(keys.len())
+    }
+
+    /// Cancella fisicamente tutto un namespace, lapidi comprese: i dati spariscono da questo
+    /// dispositivo e agli altri non arriva nulla. Restituisce quanti documenti erano vivi.
+    pub fn drop_namespace(&self, ns: &str) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let live: i64 = tx.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
+        keep_seq(&tx)?;
+        tx.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
+        tx.commit()?;
+        Ok(live as usize)
+    }
+
+    /// Le skill installate sono di ogni dispositivo: le prime versioni le tenevano in
+    /// `app/installed`, ora stanno in `local/installed`. Sposta quelle rimaste di là e
+    /// restituisce quante erano. Si può ripetere: la seconda volta non trova nulla.
+    /// Niente lapidi: quei documenti non sono mai usciti da questo dispositivo.
+    pub fn migrate_installed(&self) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        keep_seq(&tx)?;
+        // Una lapide in `local` non serve a nessuno, e terrebbe occupato il posto.
+        tx.execute("DELETE FROM docs WHERE ns='local' AND collection='installed' AND deleted=1", [])?;
+        // Se in `local` c'è già la stessa skill, resta quella: la riga di `app` non si sposta.
+        let moved = tx.execute("UPDATE OR IGNORE docs SET ns='local' WHERE ns='app' AND collection='installed' AND deleted=0", [])?;
+        tx.execute("DELETE FROM docs WHERE ns='app' AND collection='installed'", [])?;
+        tx.commit()?;
+        Ok(moved)
     }
 
     // ---- Sincronizzazione -------------------------------------------------
@@ -499,6 +683,315 @@ mod tests {
         sync(&a, &b);
         assert!(b.list("skill:x", "c", None, None).unwrap().is_empty());
         assert!(b.list("skill:x", "d", None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn drop_namespace_cancella_le_righe_senza_lasciare_lapidi() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put("skill:x", "c", "1", &json!(1)).unwrap();
+        s.put("skill:x", "c", "2", &json!(2)).unwrap();
+        s.put("skill:x", SETTINGS_COLLECTION, SETTINGS_DOC, &json!({})).unwrap();
+        s.delete("skill:x", "c", "2").unwrap();
+        s.put("skill:y", "c", "1", &json!("altra skill")).unwrap();
+        s.put(NS_APP, "settings", "main", &json!({})).unwrap();
+
+        // Due documenti vivi e una lapide: se ne vanno tutti e tre.
+        assert_eq!(s.drop_namespace("skill:x").unwrap(), 2);
+        assert!(s.get("skill:x", "c", "1").unwrap().is_none());
+        // `changes_since` restituisce anche le lapidi: del namespace non deve restare nulla.
+        let (rest, _) = s.changes_since(0, 100).unwrap();
+        assert_eq!(rest.iter().map(|c| c.ns.as_str()).collect::<Vec<_>>(), ["skill:y", "app"]);
+        // Ripeterlo non fa danni.
+        assert_eq!(s.drop_namespace("skill:x").unwrap(), 0);
+    }
+
+    /// Tutte le righe, lapidi e `local` compresi, così come sono nell'archivio.
+    fn rows(s: &Store) -> Vec<(String, String, String, String, String, i32)> {
+        let conn = s.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT ns, collection, id, data, hlc, deleted FROM docs ORDER BY ns, collection, id").unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap();
+        rows.collect::<std::result::Result<_, _>>().unwrap()
+    }
+
+    /// Il cursore di chi ha già ricevuto tutto: una modifica fatta dopo deve stare oltre.
+    fn cursor(s: &Store) -> i64 {
+        s.changes_since(0, 10_000).unwrap().1
+    }
+
+    #[test]
+    fn dopo_una_cancellazione_fisica_le_modifiche_nuove_restano_oltre_il_cursore() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put(NS_APP, "settings", "main", &json!(1)).unwrap();
+        s.put("skill:x", "c", "1", &json!(1)).unwrap();
+        s.put("skill:x", "c", "2", &json!(2)).unwrap();
+        let seen = cursor(&s);
+
+        // Le righe più recenti spariscono: il numero d'ordine non deve ripartire da lì.
+        s.drop_namespace("skill:x").unwrap();
+        s.put(NS_APP, "profile", "main", &json!("dopo")).unwrap();
+        let (next, _) = s.changes_since(seen, 100).unwrap();
+        assert_eq!(next.iter().map(|c| c.collection.as_str()).collect::<Vec<_>>(), ["profile"]);
+
+        // Lo stesso con un'importazione, e con la migrazione.
+        let seen = cursor(&s);
+        s.drop_namespace(NS_APP).unwrap();
+        s.import("skill:y", &[stored("c", "1", json!(1), &hlc_at(-1000))], ImportMode::Merge).unwrap();
+        assert_eq!(s.changes_since(seen, 100).unwrap().0.len(), 1);
+
+        let seen = cursor(&s);
+        s.put(NS_APP, "installed", "note", &json!({})).unwrap();
+        s.migrate_installed().unwrap();
+        s.put(NS_APP, "profile", "main", &json!("dopo la migrazione")).unwrap();
+        assert_eq!(s.changes_since(seen, 100).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn il_numero_d_ordine_non_riparte_nemmeno_riaprendo_l_archivio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.sqlite");
+        let seen = {
+            let s = Store::open(&path).unwrap();
+            s.put("skill:x", "c", "1", &json!(1)).unwrap();
+            s.put("skill:x", "c", "2", &json!(2)).unwrap();
+            let seen = cursor(&s);
+            s.drop_namespace("skill:x").unwrap();
+            seen
+        };
+        let s = Store::open(&path).unwrap();
+        s.put(NS_APP, "profile", "main", &json!("dopo")).unwrap();
+        assert_eq!(s.changes_since(seen, 100).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn la_migrazione_sposta_le_installate_in_local_e_si_puo_ripetere() {
+        let s = Store::open_in_memory("a").unwrap();
+        let note = json!({ "id": "note", "version": "1.0.0" });
+        s.put(NS_APP, "installed", "note", &note).unwrap();
+        s.put(NS_APP, "installed", "tolta", &json!({ "id": "tolta" })).unwrap();
+        s.delete(NS_APP, "installed", "tolta").unwrap();
+        s.put(NS_APP, "settings", "main", &json!({ "accent": "#123456" })).unwrap();
+        s.put("skill:note", "c", "1", &json!(1)).unwrap();
+
+        assert_eq!(s.migrate_installed().unwrap(), 1);
+        assert_eq!(s.get(NS_LOCAL, "installed", "note").unwrap().unwrap().data, note);
+        let once = rows(&s);
+        // In `app/installed` non resta nulla, nemmeno la lapide della skill tolta; il resto non si tocca.
+        let keys: Vec<_> = once.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str())).collect();
+        assert_eq!(keys, [("app", "settings", "main"), ("local", "installed", "note"), ("skill:note", "c", "1")]);
+
+        assert_eq!(s.migrate_installed().unwrap(), 0);
+        assert_eq!(rows(&s), once);
+    }
+
+    #[test]
+    fn la_migrazione_non_sovrascrive_cio_che_e_gia_in_local() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put(NS_LOCAL, "installed", "note", &json!({ "version": "2.0.0" })).unwrap();
+        s.put(NS_APP, "installed", "note", &json!({ "version": "1.0.0" })).unwrap();
+
+        assert_eq!(s.migrate_installed().unwrap(), 0);
+        assert_eq!(s.get(NS_LOCAL, "installed", "note").unwrap().unwrap().data["version"], "2.0.0");
+        assert!(s.get(NS_APP, "installed", "note").unwrap().is_none());
+    }
+
+    #[test]
+    fn la_migrazione_passa_sopra_una_lapide_rimasta_in_local() {
+        // Una skill tolta con l'app nuova e poi reinstallata con una di prima.
+        let s = Store::open_in_memory("a").unwrap();
+        s.put(NS_LOCAL, "installed", "note", &json!({ "version": "1.0.0" })).unwrap();
+        s.delete(NS_LOCAL, "installed", "note").unwrap();
+        s.put(NS_APP, "installed", "note", &json!({ "version": "1.1.0" })).unwrap();
+
+        assert_eq!(s.migrate_installed().unwrap(), 1);
+        assert_eq!(s.get(NS_LOCAL, "installed", "note").unwrap().unwrap().data["version"], "1.1.0");
+        assert_eq!(rows(&s).len(), 1);
+    }
+
+    #[test]
+    fn la_migrazione_lascia_stare_un_archivio_senza_skill() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put(NS_APP, "settings", "main", &json!({})).unwrap();
+        let before = rows(&s);
+        assert_eq!(s.migrate_installed().unwrap(), 0);
+        assert_eq!(rows(&s), before);
+    }
+
+    #[test]
+    fn un_hlc_che_arriva_da_fuori_non_puo_stare_oltre_24_ore_nel_futuro() {
+        let now = 1_800_000_000_000u64;
+        let at = |ms: u64| format!("{ms:012x}-0000-altro");
+        assert!(is_acceptable_hlc(&at(now - 1), now));
+        assert!(is_acceptable_hlc(&at(now + MAX_FUTURE_MS), now));
+        assert!(!is_acceptable_hlc(&at(now + MAX_FUTURE_MS + 1), now));
+        for bad in ["", "ieri", "0123-0000-altro", "0000000000zz-0000-altro", "000000000001-0000-", "000000000001-0000-a b"] {
+            assert!(!is_hlc(bad), "{bad}");
+            assert!(!is_acceptable_hlc(bad, now), "{bad}");
+        }
+        assert!(is_hlc(&at(now + 10 * MAX_FUTURE_MS)));
+    }
+
+    #[test]
+    fn export_ns_da_i_documenti_vivi_di_un_solo_namespace_in_ordine() {
+        let s = Store::open_in_memory("a").unwrap();
+        let b = s.put("skill:x", "note", "b", &json!("due")).unwrap();
+        let a = s.put("skill:x", "note", "a", &json!("uno")).unwrap();
+        let set = s.put("skill:x", SETTINGS_COLLECTION, SETTINGS_DOC, &json!({ "soglia": 3 })).unwrap();
+        s.put("skill:x", "note", "c", &json!("tre")).unwrap();
+        s.delete("skill:x", "note", "c").unwrap();
+        s.put("skill:y", "note", "a", &json!("altra skill")).unwrap();
+        s.put(NS_APP, "settings", "main", &json!({})).unwrap();
+        s.put(NS_LOCAL, "installed", "x", &json!({})).unwrap();
+
+        let doc = |collection: &str, id: &str, data: Value, hlc: String| StoredDoc { collection: collection.into(), id: id.into(), data, hlc };
+        assert_eq!(
+            s.export_ns("skill:x").unwrap(),
+            [
+                doc(SETTINGS_COLLECTION, SETTINGS_DOC, json!({ "soglia": 3 }), set.updated),
+                doc("note", "a", json!("uno"), a.updated),
+                doc("note", "b", json!("due"), b.updated),
+            ]
+        );
+        assert!(s.export_ns("skill:nessuna").unwrap().is_empty());
+    }
+
+    #[test]
+    fn export_ns_non_ha_il_tetto_di_list() {
+        let s = Store::open_in_memory("a").unwrap();
+        for i in 0..=MAX_LIST {
+            s.put("skill:x", "note", &format!("n{i:05}"), &json!(i)).unwrap();
+        }
+        assert_eq!(s.list("skill:x", "note", None, None).unwrap().len(), MAX_LIST as usize);
+        assert_eq!(s.export_ns("skill:x").unwrap().len(), MAX_LIST as usize + 1);
+    }
+
+    fn stored(collection: &str, id: &str, data: Value, hlc: &str) -> StoredDoc {
+        StoredDoc { collection: collection.into(), id: id.into(), data, hlc: hlc.into() }
+    }
+
+    /// Un HLC di un altro dispositivo, `ms` millisecondi dopo (o prima di) adesso.
+    fn hlc_at(delta_ms: i64) -> String {
+        format!("{:012x}-0000-altro", (wall_ms() as i64 + delta_ms) as u64)
+    }
+
+    #[test]
+    fn importa_scrive_cio_che_manca_con_l_hlc_del_file() {
+        let s = Store::open_in_memory("qui").unwrap();
+        let docs = [stored("note", "a", json!("uno"), &hlc_at(-5000)), stored(SETTINGS_COLLECTION, SETTINGS_DOC, json!({ "soglia": 3 }), &hlc_at(-4000))];
+
+        let out = s.import("skill:x", &docs, ImportMode::Merge).unwrap();
+        assert_eq!(out.written, [("note".to_string(), "a".to_string()), (SETTINGS_COLLECTION.to_string(), SETTINGS_DOC.to_string())]);
+        assert_eq!((out.older, out.same), (0, 0));
+        assert_eq!(s.get("skill:x", "note", "a").unwrap().unwrap(), Doc { id: "a".into(), data: json!("uno"), updated: docs[0].hlc.clone() });
+        // Solo nel namespace indicato.
+        assert_eq!(rows(&s).iter().filter(|r| r.0 != "skill:x").count(), 0);
+    }
+
+    #[test]
+    fn importa_non_perde_una_versione_locale_piu_recente() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "a", &json!("la mia, più recente")).unwrap();
+        s.put("skill:x", "note", "b", &json!("cancellata dopo il backup")).unwrap();
+        s.delete("skill:x", "note", "b").unwrap();
+        let before = rows(&s);
+
+        let docs = [stored("note", "a", json!("dal file"), &hlc_at(-60_000)), stored("note", "b", json!("dal file"), &hlc_at(-60_000))];
+        let out = s.import("skill:x", &docs, ImportMode::Merge).unwrap();
+        assert!(out.written.is_empty());
+        assert_eq!((out.older, out.same), (2, 0));
+        // Né il documento né la lapide sono cambiati.
+        assert_eq!(rows(&s), before);
+    }
+
+    #[test]
+    fn importa_non_riscrive_un_documento_identico() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "a", &json!("uno")).unwrap();
+        let docs = s.export_ns("skill:x").unwrap();
+        let before = rows(&s);
+
+        let out = s.import("skill:x", &docs, ImportMode::Merge).unwrap();
+        assert!(out.written.is_empty());
+        assert_eq!((out.older, out.same), (0, 1));
+        assert_eq!(rows(&s), before);
+    }
+
+    #[test]
+    fn importa_sostituisce_una_versione_locale_piu_vecchia_e_porta_avanti_l_orologio() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "a", &json!("la mia, vecchia")).unwrap();
+        let ahead = hlc_at(3_600_000);
+
+        let out = s.import("skill:x", &[stored("note", "a", json!("dal file"), &ahead)], ImportMode::Merge).unwrap();
+        assert_eq!(out.written.len(), 1);
+        assert_eq!(s.get("skill:x", "note", "a").unwrap().unwrap().updated, ahead);
+        // La prossima modifica fatta qui deve vincere su ciò che è appena entrato.
+        assert!(s.put("skill:x", "note", "a", &json!("di nuovo mia")).unwrap().updated > ahead);
+    }
+
+    #[test]
+    fn importa_riporta_un_documento_cancellato_prima_della_versione_del_file() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "a", &json!("vecchia")).unwrap();
+        s.delete("skill:x", "note", "a").unwrap();
+        let newer = hlc_at(60_000);
+
+        let out = s.import("skill:x", &[stored("note", "a", json!("dal file, più recente"), &newer)], ImportMode::Merge).unwrap();
+        assert_eq!((out.written.len(), out.older, out.same), (1, 0, 0));
+        assert_eq!(s.get("skill:x", "note", "a").unwrap().unwrap(), Doc { id: "a".into(), data: json!("dal file, più recente"), updated: newer });
+    }
+
+    #[test]
+    fn ns_bytes_conta_i_documenti_vivi_di_un_namespace() {
+        let s = Store::open_in_memory("a").unwrap();
+        assert_eq!(s.ns_bytes("skill:x").unwrap(), 0);
+        s.put("skill:x", "note", "a", &json!("città")).unwrap();
+        s.put("skill:x", "note", "b", &json!({ "n": 1 })).unwrap();
+        s.put("skill:x", "note", "c", &json!("cancellata")).unwrap();
+        s.delete("skill:x", "note", "c").unwrap();
+        s.put("skill:y", "note", "a", &json!("un'altra skill, molto più lunga")).unwrap();
+        // "città" con le virgolette: 8 byte in UTF-8; {"n":1}: 7.
+        assert_eq!(s.ns_bytes("skill:x").unwrap(), 15);
+    }
+
+    #[test]
+    fn ripristina_vince_sulle_versioni_piu_recenti_e_sulle_lapidi() {
+        let s = Store::open_in_memory("qui").unwrap();
+        let newer = s.put("skill:x", "note", "a", &json!("la mia, più recente")).unwrap();
+        s.put("skill:x", "note", "b", &json!("cancellata dopo il backup")).unwrap();
+        s.delete("skill:x", "note", "b").unwrap();
+        s.put("skill:x", "note", "c", &json!("nata dopo il backup")).unwrap();
+
+        let docs = [stored("note", "a", json!("dal file"), &hlc_at(-60_000)), stored("note", "b", json!("dal file"), &hlc_at(-60_000))];
+        let out = s.import("skill:x", &docs, ImportMode::Restore).unwrap();
+        assert_eq!(out.written.len(), 2);
+        assert_eq!((out.older, out.same), (0, 0));
+        let a = s.get("skill:x", "note", "a").unwrap().unwrap();
+        assert_eq!(a.data, json!("dal file"));
+        // Un HLC nuovo, di questo dispositivo: vincerà anche sugli altri dispositivi.
+        assert!(a.updated > newer.updated && a.updated.ends_with("-qui"), "{}", a.updated);
+        assert_eq!(s.get("skill:x", "note", "b").unwrap().unwrap().data, json!("dal file"));
+        // Ciò che non è nel file resta.
+        assert_eq!(s.get("skill:x", "note", "c").unwrap().unwrap().data, json!("nata dopo il backup"));
+    }
+
+    #[test]
+    fn un_importazione_che_fallisce_a_meta_non_lascia_nulla() {
+        let s = Store::open_in_memory("qui").unwrap();
+        s.put("skill:x", "note", "z", &json!("già qui")).unwrap();
+        let before = rows(&s);
+        let good = stored("note", "a", json!("uno"), &hlc_at(-1000));
+        for bad in [
+            stored("nome non valido", "b", json!(2), &hlc_at(-1000)),
+            stored("note", "a/b", json!(2), &hlc_at(-1000)),
+            stored("note", "b", json!(null), &hlc_at(-1000)),
+            stored("note", "b", json!("x".repeat(MAX_DOC_BYTES + 1)), &hlc_at(-1000)),
+            stored("note", "b", json!(2), "non è un hlc"),
+        ] {
+            for mode in [ImportMode::Merge, ImportMode::Restore] {
+                assert!(s.import("skill:x", &[good.clone(), bad.clone()], mode).is_err(), "{bad:?}");
+                assert_eq!(rows(&s), before, "{bad:?}");
+            }
+        }
     }
 
     #[test]

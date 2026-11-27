@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import { exportMessage, importMessage } from "../lib/backup";
 import { attachBridge, type BridgeHandle } from "../lib/bridge";
-import type { AppInfo, Backend, Installed } from "../lib/types";
+import type { AppInfo, Backend, ImportMode, Installed } from "../lib/types";
+import ActionsMenu from "./ActionsMenu";
 import Confirm from "./Confirm";
 import Icon from "./Icon";
+import ImportDialog from "./ImportDialog";
 import SkillIcon from "./SkillIcon";
 
 type Props = {
@@ -18,9 +21,15 @@ type Props = {
 export default function SkillHost({ skill, info, backend, accent, onBack, onDownload, onUninstall }: Props) {
   const frame = useRef<HTMLIFrameElement>(null);
   const bridge = useRef<BridgeHandle | null>(null);
-  const [asking, setAsking] = useState(false);
+  // La finestra dell'app aperta, se ce n'è una: una richiesta della skill aspetta che si chiuda.
+  const [dialog, setDialog] = useState<"uninstall" | "export" | "import" | null>(null);
   const [deleteData, setDeleteData] = useState(false);
-  const [error, setError] = useState("");
+  // Com'è andata l'ultima azione: l'esito di un'esportazione o di un'importazione, o un errore.
+  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  // La finestra dei file del sistema è aperta, o il file è in lavorazione. Su Linux quella
+  // finestra non blocca l'app: intanto non si avviano altre azioni.
+  const [busy, setBusy] = useState(false);
+  const failed = (e: unknown) => setNotice({ text: e instanceof Error ? e.message : String(e), error: true });
   // La skill ha chiesto di aprire un link: aspetta la risposta dell'utente.
   const [opening, setOpening] = useState<{ url: string; answer: (ok: boolean) => void } | null>(null);
   const answerOpening = (ok: boolean) => {
@@ -52,13 +61,38 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   useEffect(() => bridge.current?.setAccent(accent), [accent]);
 
   const uninstall = async () => {
-    setAsking(false);
+    setDialog(null);
     try {
       await onUninstall(deleteData);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      failed(e);
     }
   };
+
+  /** Un'azione che passa dalla finestra dei file: `null` vuol dire che l'utente l'ha chiusa senza scegliere. */
+  const withFile = async (action: () => Promise<string | null>) => {
+    setDialog(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const text = await action();
+      if (text) setNotice({ text, error: false });
+    } catch (e) {
+      failed(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const exportData = () =>
+    withFile(async () => {
+      const outcome = await backend.exportSkill(skill.id);
+      return outcome && exportMessage(outcome);
+    });
+  const importData = (mode: ImportMode) =>
+    withFile(async () => {
+      const outcome = await backend.importSkill(skill.id, mode);
+      return outcome && importMessage(mode, outcome);
+    });
 
   return (
     <section className="host">
@@ -68,12 +102,24 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         </button>
         <SkillIcon src={skill.icon} name={skill.name} size={36} />
         <h1>{skill.name}</h1>
-        <button type="button" className="btn btn-quiet" onClick={() => setAsking(true)}>
-          Disinstalla
-        </button>
+        <ActionsMenu
+          disabled={busy}
+          actions={[
+            { label: "Esporta i dati", onSelect: () => setDialog("export") },
+            { label: "Importa i dati", onSelect: () => setDialog("import") },
+            { label: "Disinstalla", danger: true, onSelect: () => setDialog("uninstall") },
+          ]}
+        />
       </header>
 
-      {error && <p className="notice is-error" role="alert">{error}</p>}
+      {notice && (
+        <p className={"notice host-notice" + (notice.error ? " is-error" : "")} role={notice.error ? "alert" : "status"}>
+          <span>{notice.text}</span>
+          <button type="button" className="icon-btn" onClick={() => setNotice(null)} aria-label="Chiudi il messaggio">
+            <Icon name="close" size={18} />
+          </button>
+        </p>
+      )}
 
       {skill.present ? (
         // sandbox senza allow-same-origin: la skill ha un'origine tutta sua, non può
@@ -97,8 +143,8 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         </div>
       )}
 
-      {/* Mai sopra la conferma di disinstallazione: la richiesta aspetta che quella si chiuda. */}
-      {opening && !asking && (
+      {/* Mai sopra un'altra finestra dell'app: la richiesta aspetta che quella si chiuda. */}
+      {opening && !dialog && (
         <Confirm
           title="Aprire questa pagina nel browser?"
           confirmLabel="Apri"
@@ -112,13 +158,27 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         </Confirm>
       )}
 
-      {asking && (
+      {dialog === "export" && (
+        <Confirm
+          title={`Esportare i dati di ${skill.name}?`}
+          confirmLabel="Esporta"
+          onConfirm={exportData}
+          onCancel={() => setDialog(null)}
+        >
+          <p>Il file contiene i tuoi dati in chiaro: tienilo in un posto sicuro.</p>
+          <p>Scegli tu dove salvarlo. Ci vanno i dati e le impostazioni di questa skill, nient'altro.</p>
+        </Confirm>
+      )}
+
+      {dialog === "import" && <ImportDialog skillName={skill.name} onChoose={importData} onCancel={() => setDialog(null)} />}
+
+      {dialog === "uninstall" && (
         <Confirm
           title={`Disinstallare ${skill.name}?`}
           confirmLabel="Disinstalla"
           danger
           onConfirm={uninstall}
-          onCancel={() => setAsking(false)}
+          onCancel={() => setDialog(null)}
         >
           <p>La skill viene tolta dall'app. Puoi riscaricarla quando vuoi.</p>
           <label className="check">

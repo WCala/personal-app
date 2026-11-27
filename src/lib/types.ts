@@ -65,7 +65,7 @@ export type Installed = {
   installedAt: string;
   source?: SourceRef | null;
   creator?: string | null;
-  /** I file sono su questo dispositivo (l'elenco delle skill, in futuro, arriva anche dagli altri). */
+  /** I file sono su questo dispositivo: mancano se l'archivio c'è e la cartella delle skill no. */
   present: boolean;
 };
 
@@ -99,6 +99,13 @@ export type AvatarConfig = {
 
 export type StoreChange = { ns: string; collection: string; id: string };
 
+/** Un'esportazione riuscita: il nome del file scelto e quanti documenti contiene. */
+export type ExportOutcome = { file: string; documents: number };
+/** `merge` unisce (resta la versione più recente); `restore` fa vincere il file su tutto. */
+export type ImportMode = "merge" | "restore";
+/** Documenti scritti, lasciati perché più vecchi di quelli presenti, lasciati perché uguali. */
+export type ImportOutcome = { imported: number; older: number; same: number };
+
 export interface Backend {
   info(): Promise<AppInfo>;
   getDoc<T>(scope: "app" | "local", collection: string, id: string): Promise<T | null>;
@@ -109,6 +116,9 @@ export interface Backend {
   installed(): Promise<Installed[]>;
   install(id: string, onProgress: (done: number, total: number) => void, allowOriginChange?: boolean): Promise<Installed>;
   uninstall(id: string, deleteData: boolean): Promise<void>;
+  /** Il file lo sceglie l'utente nella finestra del sistema. `null` se annulla. */
+  exportSkill(id: string): Promise<ExportOutcome | null>;
+  importSkill(id: string, mode: ImportMode): Promise<ImportOutcome | null>;
   skillCall(skillId: string, method: string, params: unknown): Promise<unknown>;
   skillUrl(skill: Installed, info: AppInfo): string;
   openExternal(url: string): Promise<void>;

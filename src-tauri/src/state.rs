@@ -55,8 +55,11 @@ pub struct AppState {
     /// Il paese ricavato all'avvio dalla lingua del sistema. Resta in memoria: nell'archivio
     /// va solo la scelta dell'utente, così la sincronizzazione non lo porta su un altro dispositivo.
     pub device_country: Option<String>,
-    /// Leggere e riscrivere le impostazioni di una skill è un'operazione sola.
+    /// Leggere e riscrivere le impostazioni di una skill è un'operazione sola. Lo tengono
+    /// anche l'importazione di un backup e la disinstallazione, che non devono incrociarsi.
     pub settings_lock: Mutex<()>,
+    /// Una sola finestra di scelta del file alla volta (`files.rs`).
+    pub dialog_lock: Mutex<()>,
     pub view: Mutex<Option<Arc<CatalogView>>>,
     registries: Mutex<HashMap<String, Arc<Registry>>>,
 }
@@ -64,14 +67,18 @@ pub struct AppState {
 impl AppState {
     pub fn open(data_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(data_dir)?;
+        let store = Store::open(&data_dir.join("data.sqlite"))?;
+        // Le versioni precedenti tenevano le skill installate in `app`: ora sono di ogni dispositivo.
+        store.migrate_installed()?;
         Ok(Self {
-            store: Store::open(&data_dir.join("data.sqlite"))?,
+            store,
             installer: Installer::new(data_dir.join("skills"))?,
             net: personal_core::net::client()?,
             session: Session::default(),
             opens: OpenLimiter::default(),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
             settings_lock: Mutex::new(()),
+            dialog_lock: Mutex::new(()),
             view: Mutex::new(None),
             registries: Mutex::new(HashMap::new()),
         })
@@ -121,6 +128,23 @@ impl AppState {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn all_avvio_le_skill_installate_passano_in_local() {
+        let dir = std::env::temp_dir().join(format!("personal-prova-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            // Un archivio com'era prima: l'elenco in `app`.
+            let old = Store::open(&dir.join("data.sqlite")).unwrap();
+            old.put(NS_APP, "installed", "note", &json!({ "id": "note", "version": "1.0.0" })).unwrap();
+        }
+        for _ in 0..2 {
+            let state = AppState::open(&dir).unwrap();
+            assert_eq!(state.store.get("local", "installed", "note").unwrap().unwrap().data["version"], "1.0.0");
+            assert!(state.store.list(NS_APP, "installed", None, None).unwrap().is_empty());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn senza_impostazioni_vale_il_catalogo_predefinito() {

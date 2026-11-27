@@ -1,4 +1,5 @@
 mod commands;
+mod files;
 mod limiter;
 mod protocol;
 mod session;
@@ -25,6 +26,9 @@ fn is_app_page(url: &tauri::Url) -> bool {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        // Solo per le finestre «Salva» e «Apri», chiamate da `files.rs`: all'interfaccia non
+        // va nessun permesso del plugin.
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(AppState::open(&dir)?);
@@ -61,6 +65,8 @@ pub fn run() {
             commands::installed_list,
             commands::skill_install,
             commands::skill_uninstall,
+            commands::skill_export,
+            commands::skill_import,
             commands::skill_call,
             commands::open_external,
         ])
@@ -71,6 +77,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+
+    /// I comandi dei plugin non chiedono la chiave di sessione: li ferma solo la capability, e
+    /// su Linux e Android un riquadro di skill potrebbe chiamarli come la pagina principale.
+    /// All'interfaccia vanno quindi solo gli eventi e i comandi dell'app (`allow-…`, quelli di
+    /// `build.rs`, che la chiave la chiedono): nessun permesso di un plugin o del nucleo di
+    /// Tauri (hanno tutti un prefisso con i due punti). Le finestre dei file si aprono dal
+    /// backend (`files.rs`), e non ne hanno bisogno.
+    #[test]
+    fn all_interfaccia_vanno_solo_gli_eventi_e_i_comandi_dell_app() {
+        let capability: Value = serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+        for permission in capability["permissions"].as_array().unwrap() {
+            let name = permission.as_str().expect("un permesso con un ambito va discusso prima");
+            let event = matches!(name, "core:event:allow-listen" | "core:event:allow-unlisten");
+            assert!(event || (name.starts_with("allow-") && !name.contains(':')), "{name}");
+        }
+    }
 
     /// tauri.linux.conf.json sostituisce l'elenco delle finestre, non lo completa: una voce
     /// cambiata in tauri.conf.json va ripetuta lì, altrimenti su Linux resta quella vecchia.
