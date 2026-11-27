@@ -57,6 +57,31 @@ pub struct Change {
     pub hlc: String,
 }
 
+/// Un documento vivo con il suo HLC: ciò che entra in un file di backup e ne esce.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredDoc {
+    pub collection: String,
+    pub id: String,
+    pub data: Value,
+    pub hlc: String,
+}
+
+/// Di quanto l'HLC di un cambiamento che arriva da fuori (un file, un altro dispositivo)
+/// può stare avanti rispetto all'orologio di questo dispositivo.
+pub const MAX_FUTURE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// L'HLC ha la forma che scrive l'archivio.
+pub fn is_hlc(hlc: &str) -> bool {
+    parse_hlc(hlc).is_some()
+}
+
+/// L'HLC ha la forma giusta e non sta oltre 24 ore nel futuro rispetto a `now_ms`: un
+/// orologio sbagliato, o un file scritto apposta, non deve vincere per sempre.
+pub fn is_acceptable_hlc(hlc: &str, now_ms: u64) -> bool {
+    parse_hlc(hlc).is_some_and(|(ms, _)| ms <= now_ms.saturating_add(MAX_FUTURE_MS))
+}
+
 struct Clock {
     ms: u64,
     counter: u32,
@@ -68,7 +93,7 @@ pub struct Store {
     device_id: String,
 }
 
-fn wall_ms() -> u64 {
+pub fn wall_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -94,7 +119,7 @@ fn valid_name(s: &str, max: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
 }
 
-fn check_key(collection: &str, id: &str) -> Result<()> {
+pub(crate) fn check_key(collection: &str, id: &str) -> Result<()> {
     if !valid_name(collection, 64) {
         return Err(Error::invalid("Nome della raccolta non valido"));
     }
@@ -262,6 +287,20 @@ impl Store {
         for row in rows {
             let (id, data, updated) = row?;
             out.push(Doc { id, data: serde_json::from_str(&data)?, updated });
+        }
+        Ok(out)
+    }
+
+    /// Tutti i documenti vivi di un namespace con il loro HLC, in ordine di raccolta e di id.
+    /// Niente lapidi e nessun tetto: è ciò che si esporta.
+    pub fn export_ns(&self, ns: &str) -> Result<Vec<StoredDoc>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT collection, id, data, hlc FROM docs WHERE ns=?1 AND deleted=0 ORDER BY collection, id")?;
+        let rows = stmt.query_map([ns], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (collection, id, data, hlc) = row?;
+            out.push(StoredDoc { collection, id, data: serde_json::from_str(&data)?, hlc });
         }
         Ok(out)
     }
@@ -608,6 +647,54 @@ mod tests {
         let before = rows(&s);
         assert_eq!(s.migrate_installed().unwrap(), 0);
         assert_eq!(rows(&s), before);
+    }
+
+    #[test]
+    fn un_hlc_che_arriva_da_fuori_non_puo_stare_oltre_24_ore_nel_futuro() {
+        let now = 1_800_000_000_000u64;
+        let at = |ms: u64| format!("{ms:012x}-0000-altro");
+        assert!(is_acceptable_hlc(&at(now - 1), now));
+        assert!(is_acceptable_hlc(&at(now + MAX_FUTURE_MS), now));
+        assert!(!is_acceptable_hlc(&at(now + MAX_FUTURE_MS + 1), now));
+        for bad in ["", "ieri", "0123-0000-altro", "0000000000zz-0000-altro", "000000000001-0000-", "000000000001-0000-a b"] {
+            assert!(!is_hlc(bad), "{bad}");
+            assert!(!is_acceptable_hlc(bad, now), "{bad}");
+        }
+        assert!(is_hlc(&at(now + 10 * MAX_FUTURE_MS)));
+    }
+
+    #[test]
+    fn export_ns_da_i_documenti_vivi_di_un_solo_namespace_in_ordine() {
+        let s = Store::open_in_memory("a").unwrap();
+        let b = s.put("skill:x", "note", "b", &json!("due")).unwrap();
+        let a = s.put("skill:x", "note", "a", &json!("uno")).unwrap();
+        let set = s.put("skill:x", SETTINGS_COLLECTION, SETTINGS_DOC, &json!({ "soglia": 3 })).unwrap();
+        s.put("skill:x", "note", "c", &json!("tre")).unwrap();
+        s.delete("skill:x", "note", "c").unwrap();
+        s.put("skill:y", "note", "a", &json!("altra skill")).unwrap();
+        s.put(NS_APP, "settings", "main", &json!({})).unwrap();
+        s.put(NS_LOCAL, "installed", "x", &json!({})).unwrap();
+
+        let doc = |collection: &str, id: &str, data: Value, hlc: String| StoredDoc { collection: collection.into(), id: id.into(), data, hlc };
+        assert_eq!(
+            s.export_ns("skill:x").unwrap(),
+            [
+                doc(SETTINGS_COLLECTION, SETTINGS_DOC, json!({ "soglia": 3 }), set.updated),
+                doc("note", "a", json!("uno"), a.updated),
+                doc("note", "b", json!("due"), b.updated),
+            ]
+        );
+        assert!(s.export_ns("skill:nessuna").unwrap().is_empty());
+    }
+
+    #[test]
+    fn export_ns_non_ha_il_tetto_di_list() {
+        let s = Store::open_in_memory("a").unwrap();
+        for i in 0..=MAX_LIST {
+            s.put("skill:x", "note", &format!("n{i:05}"), &json!(i)).unwrap();
+        }
+        assert_eq!(s.list("skill:x", "note", None, None).unwrap().len(), MAX_LIST as usize);
+        assert_eq!(s.export_ns("skill:x").unwrap().len(), MAX_LIST as usize + 1);
     }
 
     #[test]
