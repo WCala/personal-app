@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { attachBridge, type BridgeHandle } from "../lib/bridge";
 import type { AppInfo, Backend, Installed } from "../lib/types";
+import ActionsMenu from "./ActionsMenu";
 import Confirm from "./Confirm";
 import Icon from "./Icon";
 import SkillIcon from "./SkillIcon";
@@ -68,9 +69,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         </button>
         <SkillIcon src={skill.icon} name={skill.name} size={36} />
         <h1>{skill.name}</h1>
-        <button type="button" className="btn btn-quiet" onClick={() => setAsking(true)}>
-          Disinstalla
-        </button>
+        <ActionsMenu actions={[{ label: "Disinstalla", danger: true, onSelect: () => setAsking(true) }]} />
       </header>
 
       {error && <p className="notice is-error" role="alert">{error}</p>}
