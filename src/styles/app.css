@@ -1211,6 +1211,25 @@ select {
   margin: 12px 14px 0;
 }
 
+/* L'esito di un'esportazione o di un'importazione: resta finché non lo si chiude. */
+.host-done {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 6px;
+}
+
+.host-done span {
+  flex: 1;
+  min-width: 0;
+}
+
+.host-done .icon-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+}
+
 .host-frame {
   flex: 1;
   width: 100%;

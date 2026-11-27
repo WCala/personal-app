@@ -141,6 +141,11 @@ export const backend: Backend = {
     }
   },
 
+  // Nel browser non ci sono le finestre dei file del sistema.
+  async exportSkill() {
+    throw new Error("Disponibile solo nell'app");
+  },
+
   async skillCall(skillId, method, params) {
     const ns = `skill:${skillId}`;
     const p = params as { collection: string; id?: string; data?: unknown; prefix?: string; limit?: number };
