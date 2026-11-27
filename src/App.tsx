@@ -71,8 +71,9 @@ export default function App() {
   useEffect(() => {
     if (!app) return;
     return app.backend.onStoreChanged(async (c) => {
+      // Le skill installate sono di questo dispositivo: stanno in `local`, non in `app`.
+      if (c.ns === "local" && c.collection === "installed") setInstalled(await app.backend.installed());
       if (c.ns !== "app") return;
-      if (c.collection === "installed") setInstalled(await app.backend.installed());
       if (c.collection === "settings") {
         const next = normalizeSettings(await app.backend.getDoc("app", "settings", "main"));
         setSettings((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : (applyAccent(next.accent), next)));

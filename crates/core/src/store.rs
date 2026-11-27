@@ -7,9 +7,9 @@
 //! così si propagano anche loro.
 //!
 //! Namespace:
-//! - `app`        impostazioni, profilo, elenco delle skill installate (sincronizzato)
+//! - `app`        impostazioni, profilo, provenienza delle skill (sincronizzato)
 //! - `skill:<id>` dati privati di una skill (sincronizzato)
-//! - `local`      dati di questo solo dispositivo (mai sincronizzato)
+//! - `local`      dati di questo solo dispositivo, tra cui le skill installate (mai sincronizzato)
 
 use crate::error::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension};

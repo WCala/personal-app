@@ -65,7 +65,7 @@ export type Installed = {
   installedAt: string;
   source?: SourceRef | null;
   creator?: string | null;
-  /** I file sono su questo dispositivo (l'elenco delle skill, in futuro, arriva anche dagli altri). */
+  /** I file sono su questo dispositivo: mancano se l'archivio c'è e la cartella delle skill no. */
   present: boolean;
 };
 

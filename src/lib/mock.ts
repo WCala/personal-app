@@ -103,7 +103,7 @@ export const backend: Backend = {
     return skill ? iconUrl(skill) : null;
   },
 
-  installed: async () => list("app", "installed").map((d) => ({ ...(d.data as Installed), present: true })),
+  installed: async () => list("local", "installed").map((d) => ({ ...(d.data as Installed), present: true })),
 
   async install(id, onProgress) {
     await fetchCatalog();
@@ -128,12 +128,12 @@ export const backend: Backend = {
       creator,
       present: true,
     };
-    write("app", "installed", id, record);
+    write("local", "installed", id, record);
     return record;
   },
 
   async uninstall(id, deleteData) {
-    remove("app", "installed", id);
+    remove("local", "installed", id);
     if (deleteData) {
       Object.keys(localStorage)
         .filter((k) => k.startsWith(`gp:skill:${id}/`))
@@ -144,7 +144,7 @@ export const backend: Backend = {
   async skillCall(skillId, method, params) {
     const ns = `skill:${skillId}`;
     const p = params as { collection: string; id?: string; data?: unknown; prefix?: string; limit?: number };
-    const installed = read<Installed>("app", "installed", skillId);
+    const installed = read<Installed>("local", "installed", skillId);
     if (!installed) throw new Error(`Non trovato: la skill «${skillId}» non è installata`);
     // I valori salvati sopra i predefiniti del manifest. I controlli veri (tipo, limiti)
     // li fa il backend Rust: nell'anteprima si salva ciò che arriva.

@@ -59,7 +59,7 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
 }
 
 /// Raccolte dell'app che l'interfaccia può leggere e scrivere liberamente.
-/// `installed` no: cambia solo installando o disinstallando.
+/// `installed` (in `local`) no: cambia solo installando o disinstallando.
 fn app_scope(scope: &str, collection: &str) -> Result<&'static str> {
     match (scope, collection) {
         ("app", "settings" | "profile") => Ok(NS_APP),
@@ -238,7 +238,7 @@ fn installed_record(state: &AppState, mut data: Value) -> Value {
 #[tauri::command]
 pub fn installed_list(state: State<'_, AppState>, token: String) -> Result<Vec<Value>> {
     state.session.check(&token)?;
-    let docs = state.store.list(NS_APP, "installed", None, None)?;
+    let docs = state.store.list(NS_LOCAL, "installed", None, None)?;
     Ok(docs.into_iter().map(|d| installed_record(&state, d.data)).collect())
 }
 
@@ -287,23 +287,30 @@ pub async fn skill_install(
         "source": source_json(&registry),
         "creator": creator(&entry, view.maintainers[skill.source].as_deref(), &registry),
     });
-    state.store.put(NS_APP, "installed", &id, &record)?;
+    state.store.put(NS_LOCAL, "installed", &id, &record)?;
     state.store.put(NS_APP, "origins", &id, &json!({ "source": registry.source().label() }))?;
-    notify(&app, NS_APP, "installed", &id);
+    notify(&app, NS_LOCAL, "installed", &id);
     Ok(installed_record(&state, record))
+}
+
+/// Toglie la skill dall'elenco di questo dispositivo. Con `delete_data` cancella anche i
+/// suoi dati, senza lapidi: spariscono da qui, e a un altro dispositivo non arriva nulla.
+fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
+    store.delete(NS_LOCAL, "installed", id)?;
+    if delete_data {
+        store.drop_namespace(&skill_ns(id))?;
+        // Senza più dati, la skill non è più legata a un repository.
+        store.delete(NS_APP, "origins", id)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String, id: String, delete_data: bool) -> Result<()> {
     state.session.check(&token)?;
     state.installer.uninstall(&id)?;
-    state.store.delete(NS_APP, "installed", &id)?;
-    if delete_data {
-        state.store.purge_namespace(&skill_ns(&id))?;
-        // Senza più dati, la skill non è più legata a un repository.
-        state.store.delete(NS_APP, "origins", &id)?;
-    }
-    notify(&app, NS_APP, "installed", &id);
+    forget_skill(&state.store, &id, delete_data)?;
+    notify(&app, NS_LOCAL, "installed", &id);
     Ok(())
 }
 
@@ -414,7 +421,7 @@ fn settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value:
 
 /// Una skill installata su questo dispositivo, con il manifest approvato dall'utente.
 fn approved_manifest(state: &AppState, skill_id: &str) -> Result<Manifest> {
-    if state.store.get(NS_APP, "installed", skill_id)?.is_none() {
+    if state.store.get(NS_LOCAL, "installed", skill_id)?.is_none() {
         return Err(Error::NotFound(format!("la skill «{skill_id}» non è installata")));
     }
     state.installer.manifest(skill_id)
@@ -626,6 +633,52 @@ mod tests {
         for libera in ["impostazioni", "desideri", "note_2026"] {
             writable_collection(libera).unwrap();
         }
+    }
+
+    #[test]
+    fn l_interfaccia_non_legge_ne_scrive_l_elenco_delle_installate() {
+        for (scope, collection) in [("local", "installed"), ("app", "installed"), ("app", "origins"), ("skill:prova", "note")] {
+            assert!(matches!(app_scope(scope, collection), Err(Error::Permission(_))), "{scope}/{collection}");
+        }
+        assert_eq!(app_scope("app", "settings").unwrap(), NS_APP);
+        assert_eq!(app_scope("local", "ui").unwrap(), NS_LOCAL);
+    }
+
+    /// Le righe rimaste in un namespace, lapidi comprese.
+    fn rimaste(store: &Store, ns: &str) -> usize {
+        store.changes_since(0, 1000).unwrap().0.iter().filter(|c| c.ns == ns).count()
+    }
+
+    #[test]
+    fn disinstallare_con_i_dati_non_lascia_righe_della_skill() {
+        let store = archivio();
+        let ns = skill_ns("prova");
+        store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova" })).unwrap();
+        store.put(NS_APP, "origins", "prova", &json!({ "source": "un_utente/skills" })).unwrap();
+        store.put(&ns, "note", "a", &json!(1)).unwrap();
+        store.put(&ns, "note", "b", &json!(2)).unwrap();
+        store.delete(&ns, "note", "b").unwrap();
+        store.put(&skill_ns("altra"), "note", "a", &json!(1)).unwrap();
+
+        forget_skill(&store, "prova", true).unwrap();
+        assert!(store.get(NS_LOCAL, "installed", "prova").unwrap().is_none());
+        assert_eq!(rimaste(&store, &ns), 0);
+        assert!(store.get(NS_APP, "origins", "prova").unwrap().is_none());
+        assert_eq!(rimaste(&store, &skill_ns("altra")), 1);
+    }
+
+    #[test]
+    fn disinstallare_senza_i_dati_li_lascia_dove_sono() {
+        let store = archivio();
+        let ns = skill_ns("prova");
+        store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova" })).unwrap();
+        store.put(NS_APP, "origins", "prova", &json!({ "source": "un_utente/skills" })).unwrap();
+        store.put(&ns, "note", "a", &json!(1)).unwrap();
+
+        forget_skill(&store, "prova", false).unwrap();
+        assert!(store.get(NS_LOCAL, "installed", "prova").unwrap().is_none());
+        assert_eq!(store.get(&ns, "note", "a").unwrap().unwrap().data, json!(1));
+        assert!(store.get(NS_APP, "origins", "prova").unwrap().is_some());
     }
 
     #[test]
