@@ -4,6 +4,7 @@
 # (2) Generati dalla build e dall'editor
 *.iml
 .gradle
+.kotlin
 /.idea/caches
 /.idea/libraries
 /.idea/modules.xml
