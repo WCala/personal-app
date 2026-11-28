@@ -1,6 +1,7 @@
 use crate::files::PendingImport;
 use crate::limiter::OpenLimiter;
 use crate::session::Session;
+use crate::webview::WebviewCheck;
 use personal_core::catalog::Merged;
 use personal_core::installer::Installer;
 use personal_core::registry::{Registry, Source};
@@ -64,6 +65,10 @@ pub struct AppState {
     /// L'importazione in attesa della conferma dell'utente, quando il backup viene da un
     /// altro repository: solo in memoria, e solo finché la pagina che l'ha chiesta c'è.
     pub imports: PendingImport<tauri_plugin_dialog::FilePath>,
+    /// La versione del webview, letta all'avvio: su Android, sotto la minima le skill non si
+    /// aprono (`webview.rs`, `protocol.rs`). Altrove non si usa.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub webview: WebviewCheck,
     pub view: Mutex<Option<Arc<CatalogView>>>,
     registries: Mutex<HashMap<String, Arc<Registry>>>,
 }
@@ -84,6 +89,7 @@ impl AppState {
             settings_lock: Mutex::new(()),
             dialog_lock: Mutex::new(()),
             imports: PendingImport::default(),
+            webview: WebviewCheck::default(),
             view: Mutex::new(None),
             registries: Mutex::new(HashMap::new()),
         })

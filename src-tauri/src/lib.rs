@@ -4,6 +4,7 @@ mod limiter;
 mod protocol;
 mod session;
 mod state;
+mod webview;
 
 use state::AppState;
 use tauri::webview::PageLoadEvent;
@@ -37,6 +38,16 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(AppState::open(&dir)?);
+            // La versione del webview, da un altro thread: Tauri la chiede al thread
+            // principale, che qui è occupato. Finché non è nota le skill restano chiuse.
+            #[cfg(target_os = "android")]
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let version = tauri::webview_version().ok();
+                    handle.state::<AppState>().webview.set(version);
+                });
+            }
             // Su Linux il webview riceve una sola cartella per cache, cookie e memoria dei siti,
             // e Tauri gli dà quella dei dati dell'app. Qui riceve la cartella delle cache del
             // sistema: accanto a data.sqlite e skills/ resta solo ciò che è dell'app. Vale
