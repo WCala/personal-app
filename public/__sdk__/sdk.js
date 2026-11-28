@@ -24,6 +24,10 @@
   var DOC = Math.random().toString(36).slice(2) + Date.now().toString(36);
   var nextId = 1;
   var pending = new Map();
+  // Il tetto alle richieste in corso, dal ponte con app.ready. Oltre, l'SDK rifiuta da sé
+  // senza mandare nulla: mille rifiuti dal ponte costerebbero mille messaggi. Il tetto
+  // vero resta nel ponte.
+  var maxInFlight = 0;
   var listeners = { theme: new Set(), storage: new Set() };
   var context = null;
 
@@ -33,7 +37,14 @@
     window.parent.postMessage(message, "*");
   }
 
+  function tooMany(max) {
+    return "Troppe richieste in corso (al massimo " + max + "): aspetta le risposte prima di mandarne altre";
+  }
+
   function call(method, params) {
+    if (maxInFlight > 0 && pending.size >= maxInFlight) {
+      return Promise.reject(new Error(tooMany(maxInFlight)));
+    }
     return new Promise(function (resolve, reject) {
       var id = nextId++;
       pending.set(id, { resolve: resolve, reject: reject });
@@ -54,6 +65,8 @@
     if (!msg || msg.gp !== PROTOCOL) return;
 
     if (typeof msg.id === "number") {
+      // Le risposte di un altro caricamento di questa pagina non sono per noi.
+      if (msg.doc !== DOC) return;
       var entry = pending.get(msg.id);
       if (!entry) return;
       pending.delete(msg.id);
@@ -91,6 +104,7 @@
     ready: function () {
       if (!ready) {
         ready = call("app.ready").then(function (ctx) {
+          if (ctx && typeof ctx.maxInFlight === "number" && ctx.maxInFlight > 0) maxInFlight = ctx.maxInFlight;
           context = ctx;
           applyTheme(ctx.theme);
           return ctx;

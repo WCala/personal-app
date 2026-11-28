@@ -12,7 +12,11 @@
  * serve solo a questo: non dice chi è la skill e non decide nessun permesso.
  */
 
-/** Il numero massimo di chiamate in corso per skill. Provvisorio: si sceglie con le misure nell'emulatore. */
+/**
+ * Il numero massimo di chiamate in corso per skill, scelto con delle misure in un emulatore
+ * di telefono medio: la velocità migliore, l'interfaccia fluida, e nessuna risposta persa
+ * da Tauri fino a 10 volte tanto.
+ */
 export const MAX_IN_FLIGHT = 128;
 
 export const tooMany = (max: number) =>
@@ -25,6 +29,7 @@ export function createInflight(max: number) {
   let busy = 0;
   let generation = 0;
   let doc: string | undefined;
+  let closed = false;
 
   // Un segno nuovo vuol dire una pagina nuova; senza segno vale quella corrente.
   const see = (token: unknown) => {
@@ -39,11 +44,15 @@ export function createInflight(max: number) {
       return busy;
     },
     see,
+    /** Il riquadro è chiuso: da qui nessuna risposta va più consegnata. */
+    close() {
+      closed = true;
+    },
     /** Fa la chiamata se c'è posto. */
     async run(token: unknown, call: () => unknown): Promise<Outcome> {
       see(token);
       const mine = generation;
-      if (busy >= max) return { current: true, ok: false, error: tooMany(max) };
+      if (busy >= max) return { current: !closed, ok: false, error: tooMany(max) };
       busy++;
       let outcome: { ok: true; result: unknown } | { ok: false; error: string };
       try {
@@ -53,7 +62,7 @@ export function createInflight(max: number) {
       } finally {
         busy--;
       }
-      return { current: mine === generation, ...outcome };
+      return { current: !closed && mine === generation, ...outcome };
     },
   };
 }

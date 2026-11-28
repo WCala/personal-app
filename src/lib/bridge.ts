@@ -63,26 +63,32 @@ export function attachBridge(
     if (event.source !== iframe.contentWindow) return;
     const msg = event.data;
     if (!msg || msg.gp !== PROTOCOL || typeof msg.id !== "number" || typeof msg.method !== "string") return;
+    // Il segno del caricamento torna con la risposta: l'SDK scarta quelle di un altro
+    // caricamento. Solo per questo; non identifica la skill.
+    const doc = typeof msg.doc === "string" ? msg.doc : undefined;
     if (msg.method === "app.ready") {
       // Risponde il ponte, senza il backend: non occupa posti.
-      inflight.see(msg.doc);
+      inflight.see(doc);
       const result = {
         sdk: PROTOCOL,
         skill: { id: skill.id, name: skill.name, version: skill.version },
         theme: theme(),
         platform: info.platform,
         locale: navigator.language,
+        // L'SDK rispetta il tetto da sé, senza mandare le richieste in più.
+        maxInFlight: MAX_IN_FLIGHT,
       };
-      send({ id: msg.id, ok: true, result });
+      send({ id: msg.id, doc, ok: true, result });
       return;
     }
-    const outcome = await inflight.run(msg.doc, () =>
+    const outcome = await inflight.run(doc, () =>
       msg.method === "app.openExternal"
         ? openExternal(msg.params?.url)
         : backend.skillCall(skill.id, msg.method, msg.params ?? {}),
     );
     if (!outcome.current) return;
-    send(outcome.ok ? { id: msg.id, ok: true, result: outcome.result } : { id: msg.id, ok: false, error: outcome.error });
+    const reply = { id: msg.id, doc };
+    send(outcome.ok ? { ...reply, ok: true, result: outcome.result } : { ...reply, ok: false, error: outcome.error });
   };
   window.addEventListener("message", onMessage);
 
@@ -100,6 +106,7 @@ export function attachBridge(
       send({ event: "theme", data: theme() });
     },
     dispose() {
+      inflight.close();
       window.removeEventListener("message", onMessage);
       stop();
     },
