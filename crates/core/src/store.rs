@@ -16,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const NS_APP: &str = "app";
@@ -122,7 +122,7 @@ pub fn wall_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn parse_hlc(h: &str) -> Option<(u64, u32)> {
+pub(crate) fn parse_hlc(h: &str) -> Option<(u64, u32)> {
     // Formato fisso (12 + 4 cifre esadecimali minuscole): così l'ordine tra stringhe
     // coincide con l'ordine nel tempo.
     let mut it = h.splitn(3, '-');
@@ -134,7 +134,7 @@ fn parse_hlc(h: &str) -> Option<(u64, u32)> {
     Some((u64::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?))
 }
 
-fn valid_name(s: &str, max: usize) -> bool {
+pub(crate) fn valid_name(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
         && s.bytes()
@@ -155,13 +155,51 @@ pub(crate) fn check_key(collection: &str, id: &str) -> Result<()> {
 /// le righe si possono anche cancellare davvero (`drop_namespace`, la migrazione), e allora
 /// vale quello messo da parte in `meta`: chi ha già ricevuto i cambiamenti fino a un certo
 /// numero non deve perdersi una modifica nuova che lo riprende.
-fn last_seq(conn: &Connection) -> rusqlite::Result<i64> {
+pub(crate) fn last_seq(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT MAX(COALESCE((SELECT MAX(seq) FROM docs), 0),
                     COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq'), 0))",
         [],
         |r| r.get(0),
     )
+}
+
+/// Scrive (o riscrive) una riga con il numero d'ordine successivo. `origin` è '' per ciò che
+/// si scrive qui, il `device_id` di chi l'ha consegnato per ciò che arriva da un abbinato.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsert(tx: &Connection, ns: &str, coll: &str, id: &str, data: &str, hlc: &str, deleted: bool, origin: &str) -> rusqlite::Result<i64> {
+    let seq = last_seq(tx)? + 1;
+    tx.execute(
+        "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (ns, collection, id) DO UPDATE SET
+           data = excluded.data, hlc = excluded.hlc, deleted = excluded.deleted,
+           seq = excluded.seq, origin = excluded.origin",
+        params![ns, coll, id, data, hlc, deleted as i32, seq, origin],
+    )?;
+    Ok(seq)
+}
+
+/// Cancella fisicamente un namespace dentro una transazione di chi chiama (vedi
+/// `drop_namespace`).
+pub(crate) fn drop_ns(conn: &Connection, ns: &str) -> rusqlite::Result<()> {
+    keep_seq(conn)?;
+    conn.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
+    Ok(())
+}
+
+fn once_seen(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM meta WHERE key = ?1")?.exists([key])
+}
+
+/// Se il passo una tantum `key` è già fatto; altrimenti lo segna come fatto (nella stessa
+/// transazione di chi lo fa).
+fn once_done(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    if once_seen(conn, key)? {
+        return Ok(true);
+    }
+    conn.execute("INSERT INTO meta (key, value) VALUES (?1, '1')", [key])?;
+    Ok(false)
 }
 
 /// Da chiamare prima di cancellare righe: mette da parte l'ultimo numero d'ordine.
@@ -197,6 +235,15 @@ impl Store {
              CREATE INDEX IF NOT EXISTS docs_seq ON docs(seq);
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        // Da chi è arrivata l'ultima versione di un documento: '' se scritta qui (o
+        // importata da un file), altrimenti il `device_id` dell'abbinato che l'ha consegnata.
+        // La sincronizzazione non rimanda a un dispositivo ciò che ha consegnato lui.
+        let has_origin: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('docs') WHERE name = 'origin'")?
+            .exists([])?;
+        if !has_origin {
+            conn.execute_batch("ALTER TABLE docs ADD COLUMN origin TEXT NOT NULL DEFAULT ''")?;
+        }
         let device_id = match device {
             Some(d) => d,
             None => {
@@ -243,7 +290,7 @@ impl Store {
         format!("{:012x}-{:04x}-{}", c.ms, c.counter, self.device_id)
     }
 
-    fn observe(&self, hlc: &str) {
+    pub(crate) fn observe(&self, hlc: &str) {
         if let Some((ms, counter)) = parse_hlc(hlc) {
             let mut c = self.clock.lock().unwrap();
             if (ms, counter) > (c.ms, c.counter) {
@@ -294,14 +341,7 @@ impl Store {
     fn write(&self, ns: &str, coll: &str, id: &str, data: &str, hlc: &str, deleted: bool) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let seq = last_seq(&tx)? + 1;
-        tx.execute(
-            "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (ns, collection, id) DO UPDATE SET
-               data = excluded.data, hlc = excluded.hlc, deleted = excluded.deleted, seq = excluded.seq",
-            params![ns, coll, id, data, hlc, deleted as i32, seq],
-        )?;
+        upsert(&tx, ns, coll, id, data, hlc, deleted, "")?;
         tx.commit()?;
         Ok(())
     }
@@ -414,10 +454,10 @@ impl Store {
             };
             seq += 1;
             tx.execute(
-                "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                "INSERT INTO docs (ns, collection, id, data, hlc, deleted, seq, origin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, '')
                  ON CONFLICT (ns, collection, id) DO UPDATE SET
-                   data = excluded.data, hlc = excluded.hlc, deleted = 0, seq = excluded.seq",
+                   data = excluded.data, hlc = excluded.hlc, deleted = 0, seq = excluded.seq, origin = ''",
                 params![ns, doc.collection, doc.id, text, hlc, seq],
             )?;
             out.written.push((doc.collection, doc.id));
@@ -460,11 +500,15 @@ impl Store {
 
     /// Le skill installate sono di ogni dispositivo: le prime versioni le tenevano in
     /// `app/installed`, ora stanno in `local/installed`. Sposta quelle rimaste di là e
-    /// restituisce quante erano. Si può ripetere: la seconda volta non trova nulla.
-    /// Niente lapidi: quei documenti non sono mai usciti da questo dispositivo.
+    /// restituisce quante erano. Niente lapidi: quei documenti non sono mai usciti da questo
+    /// dispositivo. **Una volta sola** (segno in `meta`): un `app/installed` arrivato dopo da
+    /// un altro dispositivo non deve mai diventare una skill installata qui (S15).
     pub fn migrate_installed(&self) -> Result<usize> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        if once_done(&tx, "migrated:installed")? {
+            return Ok(0);
+        }
         keep_seq(&tx)?;
         // Una lapide in `local` non serve a nessuno, e terrebbe occupato il posto.
         tx.execute("DELETE FROM docs WHERE ns='local' AND collection='installed' AND deleted=1", [])?;
@@ -473,6 +517,54 @@ impl Store {
         tx.execute("DELETE FROM docs WHERE ns='app' AND collection='installed'", [])?;
         tx.commit()?;
         Ok(moved)
+    }
+
+    /// Le impostazioni che viaggiano stanno ciascuna in un documento a sé, così due
+    /// dispositivi che cambiano cose diverse non si sovrascrivono: il colore in
+    /// `app/settings/accent`, il paese scelto in `app/settings/country` (`{value}`); i
+    /// repository del catalogo restano di questo dispositivo, in `local/settings/registries`.
+    /// Il documento di prima (`app/settings/main`) si cancella senza lapide: non è mai uscito
+    /// da qui. Una volta sola (segno in `meta`); restituisce se c'era qualcosa da spostare.
+    pub fn migrate_settings(&self) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if once_done(&tx, "migrated:settings")? {
+            return Ok(false);
+        }
+        let main: Option<(String, i32)> = tx
+            .query_row(
+                "SELECT data, deleted FROM docs WHERE ns='app' AND collection='settings' AND id='main'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let old = match main {
+            Some((data, 0)) => serde_json::from_str::<Value>(&data)?,
+            _ => Value::Null,
+        };
+        for (ns, id, value) in [
+            (NS_APP, "accent", old.get("accent")),
+            (NS_APP, "country", old.get("country")),
+            (NS_LOCAL, "registries", old.get("registries")),
+        ] {
+            if let Some(v) = value.filter(|v| !v.is_null()) {
+                let text = serde_json::to_string(&serde_json::json!({ "value": v }))?;
+                // `tick` usa solo l'orologio, non la connessione.
+                let hlc = self.tick();
+                upsert(&tx, ns, "settings", id, &text, &hlc, false, "")?;
+            }
+        }
+        keep_seq(&tx)?;
+        tx.execute("DELETE FROM docs WHERE ns='app' AND collection='settings' AND id='main'", [])?;
+        tx.commit()?;
+        Ok(old.is_object())
+    }
+
+    // ---- Per il modulo `sync` -----------------------------------------------
+
+    /// La connessione, per le tabelle e le transazioni della sincronizzazione.
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
     }
 
     // ---- Sincronizzazione -------------------------------------------------
@@ -502,8 +594,9 @@ impl Store {
         Ok((out, cursor))
     }
 
-    /// Applica cambiamenti arrivati da un altro dispositivo. Vince l'HLC più alto.
-    /// Restituisce solo quelli che hanno davvero modificato l'archivio.
+    /// Applica cambiamenti senza nessuna regola su che cosa entra: solo per i test di
+    /// questo file. Dagli altri dispositivi si riceve con `sync`, che ha le sue regole.
+    #[cfg(test)]
     pub fn apply_remote(&self, changes: &[Change]) -> Result<Vec<Change>> {
         let mut applied = Vec::new();
         for ch in changes {

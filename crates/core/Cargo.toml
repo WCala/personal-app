@@ -16,7 +16,14 @@ sha2 = "0.10"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
+# Sincronizzazione (fase 2): Noise in solo Rust, senza ring né AES (niente feature «std»:
+# in snow 0.10.0 accende ring); tokio solo per I/O
+# asincrono, tempi e sincronizzazione, mai per la rete (che arriva nella fase 3).
+snow = { version = "0.10", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "time", "sync", "macros", "rt"] }
+# La stessa versione che porta snow: epoca, generazioni e segreto del codice.
+getrandom = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

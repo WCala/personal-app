@@ -9,7 +9,9 @@ pub mod installer;
 pub mod manifest;
 pub mod net;
 pub mod registry;
+pub mod safe_json;
 pub mod settings;
 pub mod store;
+pub mod sync;
 
 pub use error::{Error, Result};
