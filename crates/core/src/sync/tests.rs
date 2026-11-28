@@ -8,6 +8,12 @@ use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
 const BUF: usize = 1 << 20;
 
+/// Una skill installata come la installa l'app: versione e provenienza.
+fn install(e: &SyncEngine, id: &str, version: &str, repo: &str) {
+    e.store.put(NS_LOCAL, "installed", id, &json!({ "id": id, "version": version })).unwrap();
+    e.store.put("app", "origins", id, &json!({ "source": repo })).unwrap();
+}
+
 fn engine(name: &str, id: &str) -> SyncEngine {
     let dir = std::env::temp_dir().join(format!("personal-sync-{}", uuid::Uuid::new_v4().simple()));
     SyncEngine::new(Arc::new(Store::open_in_memory(id).unwrap()), Options::new(name, dir)).unwrap()
@@ -44,7 +50,7 @@ async fn un_hello_con_un_device_id_diverso_da_quello_legato_alla_chiave_chiude_l
         dst.execute("DELETE FROM sync_identity", []).unwrap();
         dst.execute("INSERT INTO sync_identity (id, private, public, epoch, created) VALUES (1, ?1, ?2, ?3, 0)", rusqlite::params![p, k, e]).unwrap();
         let peer = identity::peer_by_device(&src, "pc0000000001").unwrap().unwrap();
-        identity::insert_peer(&dst, &peer.public, &peer.device_id, &peer.name, &peer.epoch, 0).unwrap();
+        identity::insert_peer(&dst, &peer.public, &peer.device_id, &peer.name, &peer.epoch, &[0; 32], 0).unwrap();
     }
     let (x, y) = duplex(BUF);
     let (ra, rb) = tokio::join!(copia.sync_with(x, "pc0000000001"), pc.accept(y, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
@@ -107,10 +113,10 @@ async fn il_primo_messaggio_di_ik_ripetuto_non_ha_effetti() {
 #[test]
 fn una_pagina_con_installed_local_e_dispositivi_altrui_non_entra() {
     let store = Store::open_in_memory("pc0000000001").unwrap();
-    store.conn().execute_batch(identity::TABLES).unwrap();
-    identity::insert_peer(&store.conn(), &[1; 32], "tel000000001", "Telefono", &"0".repeat(32), 0).unwrap();
+    identity::migrate(&store.conn()).unwrap();
+    identity::insert_peer(&store.conn(), &[1; 32], "tel000000001", "Telefono", &"0".repeat(32), &[0; 32], 0).unwrap();
     let peer = identity::peer_by_device(&store.conn(), "tel000000001").unwrap().unwrap();
-    let ctx = data::context(&store.conn(), &peer, &[], &[]).unwrap();
+    let ctx = data::context(&store.conn(), "pc0000000001", &peer, &[], &[]).unwrap();
     let hlc = "000000000001-0000-tel000000001".to_string();
     let item = |ns: &str, coll: &str, id: &str| message::Item { ns: ns.into(), collection: coll.into(), id: id.into(), data: Some(json!({ "x": 1 })), hlc: hlc.clone() };
     let items = vec![
@@ -200,7 +206,7 @@ async fn un_archivio_tornato_indietro_riprende_anche_cio_che_aveva_consegnato_lu
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     for e in [&pc, &tel] {
-        e.store.put(NS_LOCAL, "installed", "note", &json!({ "id": "note" })).unwrap();
+        install(e, "note", "1.0.0", "WCala/personal-skills");
     }
     pc.store.put("skill:note", "note", "a1", &json!(1)).unwrap();
     tel.store.put("skill:note", "note", "b1", &json!(1)).unwrap();
@@ -227,4 +233,188 @@ async fn un_archivio_tornato_indietro_riprende_anche_cio_che_aveva_consegnato_lu
     sync(&tel, &pc, "pc0000000001").await;
     assert_eq!(note(&tel), ["a1", "a2", "b1", "b2"]);
     assert_eq!(note(&pc), note(&tel));
+}
+
+// ---- Fase 3 -------------------------------------------------------------------
+
+fn store_with_peer(me: &str, peers: &[&str]) -> Store {
+    let store = Store::open_in_memory(me).unwrap();
+    identity::migrate(&store.conn()).unwrap();
+    for (i, p) in peers.iter().enumerate() {
+        identity::insert_peer(&store.conn(), &[i as u8 + 1; 32], p, p, &"0".repeat(32), &[i as u8 + 1; 32], 0).unwrap();
+    }
+    store
+}
+
+fn apply(store: &Store, from: &str, items: Vec<message::Item>) -> data::Applied {
+    let peer = identity::peer_by_device(&store.conn(), from).unwrap().unwrap();
+    let ctx = data::context(&store.conn(), store.device_id(), &peer, &[], &[]).unwrap();
+    let lim = data::Limits { skew_ms: 300_000, held_items: 10_000, held_bytes: 16 << 20 };
+    match data::apply_page(store, &ctx, &peer, &items, data::Mark::Seq(None), crate::store::wall_ms(), &lim).unwrap() {
+        Ok(a) => a,
+        Err(_) => panic!(),
+    }
+}
+
+fn doc(ns: &str, coll: &str, id: &str, data: serde_json::Value, from: &str) -> message::Item {
+    let hlc = format!("{:012x}-0000-{from}", crate::store::wall_ms());
+    message::Item { ns: ns.into(), collection: coll.into(), id: id.into(), data: Some(data), hlc }
+}
+
+#[test]
+fn una_revoca_si_applica_solo_contro_un_terzo() {
+    let store = store_with_peer("pc0000000001", &["tel000000001", "tab000000001"]);
+    // Il telefono revoca il tablet: il PC lo toglie, tiene la chiave e ne cancella il dispositivo.
+    store.put("app", "devices", "tab000000001", &json!({ "name": "Tablet" })).unwrap();
+    let out = apply(&store, "tel000000001", vec![
+        doc("app", "revoked", "tab000000001", json!({ "quando": 1 }), "tel000000001"),
+        // Mai contro chi la riceve, né contro chi la consegna.
+        doc("app", "revoked", "pc0000000001", json!({ "quando": 1 }), "tel000000001"),
+        doc("app", "revoked", "tel000000001", json!({ "quando": 1 }), "tel000000001"),
+    ]);
+    assert_eq!((out.applied, out.rejected), (1, 2));
+    let tab = identity::peer_by_device(&store.conn(), "tab000000001").unwrap().unwrap();
+    assert!(tab.revoked);
+    assert!(!identity::peer_by_device(&store.conn(), "tel000000001").unwrap().unwrap().revoked);
+    assert!(store.get("app", "devices", "tab000000001").unwrap().is_none());
+    assert!(identity::search_keys(&store.conn()).unwrap().iter().all(|k| k.device_id != "tab000000001"));
+    // Una lapide non la cancella da remoto.
+    let mut lapide = doc("app", "revoked", "tab000000001", json!(null), "tel000000001");
+    lapide.data = None;
+    lapide.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() + 1000);
+    apply(&store, "tel000000001", vec![lapide]);
+    assert!(store.get("app", "revoked", "tab000000001").unwrap().is_some());
+    let log = identity::log_entries(&store.conn()).unwrap();
+    assert_eq!(log[0].tipo, "revoca_ricevuta");
+}
+
+#[tokio::test]
+async fn un_abbinato_revocato_sa_di_essere_stato_rimosso_dentro_la_sessione() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    pc.remove_peer("tel000000001").unwrap();
+    assert!(pc.store.get("app", "revoked", "tel000000001").unwrap().is_some());
+    let (x, y) = duplex(BUF);
+    let (ra, rb) = tokio::join!(tel.sync_with(x, "pc0000000001"), pc.accept(y, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+    assert!(matches!(ra, Err(SyncError::Removed)), "{ra:?}");
+    assert!(matches!(rb, Err(SyncError::Removed)));
+    assert_eq!(pc.log().unwrap()[0].tipo, "sessione_rifiutata");
+    // Riabbinarlo è un abbinamento nuovo, chiesto dall'utente.
+    tel.store.conn().execute("DELETE FROM sync_peers", []).unwrap();
+    pc.state.lock().unwrap().attempts.clear();
+    pair(&pc, &tel).await;
+    assert!(!pc.peers().unwrap()[0].revoked);
+}
+
+fn sw(attiva: bool, sorgente: Option<&str>, g: char, base: Option<char>) -> policy::Switch {
+    policy::Switch { attiva, sorgente: sorgente.map(String::from), generazione: g.to_string().repeat(32), base: base.map(|b| b.to_string().repeat(32)) }
+}
+
+#[test]
+fn il_destino_di_un_interruttore_arrivato() {
+    use data::{switch_fate, SwitchFate::*};
+    let qui = sw(true, Some("pc"), '1', Some('0'));
+    // Lo stesso: nulla. Senza un nostro: entra. Uno che sostituisce il nostro: entra.
+    assert_eq!(switch_fate(Some(&qui), None, &qui), Known);
+    assert_eq!(switch_fate(None, None, &qui), Newer);
+    assert_eq!(switch_fate(Some(&qui), None, &sw(true, None, '2', Some('1'))), Newer);
+    // Uno vecchio, che il nostro ha già sostituito: nulla.
+    assert_eq!(switch_fate(Some(&qui), None, &sw(true, None, '0', None)), Known);
+    // Due scelte diverse sulla stessa base: conflitto.
+    assert_eq!(switch_fate(Some(&qui), None, &sw(true, Some("tel"), '3', Some('0'))), Conflict);
+    assert_eq!(switch_fate(Some(&qui), None, &sw(true, None, '3', Some('0'))), Conflict);
+    // Stesso effetto (spento e spento, Unisci e Unisci): non è un conflitto.
+    assert_eq!(switch_fate(Some(&sw(false, None, '1', Some('0'))), None, &sw(false, None, '3', Some('0'))), Newer);
+    assert_eq!(switch_fate(Some(&sw(true, None, '1', None)), None, &sw(true, None, '3', None)), Newer);
+    // Con il conflitto aperto: la scelta nuova, con base una delle due, lo chiude.
+    let altra = "3".repeat(32);
+    assert_eq!(switch_fate(Some(&qui), Some(&altra), &sw(true, None, '4', Some('3'))), Resolves);
+    assert_eq!(switch_fate(Some(&qui), Some(&altra), &sw(true, None, '4', Some('1'))), Resolves);
+    assert_eq!(switch_fate(Some(&qui), Some(&altra), &sw(true, Some("tel"), '3', Some('0'))), Known);
+    assert_eq!(switch_fate(Some(&qui), Some(&altra), &sw(true, None, '5', Some('0'))), Conflict);
+}
+
+#[test]
+fn due_scelte_in_conflitto_non_le_decide_l_orologio() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    let mine = sw(true, Some("pc0000000001"), '1', None);
+    data::write_switch(&store, "note", &mine).unwrap();
+    let theirs = sw(true, Some("tel000000001"), '2', None);
+    let v = json!({ "attiva": true, "sorgente": theirs.sorgente, "generazione": theirs.generazione, "base": null });
+    // Anche con un HLC più recente del nostro, non vince.
+    let out = apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", v, "tel000000001")]);
+    assert_eq!(out.conflicts.iter().collect::<Vec<_>>(), ["note"]);
+    assert_eq!(data::switches(&store.conn()).unwrap()["note"], mine);
+    assert!(data::conflicts(&store.conn()).unwrap().contains("note"));
+    // Un interruttore storto si rifiuta.
+    let out = apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", json!({ "attiva": "sì" }), "tel000000001")]);
+    assert_eq!(out.rejected, 1);
+    // La scelta nuova fatta altrove, sulla nostra generazione, chiude il conflitto.
+    let nuova = json!({ "attiva": true, "sorgente": null, "generazione": "4".repeat(32), "base": "1".repeat(32) });
+    apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", nuova, "tel000000001")]);
+    assert!(data::conflicts(&store.conn()).unwrap().is_empty());
+    assert_eq!(data::switches(&store.conn()).unwrap()["note"].generazione, "4".repeat(32));
+}
+
+#[test]
+fn i_backup_automatici_restano_nella_loro_cartella() {
+    let root = std::env::temp_dir().join(format!("personal-backup-{}", uuid::Uuid::new_v4().simple()));
+    let dir = root.join("backup");
+    let store = Store::open_in_memory("pc0000000001").unwrap();
+    store.put("skill:note", "note", "a", &json!({ "t": 1 })).unwrap();
+    for id in ["../x", "/etc/passwd", "note\u{200b}", "no te", "", "..", "a/b"] {
+        assert!(data::auto_backup(&store, id, "PC", &dir, 3, 1).is_err(), "{id}");
+        assert!(data::auto_backups(&dir, id).is_err(), "{id}");
+    }
+    data::auto_backup(&store, "note", "PC", &dir, 3, 1).unwrap();
+    // Un collegamento con il nome giusto non si conta e non si cancella.
+    std::fs::write(root.join("fuori.json"), b"x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("fuori.json"), dir.join(format!("note-{:020}.auto.personal.json", 0))).unwrap();
+    for t in 2..6 {
+        data::auto_backup(&store, "note", "PC", &dir, 3, t).unwrap();
+    }
+    let left = data::auto_backups(&dir, "note").unwrap();
+    assert_eq!(left.iter().map(|(_, t)| *t).collect::<Vec<_>>(), [3, 4, 5]);
+    assert!(left.iter().all(|(p, _)| p.parent() == Some(dir.canonicalize().unwrap().as_path())));
+    assert_eq!(data::delete_auto_backups(&dir, "note").unwrap(), 3);
+    assert!(root.join("fuori.json").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn la_migrazione_delle_impostazioni_tiene_l_hlc_di_main() {
+    let store = Store::open_in_memory("pc0000000001").unwrap();
+    store.put("app", "settings", "main", &json!({ "accent": "#123456" })).unwrap();
+    let hlc_of = |s: &Store, id: &str| -> String { s.conn().query_row("SELECT hlc FROM docs WHERE collection = 'settings' AND id = ?1", [id], |r| r.get(0)).unwrap() };
+    let hlc = hlc_of(&store, "main");
+    store.migrate_settings().unwrap();
+    assert_eq!(hlc_of(&store, "accent"), hlc);
+    // Nessun valore predefinito per ciò che non c'era.
+    assert!(store.get("app", "settings", "country").unwrap().is_none());
+    assert!(store.get(NS_LOCAL, "settings", "registries").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn identita_e_abbinati_non_finiscono_mai_in_un_backup() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    pc.store.put("skill:note", "note", "a", &json!({ "t": 1 })).unwrap();
+    let dir = std::env::temp_dir().join(format!("personal-sync-{}", uuid::Uuid::new_v4().simple()));
+    data::auto_backup(&pc.store, "note", "PC", &dir, 3, 1).unwrap();
+    let (file, _) = data::auto_backups(&dir, "note").unwrap().remove(0);
+    let text = std::fs::read_to_string(file).unwrap();
+    let conn = pc.store.conn();
+    let (private, public): (Vec<u8>, Vec<u8>) = conn.query_row("SELECT private, public FROM sync_identity", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    use base64::Engine;
+    for secret in [&private, &public] {
+        assert!(!text.contains(&hex(secret)));
+        assert!(!text.contains(&base64::engine::general_purpose::STANDARD.encode(secret)));
+        assert!(!text.contains(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)));
+    }
+    for name in ["sync_identity", "sync_peers", "tel000000001", "revoked", "search_key"] {
+        assert!(!text.contains(name), "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -25,7 +25,32 @@ CREATE TABLE IF NOT EXISTS sync_held (
   PRIMARY KEY (peer, ns, collection, id));
 CREATE TABLE IF NOT EXISTS sync_generation (
   ns TEXT PRIMARY KEY, generation TEXT NOT NULL, complete INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sync_conflict (
+  skill TEXT PRIMARY KEY, other TEXT NOT NULL, peer TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sync_log (
+  n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL,
+  device TEXT, skill TEXT, count INTEGER NOT NULL DEFAULT 1);
 ";
+
+/// Le colonne aggiunte nella fase 3, per gli archivi creati prima.
+const PEER_COLUMNS_ADDED: &[(&str, &str)] = &[
+    ("revoked", "INTEGER NOT NULL DEFAULT 0"),
+    ("search_key", "BLOB"),
+    ("network", "TEXT"),
+    ("addr", "TEXT"),
+];
+
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(TABLES)?;
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('sync_peers')")?;
+    let have: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for (name, decl) in PEER_COLUMNS_ADDED {
+        if !have.iter().any(|h| h == name) {
+            conn.execute_batch(&format!("ALTER TABLE sync_peers ADD COLUMN {name} {decl}"))?;
+        }
+    }
+    Ok(())
+}
 
 /// La chiave privata di questo archivio, per costruire un handshake. Non si stampa.
 pub(crate) struct Secret(pub(crate) Vec<u8>);
@@ -87,15 +112,23 @@ pub(crate) fn renew_epoch(conn: &Connection) -> Result<String> {
 pub struct Peer {
     pub public: Vec<u8>,
     pub device_id: String,
+    /// Il nome visto qui: all'abbinamento quello che l'altro si è dato, poi «Rinomina».
     pub name: String,
     pub epoch: String,
     pub recv_cursor: i64,
     pub noskip_until: i64,
     pub last_sync: Option<i64>,
-    pub skills: Vec<String>,
+    pub skills: Vec<super::message::SkillInfo>,
+    /// Tolto con «Rimuovi» (qui o da un altro abbinato): la chiave resta, per rispondergli
+    /// «Sei stato rimosso».
+    pub revoked: bool,
+    /// La sottorete dell'abbinamento («192.168.1.0/24»), scritta da chi ascolta in rete.
+    pub network: Option<String>,
+    /// L'ultimo indirizzo noto («192.168.1.20:47821»).
+    pub addr: Option<String>,
 }
 
-const PEER_COLUMNS: &str = "public, device_id, name, epoch, recv_cursor, noskip_until, last_sync, skills";
+const PEER_COLUMNS: &str = "public, device_id, name, epoch, recv_cursor, noskip_until, last_sync, skills, revoked, network, addr";
 
 fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
     let skills: String = r.get(7)?;
@@ -108,7 +141,71 @@ fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
         noskip_until: r.get(5)?,
         last_sync: r.get(6)?,
         skills: serde_json::from_str(&skills).unwrap_or_default(),
+        revoked: r.get(8)?,
+        network: r.get(9)?,
+        addr: r.get(10)?,
     })
+}
+
+/// La chiave delle etichette della ricerca in rete di un abbinato. Non si stampa.
+#[derive(Clone)]
+pub struct SearchKey {
+    pub device_id: String,
+    pub(crate) key: [u8; 32],
+}
+
+impl std::fmt::Debug for SearchKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchKey").field("device_id", &self.device_id).finish_non_exhaustive()
+    }
+}
+
+/// Le chiavi di ricerca degli abbinati non revocati.
+pub(crate) fn search_keys(conn: &Connection) -> Result<Vec<SearchKey>> {
+    let mut stmt = conn.prepare("SELECT device_id, search_key FROM sync_peers WHERE revoked = 0 AND search_key IS NOT NULL ORDER BY paired_at")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (device_id, key) = row?;
+        if let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) {
+            out.push(SearchKey { device_id, key });
+        }
+    }
+    Ok(out)
+}
+
+/// Una voce del registro degli eventi di sicurezza (in questo archivio, mai sincronizzato):
+/// nessun contenuto, solo che cosa, quando, con chi. Le sessioni rifiutate di fila dallo
+/// stesso dispositivo si contano sulla stessa riga. Restano le ultime 100.
+pub(crate) fn log(conn: &Connection, now_ms: u64, kind: &str, device: Option<&str>, skill: Option<&str>) -> Result<()> {
+    let last: Option<(i64, String, Option<String>, Option<String>)> = conn
+        .query_row("SELECT n, kind, device, skill FROM sync_log ORDER BY n DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    match last {
+        Some((n, k, d, s)) if kind == "sessione_rifiutata" && k == kind && d.as_deref() == device && s.as_deref() == skill => {
+            conn.execute("UPDATE sync_log SET count = count + 1, at = ?1 WHERE n = ?2", params![now_ms as i64, n])?;
+        }
+        _ => {
+            conn.execute("INSERT INTO sync_log (at, kind, device, skill) VALUES (?1, ?2, ?3, ?4)", params![now_ms as i64, kind, device, skill])?;
+        }
+    }
+    conn.execute("DELETE FROM sync_log WHERE n <= (SELECT MAX(n) FROM sync_log) - 100", [])?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LogEntry {
+    pub quando: i64,
+    pub tipo: String,
+    pub dispositivo: Option<String>,
+    pub skill: Option<String>,
+    pub volte: i64,
+}
+
+pub(crate) fn log_entries(conn: &Connection) -> Result<Vec<LogEntry>> {
+    let mut stmt = conn.prepare("SELECT at, kind, device, skill, count FROM sync_log ORDER BY n DESC")?;
+    let rows = stmt.query_map([], |r| Ok(LogEntry { quando: r.get(0)?, tipo: r.get(1)?, dispositivo: r.get(2)?, skill: r.get(3)?, volte: r.get(4)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn peer_by_key(conn: &Connection, key: &[u8]) -> Result<Option<Peer>> {
@@ -125,12 +222,24 @@ pub(crate) fn peers(conn: &Connection) -> Result<Vec<Peer>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) fn insert_peer(conn: &Connection, key: &[u8], device_id: &str, name: &str, epoch: &str, now_ms: u64) -> Result<()> {
+/// Salva un abbinamento nuovo. Una chiave revocata che l'utente riabbina riparte da capo.
+pub(crate) fn insert_peer(conn: &Connection, key: &[u8], device_id: &str, name: &str, epoch: &str, search_key: &[u8; 32], now_ms: u64) -> Result<()> {
+    conn.execute("DELETE FROM sync_peers WHERE revoked = 1 AND (public = ?1 OR device_id = ?2)", params![key, device_id])?;
     conn.execute(
-        "INSERT INTO sync_peers (public, device_id, name, epoch, paired_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![key, device_id, name, epoch, now_ms as i64],
+        "INSERT INTO sync_peers (public, device_id, name, epoch, search_key, paired_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![key, device_id, name, epoch, search_key.as_slice(), now_ms as i64],
     )?;
     Ok(())
+}
+
+/// Revoca un abbinato: le sue sessioni da qui in poi si rifiutano, e il suo `app/devices`
+/// sparisce. Restituisce se c'era un abbinato da revocare.
+pub(crate) fn revoke(conn: &Connection, device_id: &str) -> Result<bool> {
+    let n = conn.execute("UPDATE sync_peers SET revoked = 1, search_key = NULL WHERE device_id = ?1 AND revoked = 0", [device_id])?;
+    conn.execute("DELETE FROM docs WHERE ns = 'app' AND collection = 'devices' AND id = ?1", [device_id])?;
+    conn.execute("DELETE FROM sync_held WHERE peer IN (SELECT public FROM sync_peers WHERE device_id = ?1)", [device_id])?;
+    conn.execute("DELETE FROM sync_full WHERE peer IN (SELECT public FROM sync_peers WHERE device_id = ?1)", [device_id])?;
+    Ok(n > 0)
 }
 
 /// L'impronta da mostrare sui due schermi durante l'abbinamento: 4 gruppi di 4 cifre,
@@ -164,7 +273,7 @@ mod tests {
     #[test]
     fn l_identita_nasce_una_volta_e_resta() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
+        migrate(&conn).unwrap();
         let a = load_or_create(&conn, 1).unwrap();
         let b = load_or_create(&conn, 2).unwrap();
         assert_eq!(a.public, b.public);

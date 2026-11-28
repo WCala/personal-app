@@ -41,12 +41,38 @@ pub struct Hello {
     pub seq: i64,
     /// Da dove chi scrive vuole ricevere i cambiamenti dell'altro.
     pub want_from: i64,
-    /// Le skill installate da chi scrive.
-    pub skills: Vec<String>,
+    /// Le skill installate da chi scrive: si scambiano solo se id, versione e repository
+    /// coincidono.
+    pub skills: Vec<SkillInfo>,
     /// I namespace di skill che chi scrive vuole ricevere per intero, con il punto raggiunto.
     pub da_ricevere: Vec<FullRequest>,
     /// Le generazioni di skill che chi scrive ha per intero (o di cui è la sorgente).
     pub generazioni: Vec<Generation>,
+    /// Solo nell'hello di chi accetta un abbinamento (cifrato): la chiave delle etichette
+    /// della ricerca in rete, 32 byte in esadecimale. Da qui l'hello cresce solo con campi
+    /// opzionali (ADR 0004).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chiave_ricerca: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillInfo {
+    pub id: String,
+    pub versione: String,
+    /// Il repository di provenienza in forma portabile (`registry::portable_origin`), o
+    /// `null` se non ce n'è una che possa uscire da qui.
+    pub repository: Option<String>,
+}
+
+/// Una versione di skill: testo corto e visibile.
+pub fn is_version(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 40 && v.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+}
+
+/// Un repository che può uscire da qui: portabile e corto.
+pub fn is_repository(r: &str) -> bool {
+    r.len() <= 300 && crate::registry::portable_origin(r).as_deref() == Some(r)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +126,9 @@ pub struct Item {
 pub struct ErrorMsg {
     pub code: String,
     pub text: String,
+    /// Con `clock`: l'ora di chi scrive, perché l'altro sappia di quanto e in che senso.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ora: Option<u64>,
 }
 
 /// Il namespace di una skill, con il suo id: `skill:<id>`.
@@ -156,8 +185,11 @@ impl Hello {
         if self.skills.len() > MAX_LIST || self.da_ricevere.len() > MAX_LIST || self.generazioni.len() > MAX_LIST {
             return Some("troppe voci nell'hello");
         }
-        if !self.skills.iter().all(|s| is_valid_id(s)) {
-            return Some("id di skill non valido");
+        if !self.skills.iter().all(|s| is_valid_id(&s.id) && is_version(&s.versione) && s.repository.as_deref().is_none_or(is_repository)) {
+            return Some("skill non valida");
+        }
+        if self.chiave_ricerca.as_deref().is_some_and(|k| !is_hex(k, 64)) {
+            return Some("chiave di ricerca non valida");
         }
         if !self.da_ricevere.iter().all(|r| skill_id_of(&r.ns).is_some() && r.dopo.as_ref().is_none_or(is_key)) {
             return Some("richiesta di ricezione completa non valida");
@@ -212,7 +244,7 @@ pub fn decode(text: &str) -> Result<Msg, Bad> {
         Ok(Msg::Hello(h)) if h.proto != PROTO => Err(Bad::Proto { proto: h.proto.into(), name: is_device_name(&h.name).then_some(h.name) }),
         Ok(Msg::Hello(h)) => h.problem().map_or(Ok(Msg::Hello(h)), |p| Err(Bad::Invalid(p))),
         Ok(Msg::Changes(c)) => c.problem().map_or(Ok(Msg::Changes(c)), |p| Err(Bad::Invalid(p))),
-        Ok(Msg::Error(e)) => Ok(Msg::Error(ErrorMsg { code: e.code.chars().filter(char::is_ascii_lowercase).take(32).collect(), text: clean_text(&e.text) })),
+        Ok(Msg::Error(e)) => Ok(Msg::Error(ErrorMsg { code: e.code.chars().filter(char::is_ascii_lowercase).take(32).collect(), text: clean_text(&e.text), ora: e.ora })),
         Ok(Msg::Bye) => Ok(Msg::Bye),
         Err(_) => {
             // Un hello di un'altra versione può avere altri campi: basta leggere la versione e
@@ -247,9 +279,10 @@ mod tests {
             ora: 1,
             seq: 3,
             want_from: 0,
-            skills: vec!["blocco-note".into()],
+            skills: vec![SkillInfo { id: "blocco-note".into(), versione: "1.0.0".into(), repository: Some("WCala/personal-skills".into()) }],
             da_ricevere: vec![FullRequest { ns: "skill:blocco-note".into(), dopo: Some(("note".into(), "a".into())) }],
             generazioni: vec![],
+            chiave_ricerca: None,
         }
     }
 
@@ -271,8 +304,12 @@ mod tests {
             ("device_id", json!("../etc")),
             ("epoca", json!("zz")),
             ("seq", json!(-1)),
-            ("skills", json!(["Non Valido"])),
-            ("skills", json!(vec!["a"; 201])),
+            ("skills", json!([{ "id": "Non Valido", "versione": "1", "repository": null }])),
+            ("skills", json!([{ "id": "note", "versione": "1 0", "repository": null }])),
+            ("skills", json!([{ "id": "note", "versione": "1", "repository": "/home/qualcuno/skills" }])),
+            ("skills", json!([{ "id": "note", "versione": "1", "repository": "https://a:b@esempio.it/x/" }])),
+            ("skills", json!(vec![json!({ "id": "note", "versione": "1", "repository": null }); 201])),
+            ("chiave_ricerca", json!("zz")),
         ] {
             let mut v = serde_json::to_value(Msg::Hello(hello())).unwrap();
             v[campo] = valore.clone();

@@ -531,26 +531,27 @@ impl Store {
         if once_done(&tx, "migrated:settings")? {
             return Ok(false);
         }
-        let main: Option<(String, i32)> = tx
+        let main: Option<(String, i32, String)> = tx
             .query_row(
-                "SELECT data, deleted FROM docs WHERE ns='app' AND collection='settings' AND id='main'",
+                "SELECT data, deleted, hlc FROM docs WHERE ns='app' AND collection='settings' AND id='main'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let old = match main {
-            Some((data, 0)) => serde_json::from_str::<Value>(&data)?,
-            _ => Value::Null,
+        let (old, hlc) = match main {
+            Some((data, 0, hlc)) => (serde_json::from_str::<Value>(&data)?, hlc),
+            _ => (Value::Null, String::new()),
         };
         for (ns, id, value) in [
             (NS_APP, "accent", old.get("accent")),
             (NS_APP, "country", old.get("country")),
             (NS_LOCAL, "registries", old.get("registries")),
         ] {
+            // Solo i valori che c'erano: chi migra non crea valori predefiniti. I documenti
+            // nuovi tengono l'HLC di `main`, così l'ultimo dispositivo che migra non vince
+            // su una scelta vera fatta altrove.
             if let Some(v) = value.filter(|v| !v.is_null()) {
                 let text = serde_json::to_string(&serde_json::json!({ "value": v }))?;
-                // `tick` usa solo l'orologio, non la connessione.
-                let hlc = self.tick();
                 upsert(&tx, ns, "settings", id, &text, &hlc, false, "")?;
             }
         }

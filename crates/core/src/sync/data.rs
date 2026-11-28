@@ -2,7 +2,7 @@
 //! applicare (documenti e cursore nella stessa transazione), voci sospese, generazioni.
 
 use super::identity::Peer;
-use super::message::{Generation, Item};
+use super::message::{is_repository, is_version, Generation, Item, SkillInfo};
 use super::policy::{Ctx, Switch, Verdict};
 use crate::backup::{self, Backup, MAX_BACKUP_BYTES, RAW_VALUE_KEY};
 use crate::error::{Error, Result};
@@ -27,6 +27,58 @@ pub(crate) fn installed_skills(conn: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Le skill installate qui, con la versione e il repository in forma portabile (dalla
+/// provenienza in `app/origins`). Senza una versione leggibile la skill non si descrive.
+pub(crate) fn installed_info(conn: &Connection) -> Result<HashMap<String, SkillInfo>> {
+    let mut stmt = conn.prepare(
+        "SELECT i.id, i.data, o.data FROM docs i LEFT JOIN docs o
+           ON o.ns = ?2 AND o.collection = 'origins' AND o.id = i.id AND o.deleted = 0
+         WHERE i.ns = ?1 AND i.collection = 'installed' AND i.deleted = 0",
+    )?;
+    let rows = stmt.query_map([NS_LOCAL, NS_APP], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (id, record, origin) = row?;
+        let record: Value = serde_json::from_str(&record).unwrap_or(Value::Null);
+        let Some(versione) = record.get("version").and_then(Value::as_str).filter(|v| is_version(v)) else { continue };
+        let repository = origin
+            .and_then(|o| serde_json::from_str::<Value>(&o).ok())
+            .and_then(|o| o.get("source").and_then(Value::as_str).and_then(portable_origin))
+            .filter(|r| is_repository(r));
+        out.insert(id.clone(), SkillInfo { id, versione: versione.to_string(), repository });
+    }
+    Ok(out)
+}
+
+/// Le skill con le scelte in conflitto (in `sync_conflict`, mai sincronizzata né nei backup).
+pub(crate) fn conflicts(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT skill FROM sync_conflict")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn open_conflict(conn: &Connection, skill: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT other FROM sync_conflict WHERE skill = ?1", [skill], |r| r.get(0)).optional()?)
+}
+
+/// Un interruttore letto da un documento; `None` se non ha la forma attesa.
+pub(crate) fn parse_switch(v: &Value) -> Option<Switch> {
+    let token = |k: &str| match v.get(k) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if super::message::is_token(s) => Some(Some(s.clone())),
+        _ => None,
+    };
+    let attiva = v.get("attiva").and_then(Value::as_bool)?;
+    let generazione = v.get("generazione").and_then(Value::as_str).filter(|g| super::message::is_token(g))?.to_string();
+    let sorgente = match v.get("sorgente") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if super::message::is_device_id(s) => Some(s.clone()),
+        _ => return None,
+    };
+    let base = token("base")?;
+    Some(Switch { attiva, sorgente, generazione, base })
+}
+
 /// Gli interruttori della sincronizzazione per skill. Uno che non si legge non vale.
 pub(crate) fn switches(conn: &Connection) -> Result<HashMap<String, Switch>> {
     let mut stmt = conn.prepare("SELECT id, data FROM docs WHERE ns = ?1 AND collection = 'sync_skill' AND deleted = 0")?;
@@ -35,18 +87,51 @@ pub(crate) fn switches(conn: &Connection) -> Result<HashMap<String, Switch>> {
     for row in rows {
         let (id, data) = row?;
         let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-        let attiva = v.get("attiva").and_then(Value::as_bool);
-        let generazione = v.get("generazione").and_then(Value::as_str).filter(|g| super::message::is_token(g));
-        let sorgente = match v.get("sorgente") {
-            None | Some(Value::Null) => Some(None),
-            Some(Value::String(s)) if super::message::is_device_id(s) => Some(Some(s.clone())),
-            _ => None,
-        };
-        if let (Some(attiva), Some(g), Some(sorgente)) = (attiva, generazione, sorgente) {
-            out.insert(id, Switch { attiva, sorgente, generazione: g.to_string() });
+        if let Some(s) = parse_switch(&v) {
+            out.insert(id, s);
         }
     }
     Ok(out)
+}
+
+/// Che cosa fare di un interruttore arrivato da un abbinato, rispetto a quello di qui.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SwitchFate {
+    /// Lo stesso, o uno che il nostro ha già sostituito: nulla.
+    Known,
+    /// Sostituisce il nostro (o non ne avevamo): si applica come gli altri documenti.
+    Newer,
+    /// Una scelta diversa fatta altrove sulla stessa base: un conflitto, nessun vincitore.
+    Conflict,
+    /// Chiude il conflitto aperto: entra.
+    Resolves,
+}
+
+/// Il destino di `theirs`, dato l'interruttore di qui e l'eventuale conflitto aperto (la
+/// generazione dell'altra scelta).
+pub(crate) fn switch_fate(local: Option<&Switch>, open_conflict: Option<&str>, theirs: &Switch) -> SwitchFate {
+    let Some(local) = local else { return SwitchFate::Newer };
+    if theirs.generazione == local.generazione {
+        return SwitchFate::Known;
+    }
+    if let Some(other) = open_conflict {
+        if theirs.base.as_deref() == Some(local.generazione.as_str()) || theirs.base.as_deref() == Some(other) {
+            return SwitchFate::Resolves;
+        }
+        return if theirs.generazione == other { SwitchFate::Known } else { SwitchFate::Conflict };
+    }
+    if theirs.base.as_deref() == Some(local.generazione.as_str()) {
+        return SwitchFate::Newer;
+    }
+    if local.base.as_deref() == Some(theirs.generazione.as_str()) {
+        return SwitchFate::Known;
+    }
+    // Due scelte sulla stessa base, con effetti diversi: nessuna delle due vince.
+    // (Spegnere su tutti e due, o «Unisci» su tutti e due, non è un conflitto.)
+    if theirs.base == local.base && (theirs.attiva, &theirs.sorgente) != (local.attiva, &local.sorgente) {
+        return SwitchFate::Conflict;
+    }
+    SwitchFate::Newer
 }
 
 /// Le generazioni viste qui: per namespace, la generazione e se è arrivata per intero.
@@ -57,12 +142,14 @@ pub(crate) fn generations(conn: &Connection) -> Result<HashMap<String, (String, 
 }
 
 /// Il contesto per le decisioni, per una sessione con `peer`.
-pub(crate) fn context(conn: &Connection, peer: &Peer, peer_skills: &[String], peer_holds: &[Generation]) -> Result<Ctx> {
+pub(crate) fn context(conn: &Connection, me: &str, peer: &Peer, peer_skills: &[SkillInfo], peer_holds: &[Generation]) -> Result<Ctx> {
     let waiting = generations(conn)?.into_iter().filter(|(_, (_, complete))| !complete).map(|(ns, (g, _))| (ns, g)).collect();
     Ok(Ctx {
+        me: me.to_string(),
         peer: peer.device_id.clone(),
-        installed: installed_skills(conn)?,
-        peer_skills: peer_skills.iter().cloned().collect(),
+        installed: installed_info(conn)?,
+        peer_skills: peer_skills.iter().map(|s| (s.id.clone(), s.clone())).collect(),
+        conflicts: conflicts(conn)?,
         switches: switches(conn)?,
         waiting,
         peer_holds: peer_holds.iter().map(|g| (g.ns.clone(), g.generazione.clone())).collect(),
@@ -201,6 +288,10 @@ pub(crate) struct Applied {
     pub held: usize,
     pub rejected: usize,
     pub switches_changed: bool,
+    /// Skill con un conflitto nuovo tra scelte.
+    pub conflicts: BTreeSet<String>,
+    /// Dispositivi revocati da questa pagina.
+    pub revoked: BTreeSet<String>,
     newest: Option<String>,
 }
 
@@ -211,12 +302,19 @@ pub(crate) struct Limits {
 }
 
 /// Le voci sospese di un abbinato hanno superato il limite: il suo orologio è avanti.
-pub(crate) struct HeldOverflow;
+pub(crate) struct HeldOverflow {
+    /// L'HLC più avanti tra le voci sospese, in millisecondi.
+    pub newest_ms: u64,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn apply_items(conn: &Connection, ctx: &Ctx, peer: &Peer, items: &[Item], full: bool, now_ms: u64, lim: &Limits, out: &mut Applied) -> Result<()> {
     for it in items {
         let deleted = it.data.is_none();
+        // Un conflitto visto in questa pagina ferma subito i dati di quella skill.
+        if super::message::skill_id_of(&it.ns).is_some_and(|s| out.conflicts.contains(s)) {
+            continue;
+        }
         match ctx.accept(&it.ns, &it.collection, &it.id, deleted, full) {
             Verdict::Reject => {
                 out.rejected += 1;
@@ -257,8 +355,39 @@ fn apply_items(conn: &Connection, ctx: &Ctx, peer: &Peer, items: &[Item], full: 
         let current: Option<String> = conn
             .query_row("SELECT hlc FROM docs WHERE ns = ?1 AND collection = ?2 AND id = ?3", params![it.ns, it.collection, it.id], |r| r.get(0))
             .optional()?;
-        // A HLC uguale non si fa nulla: una pagina ripetuta è innocua.
-        if current.as_deref().is_some_and(|cur| cur >= it.hlc.as_str()) {
+        // Un interruttore si confronta con quello di qui prima dell'ultima modifica: due scelte
+        // in conflitto non le decide l'orologio.
+        let mut resolves = false;
+        if it.ns == NS_APP && it.collection == "sync_skill" {
+            let Some(theirs) = it.data.as_ref().and_then(parse_switch) else {
+                out.rejected += 1;
+                continue;
+            };
+            let local = ctx.switches.get(&it.id);
+            match switch_fate(local, open_conflict(conn, &it.id)?.as_deref(), &theirs) {
+                SwitchFate::Known => continue,
+                SwitchFate::Conflict => {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sync_conflict (skill, other, peer) VALUES (?1, ?2, ?3)",
+                        params![it.id, theirs.generazione, peer.device_id],
+                    )?;
+                    super::identity::log(conn, now_ms, "conflitto", Some(&peer.device_id), Some(&it.id))?;
+                    out.conflicts.insert(it.id.clone());
+                    out.switches_changed = true;
+                    // L'orologio di qui supera quello della scelta vista: la prossima scelta
+                    // fatta qui, che chiude il conflitto, avrà un HLC più recente.
+                    if out.newest.as_deref().is_none_or(|n| n < it.hlc.as_str()) {
+                        out.newest = Some(it.hlc.clone());
+                    }
+                    continue;
+                }
+                SwitchFate::Resolves => resolves = true,
+                SwitchFate::Newer => {}
+            }
+        }
+        // A HLC uguale non si fa nulla: una pagina ripetuta è innocua. Una scelta che chiude un
+        // conflitto entra comunque: è stata fatta dopo averlo visto.
+        if !resolves && current.as_deref().is_some_and(|cur| cur >= it.hlc.as_str()) {
             continue;
         }
         // Le raccolte di `app` non crescono senza fine per mano di un abbinato.
@@ -268,6 +397,17 @@ fn apply_items(conn: &Connection, ctx: &Ctx, peer: &Peer, items: &[Item], full: 
                 out.rejected += 1;
                 continue;
             }
+        }
+        // La revoca di un altro abbinato, consegnata da uno non revocato in una sessione
+        // diretta (le regole hanno già escluso chi riceve e chi consegna).
+        if it.ns == NS_APP && it.collection == "revoked" {
+            if super::identity::revoke(conn, &it.id)? {
+                super::identity::log(conn, now_ms, "revoca_ricevuta", Some(&it.id), None)?;
+            }
+            out.revoked.insert(it.id.clone());
+        }
+        if resolves {
+            conn.execute("DELETE FROM sync_conflict WHERE skill = ?1", [&it.id])?;
         }
         upsert(conn, &it.ns, &it.collection, &it.id, &text, &it.hlc, deleted, &peer.device_id)?;
         out.applied += 1;
@@ -297,13 +437,16 @@ pub(crate) fn apply_page(store: &Store, ctx: &Ctx, peer: &Peer, items: &[Item], 
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if count > lim.held_items || bytes > lim.held_bytes {
-            return Ok(Err(HeldOverflow));
+            let newest: Option<String> = tx.query_row("SELECT MAX(hlc) FROM sync_held WHERE peer = ?1", [&peer.public], |r| r.get(0))?;
+            let newest_ms = newest.as_deref().and_then(parse_hlc).map_or(now_ms, |(ms, _)| ms);
+            return Ok(Err(HeldOverflow { newest_ms }));
         }
         match mark {
             Mark::Seq(Some(c)) => {
                 tx.execute("UPDATE sync_peers SET recv_cursor = ?1 WHERE public = ?2", params![c, peer.public])?;
             }
             Mark::Seq(None) => {}
+            Mark::Full { ns, .. } if !ctx.full_counts(ns) => {}
             Mark::Full { ns, dopo, fine: false } => {
                 let (c, i) = dopo.cloned().unzip();
                 tx.execute("UPDATE sync_full SET coll = ?1, id = ?2 WHERE peer = ?3 AND ns = ?4", params![c, i, peer.public, ns])?;
@@ -383,7 +526,66 @@ pub(crate) fn full_requests(conn: &Connection, peer: &Peer) -> Result<Vec<super:
 
 /// Salva una copia dei dati di una skill, nello stesso formato di «Esporta i dati», nella
 /// cartella dei backup automatici; tiene gli ultimi `keep` per skill.
+const AUTO_SUFFIX: &str = ".auto.personal.json";
+
+/// La cartella dei backup automatici, risolta (symlink compresi): mai la radice del disco.
+fn backup_root(dir: &Path) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let root = dir.canonicalize()?;
+    if root.parent().is_none() {
+        return Err(Error::invalid("Cartella dei backup non valida"));
+    }
+    Ok(root)
+}
+
+/// I backup automatici di una skill, dal più vecchio: solo file veri (non collegamenti) con
+/// il nome atteso, direttamente dentro la cartella dei backup.
+pub(crate) fn auto_backups(dir: &Path, id: &str) -> Result<Vec<(std::path::PathBuf, u64)>> {
+    if !crate::manifest::is_valid_id(id) {
+        return Err(Error::invalid("Id della skill non valido"));
+    }
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let root = backup_root(dir)?;
+    let prefix = format!("{id}-");
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(&root)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(ms) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(AUTO_SUFFIX)).filter(|d| d.len() == 20 && d.bytes().all(|c| c.is_ascii_digit())) else {
+            continue;
+        };
+        if !std::fs::symlink_metadata(e.path())?.file_type().is_file() {
+            continue;
+        }
+        out.push((root.join(&name), ms.parse().unwrap_or(0)));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Cancella i backup automatici di una skill (con «Elimina i dati»). Quanti ne ha tolti.
+pub(crate) fn delete_auto_backups(dir: &Path, id: &str) -> Result<usize> {
+    let all = auto_backups(dir, id)?;
+    for (path, _) in &all {
+        std::fs::remove_file(path)?;
+    }
+    Ok(all.len())
+}
+
+/// Il backup automatico prende il nome dall'id di una skill, che può arrivare da un altro
+/// dispositivo: l'id si valida con le regole del manifest, e il file sta solo direttamente
+/// dentro la cartella dei backup (risolta). Altrimenti nessuna sostituzione.
 pub(crate) fn auto_backup(store: &Store, id: &str, device: &str, dir: &Path, keep: usize, now_ms: u64) -> Result<()> {
+    if !crate::manifest::is_valid_id(id) {
+        return Err(Error::invalid("Id della skill non valido"));
+    }
+    let root = backup_root(dir)?;
+    let target = root.join(format!("{id}-{now_ms:020}{AUTO_SUFFIX}"));
+    if target.parent() != Some(root.as_path()) {
+        return Err(Error::invalid("Percorso del backup non valido"));
+    }
     let ns = crate::store::skill_ns(id);
     backup::check_export_size(store.ns_bytes(&ns)?, MAX_BACKUP_BYTES)?;
     let docs = store.export_ns(&ns)?;
@@ -392,18 +594,10 @@ pub(crate) fn auto_backup(store: &Store, id: &str, device: &str, dir: &Path, kee
     let origin = store.get(NS_APP, "origins", id)?.and_then(|d| d.data["source"].as_str().map(String::from));
     let (exported, _) = backup::local_time(now_ms / 1000, 0)?;
     let bytes = Backup::new(id, &version, origin.as_deref(), &exported, device, docs).to_bytes(MAX_BACKUP_BYTES)?;
-    std::fs::create_dir_all(dir)?;
-    let prefix = format!("{id}-");
-    let suffix = ".auto.personal.json";
-    backup::write_private(&dir.join(format!("{prefix}{now_ms:020}{suffix}")), &bytes)?;
-    let mut mine: Vec<_> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(&prefix) && n.ends_with(suffix) && n[prefix.len()..n.len() - suffix.len()].bytes().all(|c| c.is_ascii_digit()))
-        .collect();
-    mine.sort();
-    for old in mine.iter().take(mine.len().saturating_sub(keep)) {
-        std::fs::remove_file(dir.join(old))?;
+    backup::write_private(&target, &bytes)?;
+    let mine = auto_backups(&root, id)?;
+    for (old, _) in mine.iter().take(mine.len().saturating_sub(keep)) {
+        std::fs::remove_file(old)?;
     }
     Ok(())
 }
@@ -434,6 +628,19 @@ pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Pa
         let Some(src) = s.sorgente.as_ref().filter(|_| s.attiva) else {
             if waiting.is_some() {
                 store.conn().execute("DELETE FROM sync_generation WHERE ns = ?1 AND complete = 0", [&ns])?;
+            }
+            // «Unisci» (accesa senza sorgente), nuova qui: si chiede tutto a tutti, e l'ultima
+            // modifica vince documento per documento. Così torna anche ciò che non è passato
+            // mentre era spenta o in conflitto.
+            if s.attiva && gens.get(&ns).is_none_or(|(g, _)| *g != s.generazione) {
+                let mut conn = store.conn();
+                let tx = conn.transaction()?;
+                tx.execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 1)", params![ns, s.generazione])?;
+                if installed.contains(&id) {
+                    tx.execute("DELETE FROM sync_full WHERE ns = ?1", [&ns])?;
+                    want_full(&tx, &ns)?;
+                }
+                tx.commit()?;
             }
             continue;
         };
@@ -478,6 +685,7 @@ pub(crate) fn write_switch(store: &Store, id: &str, s: &Switch) -> Result<()> {
     if !crate::manifest::is_valid_id(id) {
         return Err(Error::invalid("Id della skill non valido"));
     }
-    store.put(NS_APP, "sync_skill", id, &json!({ "attiva": s.attiva, "sorgente": s.sorgente, "generazione": s.generazione }))?;
+    store.put(NS_APP, "sync_skill", id, &json!({ "attiva": s.attiva, "sorgente": s.sorgente, "generazione": s.generazione, "base": s.base }))?;
+    store.conn().execute("DELETE FROM sync_conflict WHERE skill = ?1", [id])?;
     Ok(())
 }

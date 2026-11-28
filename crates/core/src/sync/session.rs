@@ -28,21 +28,37 @@ pub(crate) async fn send<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>,
 
 /// Manda un errore all'altro (se si può) e restituisce quello da mostrare qui.
 pub(crate) async fn fail<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>, code: &str, text: &str, here: SyncError) -> SyncError {
-    let _ = send(ch, &Msg::Error(ErrorMsg { code: code.into(), text: text.into() })).await;
+    let _ = send(ch, &Msg::Error(ErrorMsg { code: code.into(), text: text.into(), ora: None })).await;
+    here
+}
+
+/// Di quanti minuti differisce l'ora `theirs` da `mine`, e se è avanti.
+pub(crate) fn skew(mine: u64, theirs: u64) -> (u64, bool) {
+    ((mine.abs_diff(theirs) + 30_000) / 60_000, theirs > mine)
+}
+
+/// L'errore dell'orologio, con l'ora di qui.
+async fn fail_clock<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>, now: u64, here: SyncError) -> SyncError {
+    let _ = send(ch, &Msg::Error(ErrorMsg { code: "clock".into(), text: "orologi diversi".into(), ora: Some(now) })).await;
     here
 }
 
 /// Il prossimo messaggio. Un errore dell'altro diventa un errore qui.
-pub(crate) async fn recv<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>, peer_name: &str) -> Result<Msg, SyncError> {
+pub(crate) async fn recv<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>, peer_name: &str, now: u64) -> Result<Msg, SyncError> {
     let text = ch.recv().await?;
-    decoded(ch, peer_name, &text).await
+    decoded(ch, peer_name, &text, now).await
 }
 
 /// Un messaggio già ricevuto, letto e controllato.
-pub(crate) async fn decoded<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>, peer_name: &str, text: &str) -> Result<Msg, SyncError> {
+pub(crate) async fn decoded<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>, peer_name: &str, text: &str, now: u64) -> Result<Msg, SyncError> {
     match message::decode(text) {
         Ok(Msg::Error(e)) => Err(match e.code.as_str() {
-            "clock" => SyncError::Clock { peer: peer_name.to_string() },
+            "clock" => {
+                // Senza l'ora dell'altro: è avanti lui (troppe voci sospese da noi... o da lui).
+                let (minuti, avanti) = e.ora.map_or((0, true), |o| skew(now, o));
+                SyncError::Clock { peer: peer_name.to_string(), minuti, avanti }
+            }
+            "removed" => SyncError::Removed,
             "proto" => SyncError::Update { text: e.text },
             "busy" => SyncError::Busy,
             "refused" => SyncError::Refused,
@@ -63,8 +79,8 @@ pub(crate) async fn decoded<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<
 pub(crate) fn my_hello(eng: &SyncEngine, peer: Option<&Peer>) -> Result<Hello, SyncError> {
     let conn = eng.store.conn();
     let me = identity::load_or_create(&conn, eng.now())?;
-    let mut skills: Vec<String> = data::installed_skills(&conn)?.into_iter().collect();
-    skills.sort();
+    let mut skills: Vec<message::SkillInfo> = data::installed_info(&conn)?.into_values().collect();
+    skills.sort_by(|a, b| a.id.cmp(&b.id));
     skills.truncate(message::MAX_LIST);
     let mut generazioni = data::held_generations(&conn)?;
     generazioni.truncate(message::MAX_LIST);
@@ -82,6 +98,7 @@ pub(crate) fn my_hello(eng: &SyncEngine, peer: Option<&Peer>) -> Result<Hello, S
             None => vec![],
         },
         generazioni,
+        chiave_ricerca: None,
     })
 }
 
@@ -134,7 +151,7 @@ struct Turn<'e, 'c, S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
     fn ctx(&self) -> Result<super::policy::Ctx, SyncError> {
         let conn = self.eng.store.conn();
-        Ok(data::context(&conn, &self.peer, &self.their.skills, &self.their.generazioni)?)
+        Ok(data::context(&conn, self.eng.store.device_id(), &self.peer, &self.their.skills, &self.their.generazioni)?)
     }
 
     fn lim(&self) -> data::Limits {
@@ -233,7 +250,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
         let mut ctx = self.ctx()?;
         let lim = self.lim();
         loop {
-            let c = match recv(self.ch, &self.peer.name).await? {
+            let c = match recv(self.ch, &self.peer.name, self.eng.now()).await? {
                 Msg::Changes(c) => c,
                 _ => return Err(fail(self.ch, "protocol", "messaggio fuori posto", SyncError::Protocol("messaggio fuori posto")).await),
             };
@@ -245,17 +262,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
             self.report.received += c.items.len();
             let applied = match data::apply_page(&self.eng.store, &ctx, &self.peer, &c.items, mark, self.eng.now(), &lim)? {
                 Ok(a) => a,
-                Err(data::HeldOverflow) => {
-                    // È l'orologio dell'altro a essere avanti: glielo si dice con il suo nome.
-                    let peer = self.peer.name.clone();
-                    let text = format!("L'orologio di {peer} è avanti");
-                    return Err(fail(self.ch, "clock", &text, SyncError::Clock { peer }).await);
+                Err(data::HeldOverflow { newest_ms }) => {
+                    // È l'orologio dell'altro a essere avanti (le sue voci sospese lo dicono).
+                    let now = self.eng.now();
+                    let (minuti, _) = skew(now, newest_ms);
+                    let here = SyncError::Clock { peer: self.peer.name.clone(), minuti, avanti: true };
+                    // A lui si manda un'ora che lo fa risultare avanti dello stesso tanto.
+                    let _ = send(self.ch, &Msg::Error(ErrorMsg { code: "clock".into(), text: "orologi diversi".into(), ora: Some(now.saturating_sub(newest_ms.saturating_sub(now))) })).await;
+                    return Err(here);
                 }
             };
             self.touched(&applied);
             if applied.switches_changed {
                 self.reconcile()?;
                 ctx = self.ctx()?;
+                // Le scelte nuove si completano alla sessione dopo (le ricezioni complete
+                // chieste ora, la generazione che l'altro avrà): conviene rifarla presto.
+                self.report.rerun = true;
             }
             if c.ns.is_none() && !c.more {
                 return Ok(());
@@ -300,7 +323,7 @@ pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch:
     } else {
         turn.recv_turn().await?;
         turn.send_turn().await?;
-        match recv(turn.ch, &turn.peer.name).await? {
+        match recv(turn.ch, &turn.peer.name, turn.eng.now()).await? {
             Msg::Bye => {}
             _ => return Err(SyncError::Protocol("manca la chiusura")),
         }
@@ -315,8 +338,8 @@ pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch:
 /// l'orologio entro lo scarto ammesso.
 async fn expect_hello<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch: &mut Channel<S>, peer: &Peer, first: Option<String>) -> Result<Hello, SyncError> {
     let msg = match first {
-        Some(text) => decoded(ch, &peer.name, &text).await?,
-        None => recv(ch, &peer.name).await?,
+        Some(text) => decoded(ch, &peer.name, &text, eng.now()).await?,
+        None => recv(ch, &peer.name, eng.now()).await?,
     };
     let h = match msg {
         Msg::Hello(h) => h,
@@ -326,8 +349,9 @@ async fn expect_hello<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch: &
         return Err(fail(ch, "identity", "dispositivo diverso da quello abbinato", SyncError::Identity).await);
     }
     if !clock_ok(eng, &h) {
-        let text = format!("L'orologio di {} non coincide con quello di {}", eng.opts.name, peer.name);
-        return Err(fail(ch, "clock", &text, SyncError::Clock { peer: peer.name.clone() }).await);
+        let now = eng.now();
+        let (minuti, avanti) = skew(now, h.ora);
+        return Err(fail_clock(ch, now, SyncError::Clock { peer: peer.name.clone(), minuti, avanti }).await);
     }
     Ok(h)
 }
