@@ -22,6 +22,14 @@ export const MAX_IN_FLIGHT = 128;
 export const tooMany = (max: number) =>
   `Troppe richieste in corso (al massimo ${max}): aspetta le risposte prima di mandarne altre`;
 
+/**
+ * Il segno del caricamento come arriva dal riquadro: vale solo se è lungo da 1 a 64
+ * caratteri ASCII stampabili (quello dell'SDK ne ha una ventina), altrimenti è assente.
+ * Il ponte lo rimanda con ogni risposta: niente segni enormi o strani da ricopiare.
+ */
+export const loadToken = (raw: unknown): string | undefined =>
+  typeof raw === "string" && /^[\x20-\x7e]{1,64}$/.test(raw) ? raw : undefined;
+
 /** Com'è andata una chiamata, e se la risposta va consegnata (`current`). */
 export type Outcome = { current: boolean } & ({ ok: true; result: unknown } | { ok: false; error: string });
 

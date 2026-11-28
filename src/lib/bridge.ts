@@ -1,5 +1,5 @@
 import { inkOn } from "./color";
-import { createInflight, MAX_IN_FLIGHT } from "./inflight";
+import { createInflight, loadToken, MAX_IN_FLIGHT } from "./inflight";
 import { allowedUrl } from "./permissions";
 import type { AppInfo, Backend, Installed } from "./types";
 
@@ -65,7 +65,7 @@ export function attachBridge(
     if (!msg || msg.gp !== PROTOCOL || typeof msg.id !== "number" || typeof msg.method !== "string") return;
     // Il segno del caricamento torna con la risposta: l'SDK scarta quelle di un altro
     // caricamento. Solo per questo; non identifica la skill.
-    const doc = typeof msg.doc === "string" ? msg.doc : undefined;
+    const doc = loadToken(msg.doc);
     if (msg.method === "app.ready") {
       // Risponde il ponte, senza il backend: non occupa posti.
       inflight.see(doc);
