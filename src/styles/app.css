@@ -1392,3 +1392,108 @@ select {
     transition: none;
   }
 }
+
+/* ---- Sincronizzazione: «Dispositivi» e «Sincronizzazioni» ------------------------------ */
+
+.device-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.device-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 0.85rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.device-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.device-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.help.is-warn {
+  color: var(--danger);
+}
+
+.pair-offer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  align-items: flex-start;
+}
+
+.pair-qr {
+  width: 216px;
+  max-width: 100%;
+  height: auto;
+  image-rendering: pixelated;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+/* L'impronta è la cosa da confrontare: grande, cifre di larghezza fissa, nel colore scelto,
+   sempre in quattro gruppi su una riga, o due per due se lo spazio non basta. */
+.pair-fingerprint {
+  display: grid;
+  grid-template-columns: repeat(4, max-content);
+  gap: 0.2em 0.55em;
+  margin: 0.6rem 0;
+  font-family: var(--body);
+  font-size: clamp(1.25rem, 4vw, 1.6rem);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  color: var(--accent-deep);
+}
+
+@media (max-width: 480px) {
+  .pair-fingerprint {
+    grid-template-columns: repeat(2, max-content);
+  }
+}
+
+.devices > .help:first-of-type,
+.sync-skills > .help:first-of-type {
+  margin-bottom: 1.25rem;
+  max-width: 62ch;
+}
+
+.pair-name-text {
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.sync-log {
+  margin: 0.5rem 0 0;
+  padding-left: 1.1rem;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+
+.sync-skill .path {
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+
+.choices-sync {
+  border: 0;
+  margin: 0.5rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}

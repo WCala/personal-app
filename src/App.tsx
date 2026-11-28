@@ -49,7 +49,7 @@ export default function App() {
       const backend = await backendReady;
       const [info, s, p, list] = await Promise.all([
         backend.info(),
-        backend.getDoc("app", "settings", "main"),
+        backend.settings(),
         backend.getDoc("app", "profile", "main"),
         backend.installed(),
       ]);
@@ -77,11 +77,12 @@ export default function App() {
     return app.backend.onStoreChanged(async (c) => {
       // Le skill installate sono di questo dispositivo: stanno in `local`, non in `app`.
       if (c.ns === "local" && c.collection === "installed") setInstalled(await app.backend.installed());
-      if (c.ns !== "app") return;
-      if (c.collection === "settings") {
-        const next = normalizeSettings(await app.backend.getDoc("app", "settings", "main"));
+      // Colore e paese in `app`, i repository in `local`: le legge il backend.
+      if (c.collection === "settings" && (c.ns === "app" || c.ns === "local")) {
+        const next = normalizeSettings(await app.backend.settings());
         setSettings((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : (applyAccent(next.accent), next)));
       }
+      if (c.ns !== "app") return;
       if (c.collection === "profile") {
         const doc = await app.backend.getDoc<{ avatar?: unknown }>("app", "profile", "main");
         const next = normalizeAvatar(doc?.avatar);
@@ -95,13 +96,12 @@ export default function App() {
       const next = { ...settings, ...patch };
       setSettings(next);
       applyAccent(next.accent);
-      // Senza una scelta il paese non si salva: ogni dispositivo usa il suo.
-      const { country, ...rest } = next;
+      // Senza una scelta il paese non si salva (null lo toglie): ogni dispositivo usa il suo.
       try {
-        await app!.backend.putDoc("app", "settings", "main", country ? next : rest);
+        await app!.backend.setSettings({ accent: next.accent, registries: next.registries, country: next.country ?? null });
       } catch (e) {
         // Non salvato: l'interfaccia torna a ciò che c'è nell'archivio, che è ciò che vedono le skill.
-        const saved = normalizeSettings(await app!.backend.getDoc("app", "settings", "main").catch(() => null));
+        const saved = normalizeSettings(await app!.backend.settings().catch(() => null));
         setSettings(saved);
         applyAccent(saved.accent);
         throw e;

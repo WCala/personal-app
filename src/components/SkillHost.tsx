@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { SkillSync, SyncStatus } from "../lib/sync";
 import { exportMessage, importMessage, originWarning } from "../lib/backup";
 import { attachBridge, type BridgeHandle } from "../lib/bridge";
 import type { AppInfo, Backend, ImportMode, Installed, OriginConfirm } from "../lib/types";
@@ -20,6 +21,24 @@ type Props = {
 };
 
 export default function SkillHost({ skill, info, backend, accent, onBack, onDownload, onUninstall }: Props) {
+  // Con la sincronizzazione accesa, «Ripristina dal backup» sostituisce gli altri dispositivi.
+  const [replaced, setReplaced] = useState<string[]>([]);
+  const openImport = async () => {
+    setReplaced([]);
+    setDialog("import");
+    if (!info.sync) return;
+    try {
+      const [skills, status] = await Promise.all([
+        backend.syncCall<SkillSync[]>("sync_skills"),
+        backend.syncCall<SyncStatus>("sync_status"),
+      ]);
+      const mine = skills.find((s) => s.id === skill.id);
+      const names = status.disponibile ? Object.fromEntries(status.dispositivi.map((d) => [d.id, d.nome])) : {};
+      if (mine?.attiva) setReplaced(mine.altri.map((d) => names[d] ?? d));
+    } catch {
+      // Senza lo stato della sincronizzazione la finestra resta quella di sempre.
+    }
+  };
   const frame = useRef<HTMLIFrameElement>(null);
   const bridge = useRef<BridgeHandle | null>(null);
   // «Indietro» di Android chiude la skill, come la freccia nella barra.
@@ -120,7 +139,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
           disabled={busy}
           actions={[
             { label: "Esporta i dati", onSelect: () => setDialog("export") },
-            { label: "Importa i dati", onSelect: () => setDialog("import") },
+            { label: "Importa i dati", onSelect: () => openImport() },
             { label: "Disinstalla", danger: true, onSelect: () => setDialog("uninstall") },
           ]}
         />
@@ -188,7 +207,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         </Confirm>
       )}
 
-      {dialog === "import" && <ImportDialog skillName={skill.name} onChoose={importData} onCancel={() => setDialog(null)} />}
+      {dialog === "import" && <ImportDialog skillName={skill.name} replaced={replaced} onChoose={importData} onCancel={() => setDialog(null)} />}
 
       {otherOrigin && (
         <Confirm title="Importare lo stesso?" confirmLabel="Importa lo stesso" onConfirm={importAnyway} onCancel={() => setOtherOrigin(null)}>
@@ -213,6 +232,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
             <input type="checkbox" checked={deleteData} onChange={(e) => setDeleteData(e.target.checked)} />
             Elimina anche i dati che ha salvato
           </label>
+          {deleteData && info.sync && <p className="help">Con i dati si cancellano anche i backup automatici fatti dalla sincronizzazione per questa skill.</p>}
         </Confirm>
       )}
     </section>

@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 
+/// Il runtime che usano questi socket, per chi li avvia (l'app non dipende da tokio da sé).
+pub use tokio;
+
 /// La porta preferita, per TCP e per la ricerca UDP.
 pub const PORT: u16 = 47821;
 /// Connessioni in entrata insieme.

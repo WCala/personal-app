@@ -24,6 +24,11 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 sys-locale = "0.3.2"
 
+# Il QR dell'abbinamento (fase 3, solo Linux): solo la matrice dei moduli, che l'interfaccia
+# disegna su un canvas. Senza feature predefinite: niente immagini né SVG.
+[target.'cfg(target_os = "linux")'.dependencies]
+qrcode = { version = "0.14", default-features = false }
+
 # Su Android la finestra dei file dà un indirizzo `content://`, che solo questo plugin sa
 # aprire (`files.rs`). Si usa dall'API Rust: nessun permesso `fs:` all'interfaccia. Altrove
 # i file scelti sono percorsi, e il plugin non viene né registrato né usato.

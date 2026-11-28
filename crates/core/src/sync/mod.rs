@@ -25,7 +25,7 @@ mod policy;
 mod session;
 
 pub use identity::{fingerprint, LogEntry, Peer, SearchKey};
-pub use message::SkillInfo;
+pub use message::{is_device_name, is_repository, is_version, SkillInfo};
 pub use message::PROTO;
 pub use pair::PairCode;
 

@@ -1,0 +1,329 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import Confirm from "../components/Confirm";
+import Icon from "../components/Icon";
+import { minutes, syncMessage, type Device, type DeviceState, type PairOffer, type PairRequest, type SyncStatus } from "../lib/sync";
+import type { Backend } from "../lib/types";
+
+type Props = { backend: Backend; dev: boolean; onBack: () => void };
+
+const PLATFORM: Record<string, string> = { linux: "Linux", windows: "Windows", android: "Android" };
+
+const when = (ms: number) => new Date(ms).toLocaleString("it-IT", { dateStyle: "short", timeStyle: "short" });
+
+/** Lo stato di un dispositivo, con parole che dicono che cosa fare. */
+function describe(s: DeviceState, nome: string): string {
+  switch (s.tipo) {
+    case "mai":
+      return "Mai sincronizzato.";
+    case "sincronizzato":
+      return `Sincronizzato il ${when(s.quando)}.`;
+    case "in_corso":
+      return "Sincronizzazione in corso…";
+    case "non_raggiungibile":
+      return "Non raggiungibile.";
+    case "rifiutato":
+      return "Rifiutato: l'altro dispositivo non riconosce più questo.";
+    case "orologio":
+      return `L'orologio di ${nome} è diverso dal tuo di ${minutes(s.minuti)} (${s.avanti ? "avanti" : "indietro"}). Finché non torna a posto non si scambia nulla.`;
+    case "rimosso":
+      return "Sei stato rimosso da questo dispositivo.";
+  }
+}
+
+const LOG: Record<string, string> = {
+  abbinamento_accettato: "Abbinamento accettato",
+  abbinamento_rifiutato: "Abbinamento rifiutato",
+  revoca_data: "Rimosso da qui",
+  revoca_ricevuta: "Rimosso da un altro dispositivo",
+  sessione_rifiutata: "Sessione rifiutata",
+  conflitto: "Scelte in conflitto",
+};
+
+/** Il QR, disegnato dalla matrice dei moduli su un canvas (mai come HTML). */
+function QrCanvas({ qr }: { qr: PairOffer["qr"] }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const c = ref.current!;
+    const quiet = 4;
+    const scale = 6;
+    const size = (qr.lato + quiet * 2) * scale;
+    c.width = size;
+    c.height = size;
+    const g = c.getContext("2d")!;
+    g.fillStyle = "#ffffff";
+    g.fillRect(0, 0, size, size);
+    g.fillStyle = "#000000";
+    for (let i = 0; i < qr.moduli.length; i++) {
+      if (qr.moduli[i] !== "1") continue;
+      g.fillRect((quiet + (i % qr.lato)) * scale, (quiet + Math.floor(i / qr.lato)) * scale, scale, scale);
+    }
+  }, [qr]);
+  return <canvas ref={ref} className="pair-qr" role="img" aria-label="Codice QR per abbinare il telefono" />;
+}
+
+/** L'impronta: quattro gruppi di quattro cifre, la cosa da confrontare sui due schermi. */
+function Fingerprint({ value }: { value: string }) {
+  return (
+    <p className="pair-fingerprint" aria-label={`Impronta ${value.split("").join(" ")}`}>
+      {value.split(" ").map((g, i) => (
+        <span key={i}>{g}</span>
+      ))}
+    </p>
+  );
+}
+
+export default function Devices({ backend, dev, onBack }: Props) {
+  const [status, setStatus] = useState<SyncStatus | null>(null);
+  const [error, setError] = useState("");
+  const [offer, setOffer] = useState<PairOffer | null>(null);
+  const [request, setRequest] = useState<PairRequest | null>(null);
+  const [renaming, setRenaming] = useState<{ id: string; nome: string } | null>(null);
+  const [removing, setRemoving] = useState<Device | null>(null);
+  const [paste, setPaste] = useState("");
+  const title = useRef<HTMLHeadingElement>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await backend.syncCall<SyncStatus>("sync_status"));
+    } catch (e) {
+      setError(syncMessage(e));
+    }
+  }, [backend]);
+
+  useEffect(() => {
+    title.current?.focus();
+    refresh();
+    return backend.onSyncEvent(async (name, id) => {
+      if (name === "sync-pair-request" && id !== null) {
+        try {
+          setRequest(await backend.syncCall<PairRequest>("sync_pair_request", { id }));
+        } catch (e) {
+          setError(syncMessage(e));
+        }
+      }
+      refresh();
+    });
+  }, [backend, refresh]);
+
+  // Il codice vale 2 minuti: poi sparisce da qui.
+  useEffect(() => {
+    if (!offer) return;
+    const t = setTimeout(() => setOffer(null), offer.scade * 1000);
+    return () => clearTimeout(t);
+  }, [offer]);
+
+  const act = async (fn: () => Promise<unknown>) => {
+    setError("");
+    try {
+      await fn();
+    } catch (e) {
+      setError(syncMessage(e));
+    }
+    refresh();
+  };
+
+  const startPair = () => act(async () => setOffer(await backend.syncCall<PairOffer>("sync_pair_start")));
+  const cancelPair = () => act(async () => {
+    setOffer(null);
+    await backend.syncCall("sync_pair_cancel");
+  });
+  const answer = (si: boolean) => {
+    const r = request!;
+    setRequest(null);
+    if (si) setOffer(null);
+    act(() => backend.syncCall("sync_pair_answer", { id: r.id, impronta: r.impronta, si }));
+  };
+
+  const head = (
+    <header className="settings-head">
+      <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
+        <Icon name="back" />
+      </button>
+      <h1 ref={title} tabIndex={-1}>
+        Dispositivi
+      </h1>
+    </header>
+  );
+
+  if (status && !status.disponibile)
+    return (
+      <section className="page settings">
+        {head}
+        <p className="help">Non ancora disponibile su questo dispositivo.</p>
+      </section>
+    );
+
+  const devices = status?.dispositivi ?? [];
+  const names = Object.fromEntries(devices.map((d) => [d.id, d.nome]));
+
+  return (
+    <section className="page settings devices" aria-busy={status === null}>
+      {head}
+      <p className="help">
+        I dispositivi abbinati si scambiano i dati sulla stessa rete Wi-Fi, cifrati, senza passare da un server.
+        {status?.disponibile && !status.ascolto && " Su questa rete non sei in ascolto: non è quella dell'abbinamento."}
+      </p>
+      {error && (
+        <p className="notice is-error" role="alert">
+          {error}
+        </p>
+      )}
+
+      <div className="field">
+        <h2>Abbinati</h2>
+        {devices.length === 0 ? (
+          <p className="help">Nessun dispositivo abbinato.</p>
+        ) : (
+          <ul className="device-list">
+            {devices.map((d) => (
+              <li key={d.id} className="device-row">
+                <div className="device-main">
+                  <strong>{d.nome}</strong>
+                  {d.piattaforma && <span className="help">{PLATFORM[d.piattaforma] ?? d.piattaforma}</span>}
+                  <span className={"help device-state" + (["non_raggiungibile", "orologio", "rimosso", "rifiutato"].includes(d.stato.tipo) ? " is-warn" : "")}>{describe(d.stato, d.nome)}</span>
+                  {d.stato.tipo === "non_raggiungibile" && (
+                    <span className="help">Controlla che tutti e due siano sulla stessa Wi-Fi, che il firewall lasci passare Personal e che non sia una rete per ospiti.</span>
+                  )}
+                </div>
+                <div className="device-actions">
+                  <button type="button" className="btn" onClick={() => act(() => backend.syncCall("sync_now", { id: d.id }))}>
+                    Sincronizza ora
+                  </button>
+                  <button type="button" className="btn btn-quiet" onClick={() => setRenaming({ id: d.id, nome: d.nome })}>
+                    Rinomina
+                  </button>
+                  <button type="button" className="btn btn-quiet" onClick={() => setRemoving(d)}>
+                    Rimuovi
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <div className="field">
+        <h2>Abbina un telefono</h2>
+        {offer ? (
+          <div className="pair-offer">
+            <QrCanvas qr={offer.qr} />
+            <div>
+              <p className="help">Apri Personal sul telefono e inquadra il codice. Vale 2 minuti, per un abbinamento solo.</p>
+              {dev && (
+                <label className="help">
+                  Codice da incollare (solo nella build di sviluppo)
+                  <input id="pair-code" readOnly value={offer.codice} onFocus={(e) => e.currentTarget.select()} />
+                </label>
+              )}
+              <button type="button" className="btn" onClick={cancelPair}>
+                Annulla
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button type="button" id="pair-start" className="btn btn-primary" onClick={startPair}>
+            Abbina un telefono
+          </button>
+        )}
+      </div>
+
+      {dev && (
+        <form
+          className="field"
+          onSubmit={(e) => {
+            e.preventDefault();
+            act(() => backend.syncCall("sync_pair_join", { codice: paste.trim() }));
+          }}
+        >
+          <h2>Incolla il codice</h2>
+          <p className="help">Solo nella build di sviluppo: per abbinare due PC durante le prove.</p>
+          <input id="pair-paste" value={paste} onChange={(e) => setPaste(e.target.value)} autoComplete="off" spellCheck={false} />
+          <button type="submit" className="btn" disabled={!paste.trim()}>
+            Abbina
+          </button>
+          {status?.disponibile && status.unione && (
+            <div className="pair-join" aria-live="polite">
+              <p className="help">Controlla che sull'altro schermo ci sia la stessa impronta:</p>
+              <Fingerprint value={status.unione.impronta} />
+              <p className="help" id="pair-join-result">
+                {status.unione.esito === "attesa"
+                  ? "In attesa della risposta dell'altro dispositivo…"
+                  : status.unione.esito === "accettato"
+                    ? "Abbinato."
+                    : `Non abbinato (${status.unione.esito.errore}).`}
+              </p>
+            </div>
+          )}
+        </form>
+      )}
+
+      {status?.disponibile && status.sospese > 0 && (
+        <p className="help">
+          {status.sospese === 1 ? "1 modifica arrivata" : `${status.sospese} modifiche arrivate`} con un orologio avanti: restano da parte finché quell'ora non arriva qui.
+        </p>
+      )}
+
+      {status?.disponibile && status.registro.length > 0 && (
+        <details className="field">
+          <summary>Registro della sicurezza</summary>
+          <ul className="sync-log">
+            {status.registro.map((e, i) => (
+              <li key={i}>
+                {when(e.quando)}: {LOG[e.tipo] ?? e.tipo}
+                {e.dispositivo ? `, ${names[e.dispositivo] ?? e.dispositivo}` : ""}
+                {e.skill ? `, ${e.skill}` : ""}
+                {e.volte > 1 ? ` (${e.volte} volte)` : ""}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
+      {request && (
+        <Confirm title="Abbinare questo dispositivo?" confirmLabel="Accetta" confirmDelayMs={800} onConfirm={() => answer(true)} onCancel={() => answer(false)}>
+          <p>Controlla che sull'altro schermo ci sia la stessa impronta:</p>
+          <Fingerprint value={request.impronta} />
+          <p className="help pair-name">
+            Si presenta come <span className="pair-name-text">{request.nome}</span>
+          </p>
+          <p>Accetti? Potrà leggere e cambiare i dati delle skill che sincronizzi.</p>
+        </Confirm>
+      )}
+
+      {renaming && (
+        <Confirm
+          title="Rinomina"
+          confirmLabel="Salva"
+          onConfirm={() => {
+            const r = renaming;
+            setRenaming(null);
+            act(() => backend.syncCall("sync_peer_rename", { id: r.id, nome: r.nome }));
+          }}
+          onCancel={() => setRenaming(null)}
+        >
+          <p className="help">Il nome cambia solo qui.</p>
+          <input id="rename" value={renaming.nome} maxLength={40} onChange={(e) => setRenaming({ ...renaming, nome: e.target.value })} />
+        </Confirm>
+      )}
+
+      {removing && (
+        <Confirm
+          title={`Rimuovere ${removing.nome}?`}
+          confirmLabel="Rimuovi"
+          danger
+          onConfirm={() => {
+            const d = removing;
+            setRemoving(null);
+            act(() => backend.syncCall("sync_peer_remove", { id: d.id }));
+          }}
+          onCancel={() => setRemoving(null)}
+        >
+          <p>Rimosso da qui; dagli altri dispositivi quando li raggiunge.</p>
+          <p className="help">
+            I dati che ha già ricevuto restano su di lui. Per riabbinarlo serve un abbinamento nuovo.
+          </p>
+        </Confirm>
+      )}
+    </section>
+  );
+}

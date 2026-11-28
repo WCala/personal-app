@@ -545,7 +545,8 @@ impl Store {
         for (ns, id, value) in [
             (NS_APP, "accent", old.get("accent")),
             (NS_APP, "country", old.get("country")),
-            (NS_LOCAL, "registries", old.get("registries")),
+            // Le versioni più vecchie salvavano un repository solo, in `registry`.
+            (NS_LOCAL, "registries", old.get("registries").or(old.get("registry")).map(|v| if v.is_string() { serde_json::json!([v]) } else { v.clone() }).as_ref()),
         ] {
             // Solo i valori che c'erano: chi migra non crea valori predefiniti. I documenti
             // nuovi tengono l'HLC di `main`, così l'ultimo dispositivo che migra non vince

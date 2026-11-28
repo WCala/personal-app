@@ -4,12 +4,14 @@ import { useBack } from "../lib/useBack";
 
 type Props = {
   skillName: string;
+  /** Con la sincronizzazione accesa: i dispositivi che il ripristino sostituirà. */
+  replaced?: string[];
   onChoose: (mode: ImportMode) => void;
   onCancel: () => void;
 };
 
 /** Come usare un file di backup: lo si decide prima di scegliere il file. */
-export default function ImportDialog({ skillName, onChoose, onCancel }: Props) {
+export default function ImportDialog({ skillName, replaced = [], onChoose, onCancel }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   useBack(true, onCancel);
@@ -43,6 +45,8 @@ export default function ImportDialog({ skillName, onChoose, onCancel }: Props) {
             <span>
               I dati del file sostituiscono quelli presenti, anche se più recenti o cancellati. Ciò che hai aggiunto dopo il
               backup resta.
+              {replaced.length > 0 &&
+                ` Con la sincronizzazione accesa questo dispositivo diventa la fonte: ${replaced.join(", ")} ${replaced.length === 1 ? "verrà sostituito" : "verranno sostituiti"}, dopo un backup automatico.`}
             </span>
           </button>
         </div>

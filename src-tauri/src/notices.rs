@@ -38,7 +38,16 @@ impl Notices {
     }
 
     /// Un cambiamento in una raccolta: `id` è il documento, `None` se ne sono cambiati più d'uno.
+    /// Un cambiamento fatto qui fa partire anche il ritardo della sincronizzazione.
     pub fn changed(&self, ns: &str, collection: &str, id: Option<&str>) {
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        crate::sync::local_change(ns);
         let _ = self.0.send((ns.to_string(), collection.to_string(), id.map(str::to_string)));
+    }
+
+    /// Un cambiamento arrivato da un altro dispositivo: solo l'avviso, senza id.
+    #[cfg_attr(not(all(target_os = "linux", debug_assertions)), allow(dead_code))]
+    pub fn changed_by_sync(&self, ns: &str, collection: &str) {
+        let _ = self.0.send((ns.to_string(), collection.to_string(), None));
     }
 }

@@ -309,7 +309,8 @@ pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch:
         let mine = my_hello(eng, Some(&peer))?;
         send(ch, &Msg::Hello(mine)).await?;
     }
-    let mut turn = Turn { eng, ch, peer, their, report: SessionReport::default(), reset };
+    let report = SessionReport { peer: peer.device_id.clone(), ..Default::default() };
+    let mut turn = Turn { eng, ch, peer, their, report, reset };
     turn.report.peer = turn.peer.device_id.clone();
     // Una generazione che non si era potuta applicare si riprova a ogni sessione.
     turn.reconcile()?;

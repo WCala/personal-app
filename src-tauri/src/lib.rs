@@ -1,10 +1,18 @@
 mod commands;
+#[cfg(debug_assertions)]
+mod dev;
 mod files;
 mod limiter;
 mod notices;
 mod protocol;
 mod session;
+mod settings;
 mod state;
+// La sincronizzazione nell'app: fino alla fase 4 solo su Linux e solo nella build di sviluppo.
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod sync;
+#[cfg(all(debug_assertions, not(target_os = "linux")))]
+mod sync_off;
 mod webview;
 
 use state::AppState;
@@ -38,8 +46,13 @@ pub fn run() {
     builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
+            // Nelle prove con due istanze: dati e webview nella cartella data (solo sviluppo).
+            #[cfg(debug_assertions)]
+            let dir = dev::options().data_dir.clone().unwrap_or(dir);
             app.manage(AppState::open(&dir)?);
             app.manage(notices::Notices::start(app.handle().clone())?);
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::start(app.handle(), &dir)?;
             // La versione del webview, da un altro thread: Tauri la chiede al thread
             // principale, che qui è occupato. Finché non è nota le skill restano chiuse.
             #[cfg(target_os = "android")]
@@ -59,7 +72,7 @@ pub fn run() {
             for window in app.config().app.windows.iter().filter(|w| !w.create) {
                 let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), window)?;
                 #[cfg(target_os = "linux")]
-                let builder = builder.data_directory(app.path().app_cache_dir()?);
+                let builder = builder.data_directory(webview_dir(app)?);
                 builder.build()?;
             }
             Ok(())
@@ -87,9 +100,47 @@ pub fn run() {
             commands::skill_import,
             commands::skill_call,
             commands::open_external,
+            commands::settings_read,
+            commands::settings_write,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_status,
+            #[cfg(all(debug_assertions, not(target_os = "linux")))]
+            sync_off::sync_status,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_start,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_cancel,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_request,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_answer,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_join,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_now,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_peer_rename,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_peer_remove,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_skills,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_skill_set,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_elsewhere,
         ])
         .run(tauri::generate_context!())
         .expect("errore nell'avvio dell'applicazione");
+}
+
+/// La cartella del webview su Linux: tra le cache, o dentro `--dati` nelle prove.
+#[cfg(target_os = "linux")]
+fn webview_dir(app: &tauri::App) -> tauri::Result<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(d) = &dev::options().data_dir {
+        return Ok(d.join("webview"));
+    }
+    app.path().app_cache_dir()
 }
 
 #[cfg(test)]
