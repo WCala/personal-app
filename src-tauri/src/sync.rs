@@ -251,7 +251,7 @@ impl Hub {
         }
         // Su loopback (solo nelle prove) c'è un indirizzo solo: il limite per indirizzo non vale.
         let gate = Gate::new(net::MAX_INCOMING, !net.ip.is_loopback());
-        let mut tasks = vec![tauri::async_runtime::spawn(net::serve(self.eng.clone(), listener, gate, events.clone()))];
+        let mut tasks = vec![tauri::async_runtime::spawn(net::serve(self.eng.clone(), listener, gate, net.clone(), events.clone()))];
         // La ricerca: solo sulla rete vera (su loopback non c'è broadcast).
         if !net.ip.is_loopback() {
             if let Ok((unicast, broadcast)) = net::udp_sockets(&net, net::PORT) {
@@ -362,7 +362,9 @@ impl Hub {
                     }
                 }
                 if let Ok(Some(p)) = result {
-                    let cidr = self.st.lock().unwrap().network.as_ref().map(Network::cidr);
+                    // La rete di adesso: quella dell'ascolto può essere già stata azzerata
+                    // (l'offerta si chiude con il sì, e il controllo della rete può passare prima).
+                    let cidr = self.st.lock().unwrap().network.as_ref().map(Network::cidr).or_else(|| current_network().map(|n| n.cidr()));
                     let _ = self.eng.set_peer_network(&p.device_id, cidr.as_deref(), None);
                     self.set_device(&p.device_id, DeviceState::Mai);
                 }

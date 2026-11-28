@@ -5,7 +5,7 @@
 export const SYNC_CODES = [
   "non_disponibile", "non_raggiungibile", "rifiutato", "orologio", "rimosso", "versione", "occupato",
   "codice_scaduto", "codice_usato", "codice_non_valido", "troppi_tentativi", "troppi_dispositivi",
-  "gia_abbinato", "identita", "non_trovato", "conflitto", "skill_non_condivisa", "backup", "protocollo", "archivio",
+  "gia_abbinato", "identita", "non_trovato", "conflitto", "skill_non_condivisa", "backup", "in_attesa", "protocollo", "archivio",
 ] as const;
 export type SyncCode = (typeof SYNC_CODES)[number];
 

@@ -401,7 +401,14 @@ fn apply_items(conn: &Connection, ctx: &Ctx, peer: &Peer, items: &[Item], full: 
         // La revoca di un altro abbinato, consegnata da uno non revocato in una sessione
         // diretta (le regole hanno già escluso chi riceve e chi consegna).
         if it.ns == NS_APP && it.collection == "revoked" {
-            if super::identity::revoke(conn, &it.id)? {
+            let d = it.data.as_ref();
+            let key = d.and_then(|v| v.get("chiave")).and_then(Value::as_str).filter(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            let when = d.and_then(|v| v.get("quando")).and_then(Value::as_i64);
+            let (Some(key), Some(when)) = (key, when) else {
+                out.rejected += 1;
+                continue;
+            };
+            if super::identity::revoke_received(conn, &it.id, key, when)? {
                 super::identity::log_via(conn, now_ms, "revoca_ricevuta", Some(&it.id), None, Some(&peer.device_id))?;
             }
             out.revoked.insert(it.id.clone());
@@ -458,6 +465,9 @@ pub(crate) fn apply_page(store: &Store, ctx: &Ctx, peer: &Peer, items: &[Item], 
                 if let Some(g) = ctx.waiting.get(ns).filter(|g| ctx.peer_holds.contains(&(ns.to_string(), (*g).clone()))) {
                     tx.execute("UPDATE sync_generation SET complete = 1 WHERE ns = ?1 AND generation = ?2", params![ns, g])?;
                     tx.execute("DELETE FROM sync_full WHERE ns = ?1", [ns])?;
+                    // Il contesto della sessione va rifatto: le pagine normali che seguono, di
+                    // questo namespace, ora entrano.
+                    out.switches_changed = true;
                 }
             }
         }
@@ -661,16 +671,21 @@ pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Pa
             )?;
             continue;
         }
-        let (has_rows, collections): (bool, Vec<String>) = {
+        // Un conflitto segnato per questa stessa scelta (la sorgente non era ancora nota con la
+        // stessa skill) non vale più.
+        store.conn().execute("DELETE FROM sync_conflict WHERE skill = ?1 AND other = ?2", params![id, s.generazione])?;
+        let (has_rows, local_rows, collections): (bool, bool, Vec<String>) = {
             let conn = store.conn();
             let live: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM docs WHERE ns = ?1 AND deleted = 0)", [&ns], |r| r.get(0))?;
+            // Scritti qui (non arrivati da un altro): anche durante un'attesa vanno salvati.
+            let local: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM docs WHERE ns = ?1 AND deleted = 0 AND origin = '')", [&ns], |r| r.get(0))?;
             let mut stmt = conn.prepare("SELECT DISTINCT collection FROM docs WHERE ns = ?1")?;
             let rows = stmt.query_map([&ns], |r| r.get(0))?;
-            (live, rows.collect::<rusqlite::Result<_>>()?)
+            (live, local, rows.collect::<rusqlite::Result<_>>()?)
         };
         // Il backup solo di dati veri: non di un namespace vuoto, né di uno a metà di una
         // ricezione completa (la rotazione non deve buttare l'ultimo backup buono).
-        if has_rows && waiting.is_none() && auto_backup(store, &id, device_name, backups, keep, now_ms).is_err() {
+        if has_rows && (waiting.is_none() || local_rows) && auto_backup(store, &id, device_name, backups, keep, now_ms).is_err() {
             out.failed.push(id);
             continue;
         }

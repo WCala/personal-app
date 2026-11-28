@@ -130,6 +130,8 @@ pub enum SyncError {
     NotFound,
     /// Il backup automatico non è riuscito: nulla è stato sostituito.
     Backup { skill: String },
+    /// Questo dispositivo aspetta ancora i dati di una scelta di prima.
+    Waiting,
     /// La sorgente scelta non ha la stessa skill (o non è un abbinato valido).
     NotShared,
     /// Un errore dell'altro: `text` è già ripulito, da mostrare solo come testo.
@@ -160,6 +162,7 @@ impl std::fmt::Display for SyncError {
             SyncError::Disconnected => f.write_str("La connessione si è chiusa"),
             SyncError::Protocol(why) => write!(f, "Errore di protocollo: {why}"),
             SyncError::NotFound => f.write_str("Non trovato"),
+            SyncError::Waiting => f.write_str("Qui i dati non sono ancora arrivati per intero: scegli un altro dispositivo o «Unisci»"),
             SyncError::Backup { skill } => write!(f, "Backup automatico di «{skill}» non riuscito: i suoi dati restano com'erano"),
             SyncError::NotShared => f.write_str("Quel dispositivo non ha la stessa skill"),
             SyncError::Remote { text, .. } => write!(f, "Dall'altro dispositivo: {text}"),
@@ -245,6 +248,7 @@ pub fn code(e: &SyncError) -> &'static str {
         SyncError::Timeout | SyncError::Disconnected => "non_raggiungibile",
         SyncError::NotShared => "skill_non_condivisa",
         SyncError::Backup { .. } => "backup",
+        SyncError::Waiting => "in_attesa",
         SyncError::Protocol(_) | SyncError::Remote { .. } => "protocollo",
         SyncError::Storage(_) => "archivio",
     }
@@ -299,6 +303,7 @@ pub struct SyncEngine {
     opts: Options,
     state: Mutex<State>,
     notify: Notify,
+    reconciling: Mutex<()>,
 }
 
 /// Un passo dell'handshake entro la scadenza.
@@ -345,7 +350,7 @@ impl SyncEngine {
             return Err(SyncError::Protocol("limiti di pagina non validi"));
         }
         identity::migrate(&store.conn())?;
-        Ok(Self { store, opts, state: Mutex::new(State::default()), notify: Box::new(|_, _| {}) })
+        Ok(Self { store, opts, state: Mutex::new(State::default()), notify: Box::new(|_, _| {}), reconciling: Mutex::new(()) })
     }
 
     /// Chi chiamare per ogni raccolta toccata (in app: l'avviso `store-changed`, con id null).
@@ -404,10 +409,16 @@ impl SyncEngine {
         if !message::is_device_id(device_id) || device_id == self.store.device_id() {
             return Err(SyncError::NotPaired);
         }
-        if !identity::revoke(&self.store.conn(), device_id)? {
-            return Err(SyncError::NotPaired);
+        let peer = identity::peer_by_device(&self.store.conn(), device_id)?.ok_or(SyncError::NotPaired)?;
+        // Si può ripetere: se la revoca qui c'è già ma il documento non è partito (il disco
+        // pieno, l'app chiusa a metà), lo si scrive ora.
+        if self.store.get(NS_APP, "revoked", device_id)?.is_some() && peer.revoked {
+            return Ok(());
         }
-        self.store.put(NS_APP, "revoked", device_id, &serde_json::json!({ "quando": self.now() }))?;
+        identity::revoke(&self.store.conn(), device_id)?;
+        // La chiave e l'ora legano la revoca a questo abbinamento: un riabbinamento successivo
+        // non viene disfatto da questa revoca, ancora in giro.
+        self.store.put(NS_APP, "revoked", device_id, &serde_json::json!({ "quando": self.now(), "chiave": hex(&peer.public) }))?;
         (self.notify)(NS_APP, "devices");
         self.log_event("revoca_data", Some(device_id), None);
         Ok(())
@@ -655,8 +666,11 @@ impl SyncEngine {
         if !crate::manifest::is_valid_id(id) {
             return Err(SyncError::NotFound);
         }
+        let waiting = data::generations(&self.store.conn())?.get(&crate::store::skill_ns(id)).is_some_and(|(_, complete)| !complete);
         let sorgente = match (attiva, sorgente) {
             (false, _) | (true, Sorgente::Unisci) => None,
+            // Qui i dati sono a metà (si aspetta una generazione): non possono sostituire gli altri.
+            (true, Sorgente::Qui) if waiting => return Err(SyncError::Waiting),
             (true, Sorgente::Qui) => Some(self.store.device_id().to_string()),
             (true, Sorgente::Peer(x)) => {
                 let conn = self.store.conn();
@@ -692,6 +706,9 @@ impl SyncEngine {
     }
 
     fn reconcile(&self) -> Result<data::Reconciled, SyncError> {
+        // Due sessioni insieme (una in entrata, una in uscita) non riconciliano in parallelo:
+        // la fotografia delle generazioni di una sarebbe vecchia per l'altra.
+        let _one = self.reconciling.lock().unwrap_or_else(|e| e.into_inner());
         Ok(data::reconcile(&self.store, self.store.device_id(), &self.opts.name, &self.opts.backups, self.opts.limits.keep_backups, self.now())?)
     }
 

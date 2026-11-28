@@ -266,8 +266,10 @@ fn una_revoca_si_applica_solo_contro_un_terzo() {
     let store = store_with_peer("pc0000000001", &["tel000000001", "tab000000001"]);
     // Il telefono revoca il tablet: il PC lo toglie, tiene la chiave e ne cancella il dispositivo.
     store.put("app", "devices", "tab000000001", &json!({ "name": "Tablet" })).unwrap();
+    let tab_key: String = [2u8; 32].iter().map(|b| format!("{b:02x}")).collect();
+    let dopo = crate::store::wall_ms() as i64 + 1000;
     let out = apply(&store, "tel000000001", vec![
-        doc("app", "revoked", "tab000000001", json!({ "quando": 1 }), "tel000000001"),
+        doc("app", "revoked", "tab000000001", json!({ "quando": dopo, "chiave": tab_key }), "tel000000001"),
         // Mai contro chi la riceve, né contro chi la consegna.
         doc("app", "revoked", "pc0000000001", json!({ "quando": 1 }), "tel000000001"),
         doc("app", "revoked", "tel000000001", json!({ "quando": 1 }), "tel000000001"),
@@ -418,4 +420,22 @@ async fn identita_e_abbinati_non_finiscono_mai_in_un_backup() {
         assert!(!text.contains(name), "{name}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn una_revoca_vale_solo_per_l_abbinamento_che_conosceva_chi_l_ha_scritta() {
+    let store = store_with_peer("pc0000000001", &["tel000000001", "tab000000001"]);
+    let tab_key: String = [2u8; 32].iter().map(|b| format!("{b:02x}")).collect();
+    let paired: i64 = store.conn().query_row("SELECT paired_at FROM sync_peers WHERE device_id = 'tab000000001'", [], |r| r.get(0)).unwrap();
+    // Scritta prima dell'abbinamento di qui (una revoca vecchia, ancora in giro): non vale.
+    let vecchia = doc("app", "revoked", "tab000000001", json!({ "quando": paired - 1, "chiave": tab_key }), "tel000000001");
+    apply(&store, "tel000000001", vec![vecchia]);
+    assert!(!identity::peer_by_device(&store.conn(), "tab000000001").unwrap().unwrap().revoked);
+    // Con un'altra chiave (un altro dispositivo con lo stesso device_id): non vale.
+    let altra = doc("app", "revoked", "tab000000001", json!({ "quando": paired + 1, "chiave": "ab".repeat(32) }), "tel000000001");
+    apply(&store, "tel000000001", vec![altra]);
+    assert!(!identity::peer_by_device(&store.conn(), "tab000000001").unwrap().unwrap().revoked);
+    // Senza chiave: rifiutata.
+    let out = apply(&store, "tel000000001", vec![doc("app", "revoked", "altro0000001", json!({ "quando": paired + 1 }), "tel000000001")]);
+    assert_eq!(out.rejected, 1);
 }

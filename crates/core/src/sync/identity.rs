@@ -256,6 +256,22 @@ pub(crate) fn insert_peer(conn: &Connection, key: &[u8], device_id: &str, name: 
     Ok(())
 }
 
+/// Una revoca arrivata da un altro dispositivo: vale solo per l'abbinamento che conosceva chi
+/// l'ha scritta (la stessa chiave, abbinato prima della revoca). Così una revoca vecchia,
+/// ancora in giro, non toglie un dispositivo riabbinato dopo.
+pub(crate) fn revoke_received(conn: &Connection, device_id: &str, key_hex: &str, when_ms: i64) -> Result<bool> {
+    let matches: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sync_peers WHERE device_id = ?1 AND revoked = 0 AND lower(hex(public)) = ?2 AND paired_at < ?3)",
+            params![device_id, key_hex, when_ms],
+            |r| r.get(0),
+        )?;
+    if !matches {
+        return Ok(false);
+    }
+    revoke(conn, device_id)
+}
+
 /// Revoca un abbinato: le sue sessioni da qui in poi si rifiutano, e il suo `app/devices`
 /// sparisce. Restituisce se c'era un abbinato da revocare.
 pub(crate) fn revoke(conn: &Connection, device_id: &str) -> Result<bool> {

@@ -179,7 +179,8 @@ pub enum NetEvent {
 
 /// Accetta connessioni finché il socket vive. Ogni connessione passa dal tetto; quelle oltre
 /// si chiudono subito. L'handshake ha il tempo del motore (3 s nell'app).
-pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gate>, events: mpsc::UnboundedSender<NetEvent>) {
+/// `net`: solo le connessioni dalla stessa sottorete (una rete ospiti o una VPN instradata no).
+pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gate>, net: Network, events: mpsc::UnboundedSender<NetEvent>) {
     loop {
         let Ok((stream, from)) = listener.accept().await else {
             // Descrittori esauriti o simili: una pausa, invece di girare a vuoto.
@@ -191,6 +192,9 @@ pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gat
             continue;
         };
         let IpAddr::V4(from_v4) = from.ip() else { continue };
+        if !net.contains(from_v4) && !from_v4.is_loopback() {
+            continue;
+        }
         let engine = engine.clone();
         let events = events.clone();
         tokio::spawn(async move {
@@ -243,6 +247,10 @@ pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: 
             continue;
         }
         last.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
+        // Mittenti falsificati da una rete grande: la mappa non cresce senza fine.
+        if last.len() > 4096 {
+            last.clear();
+        }
         // Il limite vale per ogni domanda ben formata, prima di leggere le chiavi.
         last.insert(*from.ip(), now);
         let Ok(keys) = engine.search_keys() else { continue };
