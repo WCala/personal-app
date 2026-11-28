@@ -12,6 +12,12 @@ use tauri::{Manager, Runtime, UriSchemeContext};
 pub const SCHEME: &str = "skill";
 /// La pagina che prende il posto di una skill quando il webview è troppo vecchio: niente
 /// programmi, niente richieste, solo il suo stile.
+///
+/// Proprio su quei webview wry inserisce gli script di Tauri in ogni pagina HTML dei
+/// protocolli, e ne aggiunge gli hash alla CSP: dentro `script-src`, se c'è, altrimenti in
+/// coda. Qui niente `script-src` e niente `;` finale: gli hash finiscono dentro
+/// `frame-ancestors`, dove non valgono, e `default-src 'none'` ferma gli script. Con un
+/// `script-src` gli hash li lascerebbero girare (lo controlla un test).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const BLOCKED_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors http://tauri.localhost";
 const SDK_JS: &str = include_str!("../../public/__sdk__/sdk.js");
@@ -134,5 +140,14 @@ mod tests {
         assert!(csp.contains("img-src 'self' skill: http://skill.localhost data: blob: https://www.allkeyshop.com https://*.example.org;"));
         // Le connessioni dirette restano chiuse anche con il permesso di rete.
         assert!(csp.contains("connect-src 'self' skill: http://skill.localhost;"));
+    }
+
+    #[test]
+    fn la_pagina_di_blocco_non_lascia_girare_gli_script_inseriti_da_wry() {
+        // wry accoda «script-src 'sha256-…'» o lo inserisce in un script-src esistente.
+        assert!(BLOCKED_CSP.starts_with("default-src 'none';"));
+        assert!(!BLOCKED_CSP.contains("script-src"));
+        assert!(!BLOCKED_CSP.trim_end().ends_with(';'));
+        assert!(BLOCKED_CSP.trim_end().ends_with("frame-ancestors http://tauri.localhost"));
     }
 }
