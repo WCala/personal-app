@@ -1,0 +1,28 @@
+# Scritto da `tauri android init`. I commenti sono aggiunti a mano: il numero dice perché
+# una voce è qui, come nel .gitignore in cima al repository.
+
+# (2) Generati dalla build e dall'editor
+*.iml
+.gradle
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+build
+/captures
+.externalNativeBuild
+.cxx
+
+# (3) Percorso dell'SDK della macchina
+local.properties
+
+# (3) File di firma: stanno solo sulla macchina che firma
+key.properties
+keystore.properties
+
+# (2) Riscritti dalla CLI di Tauri a ogni build (il secondo contiene percorsi della macchina)
+/.tauri
+/tauri.settings.gradle
