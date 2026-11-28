@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { renderReadme } from "../lib/markdown";
+import { useBack } from "../lib/useBack";
 import { describePermissions, describePlatforms, formatSize } from "../lib/permissions";
 import type { Backend, Catalog, CatalogSkill, Installed } from "../lib/types";
 import Confirm from "./Confirm";
@@ -80,6 +81,11 @@ export default function SkillMenu(props: Props) {
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     setTimeout(onClose, reduce ? 0 : 300);
   }, [onClose]);
+
+  // «Indietro» di Android fa ciò che fa Esc: dalla scheda torna all'elenco, dall'elenco chiude.
+  // Due cose aperte, quindi due passi: prima il catalogo, sopra la scheda.
+  useBack(!closing, close);
+  useBack(detail !== null && !closing, () => setDetail(null));
 
   useEffect(() => {
     panel.current?.focus();

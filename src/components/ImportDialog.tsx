@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { ImportMode } from "../lib/types";
+import { useBack } from "../lib/useBack";
 
 type Props = {
   skillName: string;
@@ -11,6 +12,7 @@ type Props = {
 export default function ImportDialog({ skillName, onChoose, onCancel }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  useBack(true, onCancel);
   useEffect(() => {
     const d = ref.current!;
     if (!d.open) d.showModal();

@@ -118,7 +118,11 @@
             var o = options || {};
             return call("storage.list", { collection: name, prefix: o.prefix, limit: o.limit });
           },
-          /** Avvisa quando un documento della raccolta cambia, anche da un altro dispositivo. */
+          /**
+           * Avvisa quando la raccolta cambia, anche da un altro dispositivo: `cb({ collection, id })`.
+           * `id` è il documento cambiato, oppure `null` quando ne sono cambiati più d'uno insieme
+           * (l'utente ha importato un backup): in quel caso rileggi la raccolta con `list()`.
+           */
           onChange: function (cb) {
             return subscribe(listeners.storage, function (change) {
               if (change.collection === name) cb(change);

@@ -28,6 +28,21 @@ fn notify(app: &AppHandle, ns: &str, collection: &str, id: &str) {
     let _ = app.emit("store-changed", json!({ "ns": ns, "collection": collection, "id": id }));
 }
 
+/// Avvisa l'interfaccia che in una raccolta sono cambiati più documenti insieme (dopo
+/// un'importazione, e in futuro dopo una pagina della sincronizzazione): un solo evento,
+/// senza id. Uno per documento, con decine di migliaia di documenti, rallenta l'app e su
+/// Android la fa chiudere dal sistema (il webview non regge tanti messaggi in coda).
+/// Un evento dice solo *dove* qualcosa è cambiato, mai che cosa: sui webview Android vecchi
+/// una skill potrebbe ascoltarli.
+fn notify_collection(app: &AppHandle, ns: &str, collection: &str) {
+    let _ = app.emit("store-changed", json!({ "ns": ns, "collection": collection, "id": null }));
+}
+
+/// Le raccolte toccate da un'importazione, ognuna una volta sola.
+fn changed_collections(written: &[(String, String)]) -> std::collections::BTreeSet<&str> {
+    written.iter().map(|(collection, _)| collection.as_str()).collect()
+}
+
 fn now_iso() -> String {
     // Secondi dall'epoca: l'interfaccia li formatta nella lingua dell'utente.
     let secs = std::time::SystemTime::now()
@@ -480,8 +495,8 @@ pub async fn skill_import(
         }
     };
     let ns = skill_ns(&id);
-    for (collection, doc_id) in &outcome.written {
-        notify(&app, &ns, collection, doc_id);
+    for collection in changed_collections(&outcome.written) {
+        notify_collection(&app, &ns, collection);
     }
     Ok(Some(json!({ "imported": outcome.written.len(), "older": outcome.older, "same": outcome.same, "deleted": outcome.deleted })))
 }
@@ -1069,6 +1084,14 @@ mod tests {
         }
         let error = export_backup(&store, "prova", "PC Linux", 0, 0).unwrap_err().to_string();
         assert!(error.contains("non si possono esportare"), "{error}");
+    }
+
+    #[test]
+    fn dopo_un_importazione_un_evento_per_raccolta_non_per_documento() {
+        let written: Vec<(String, String)> =
+            (0..50_000).map(|i| (if i % 2 == 0 { "note" } else { SETTINGS_COLLECTION }.to_string(), format!("n{i}"))).collect();
+        assert_eq!(changed_collections(&written).into_iter().collect::<Vec<_>>(), [SETTINGS_COLLECTION, "note"]);
+        assert!(changed_collections(&[]).is_empty());
     }
 
     #[test]

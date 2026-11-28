@@ -97,7 +97,12 @@ export type AvatarConfig = {
   accessory: Accessory;
 };
 
-export type StoreChange = { ns: string; collection: string; id: string };
+/**
+ * Qualcosa è cambiato in una raccolta. `id` è il documento, oppure `null` quando ne sono
+ * cambiati più d'uno insieme (un'importazione): chi ascolta rilegge la raccolta.
+ * Un evento dice solo dove, mai che cosa: niente contenuti né segreti in un evento.
+ */
+export type StoreChange = { ns: string; collection: string; id: string | null };
 
 /** Un'esportazione riuscita: il nome del file scelto (su Android non si conosce) e quanti documenti contiene. */
 export type ExportOutcome = { file: string | null; documents: number };

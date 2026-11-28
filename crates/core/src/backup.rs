@@ -65,6 +65,11 @@ pub const MAX_DOCS: usize = 600_000;
 
 const TOO_MANY: &str = "Il backup contiene troppi documenti: al massimo";
 
+/// Quante raccolte diverse può avere un file di backup. Dopo l'importazione l'app manda un
+/// avviso per raccolta: un file con migliaia di raccolte di un documento ne manderebbe
+/// migliaia, e su Android un webview non ne regge decine di migliaia di fila.
+pub const MAX_COLLECTIONS: usize = 1_000;
+
 /// La chiave con cui `serde_json` (con `raw_value`) riconosce un valore da prendere così
 /// com'è: un oggetto con questa chiave, interpretato, diventerebbe il JSON scritto nel suo
 /// valore. In un documento non ha nessun motivo di esserci.
@@ -339,6 +344,7 @@ impl Backup {
         let skill: BackupSkill = object(raw.skill.get()).ok_or_else(unreadable)?;
         check_head(&raw.formato, raw.versione, &skill, &raw.esportato, &raw.dispositivo, skill_id)?;
         let mut seen = HashSet::new();
+        let mut collections = HashSet::new();
         let mut latest: Option<Cow<str>> = None;
         for (i, raw_doc) in raw.documenti.iter().enumerate() {
             let doc: RawDoc = object(raw_doc.get()).ok_or_else(unreadable)?;
@@ -356,6 +362,9 @@ impl Backup {
             }
             if latest.as_ref().is_none_or(|l| *l < doc.hlc) {
                 latest = Some(doc.hlc);
+            }
+            if collections.insert(doc.collection.clone()) && collections.len() > MAX_COLLECTIONS {
+                return Err(Error::Invalid(format!("Il backup contiene troppe raccolte: al massimo {MAX_COLLECTIONS}")));
             }
             if !seen.insert((doc.collection, doc.id)) {
                 return Err(bad_doc(i, "compare due volte"));
@@ -796,6 +805,20 @@ mod tests {
         assert_eq!(err, format!("Il backup contiene troppi documenti: al massimo {MAX_DOCS}"));
         // Uno in meno: si arriva a guardarli (e il primo, vuoto, non è un documento).
         assert!(refused_bytes(with(MAX_DOCS - 2).as_bytes()).starts_with("Il backup non è leggibile"));
+    }
+
+    #[test]
+    fn un_file_con_troppe_raccolte_e_rifiutato() {
+        // Dopo l'importazione parte un avviso per raccolta: un file con un documento in
+        // ognuna di centomila raccolte diverse riporterebbe centomila avvisi.
+        let with = |n: usize| {
+            let mut v = file();
+            v["documenti"] = (0..n).map(|i| json!({ "collection": format!("r{i}"), "id": "a", "data": 1, "hlc": HLC })).collect();
+            serde_json::to_vec(&v).unwrap()
+        };
+        Backup::parse(&with(MAX_COLLECTIONS), "note", MAX).unwrap();
+        let err = refused_bytes(&with(MAX_COLLECTIONS + 1));
+        assert_eq!(err, format!("Il backup contiene troppe raccolte: al massimo {MAX_COLLECTIONS}"));
     }
 
     #[test]

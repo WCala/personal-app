@@ -79,8 +79,11 @@ export function attachBridge(
   window.addEventListener("message", onMessage);
 
   const ns = `skill:${skill.id}`;
+  // Alla skill arrivano solo i cambiamenti del suo namespace, e solo il nome della raccolta
+  // e l'id del documento: mai i dati. `id` è `null` quando nella raccolta sono cambiati più
+  // documenti insieme (un'importazione): la skill rilegge la raccolta.
   const stop = backend.onStoreChanged((change) => {
-    if (change.ns === ns) send({ event: "storage", data: { collection: change.collection, id: change.id } });
+    if (change.ns === ns) send({ event: "storage", data: { collection: change.collection, id: change.id ?? null } });
   });
 
   return {

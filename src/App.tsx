@@ -4,6 +4,8 @@ import AmbientLights from "./components/AmbientLights";
 import Sidebar, { type Section } from "./components/Sidebar";
 import SkillHost from "./components/SkillHost";
 import SkillMenu from "./components/SkillMenu";
+import { enableBack } from "./lib/back";
+import { useBack } from "./lib/useBack";
 import { backendReady } from "./lib/backend";
 import { applyAccent, DEFAULT_ACCENT, isHexColor } from "./lib/color";
 import { countryInUse, isCountryCode } from "./lib/countries";
@@ -56,6 +58,8 @@ export default function App() {
       setSettings(loaded);
       setAvatar(normalizeAvatar((p as { avatar?: unknown } | null)?.avatar));
       setInstalled(list);
+      // «Indietro» di Android: solo lì, dove senza questo chiuderebbe sempre l'app.
+      if (info.platform === "android") enableBack();
       setApp({ backend, info });
     } catch (e) {
       setBootError(e instanceof Error ? e.message : String(e));
@@ -127,6 +131,9 @@ export default function App() {
     setMenu(null);
     ring.current?.focus();
   }, []);
+
+  // Da Profilo e Impostazioni «Indietro» riporta alla Home; dalla Home chiude l'app.
+  useBack(view.name === "profile" || view.name === "settings", () => setView({ name: "home" }));
 
   if (bootError) {
     return (

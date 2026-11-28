@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useBack } from "../lib/useBack";
 
 type Props = {
   title: string;
@@ -18,6 +19,8 @@ type Props = {
 export default function Confirm({ title, confirmLabel, danger, confirmDelayMs = 0, onConfirm, onCancel, children }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const [armed, setArmed] = useState(confirmDelayMs <= 0);
+  // «Indietro» di Android vale «Annulla», mai la conferma.
+  useBack(true, onCancel);
   useEffect(() => {
     if (confirmDelayMs <= 0) return;
     const timer = setTimeout(() => setArmed(true), confirmDelayMs);
