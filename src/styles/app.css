@@ -84,8 +84,9 @@ code {
 
 /* Aree sicure. Su Android l'app disegna fino ai bordi dello schermo, anche sotto la barra
    di stato e quella di navigazione: `env(safe-area-inset-*)` dice quanto spazio occupano.
-   Ciò che si legge o si tocca resta dentro; lo sfondo (le luci, il colore del menù) arriva
-   fino al bordo. Dove lo schermo non ha barre sopra la pagina (Linux, Windows) valgono zero. */
+   Ciò che si legge o si tocca resta dentro; in alto e in basso lo sfondo (le luci, il colore
+   del menù) arriva fino al bordo. Ai lati, dove può esserci una tacca, si ritira tutta
+   l'app. Dove lo schermo non ha barre sopra la pagina (Linux, Windows) valgono zero. */
 .app {
   display: grid;
   grid-template-columns: 88px minmax(0, 1fr);
@@ -546,6 +547,8 @@ input:disabled {
 
 .search {
   flex: 1;
+  /* Può stringersi: a 360 px, senza, spinge «Aggiorna» fuori dallo schermo. */
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -561,6 +564,7 @@ input:disabled {
 }
 
 .search input {
+  min-width: 0;
   border: 0;
   padding: 0.62rem 0;
   background: none;
@@ -858,6 +862,9 @@ progress::-webkit-progress-value { background: var(--accent); }
   gap: 12px;
   margin: 14px 0 22px;
   color: var(--muted);
+  /* Un testo lungo senza spazi (un indirizzo, la provenienza di un backup) va a capo
+     invece di allargare la finestra. */
+  overflow-wrap: anywhere;
 }
 
 /* L'indirizzo che una skill chiede di aprire: va letto per intero. */

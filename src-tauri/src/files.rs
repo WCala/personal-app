@@ -74,6 +74,17 @@ fn local_path(file: &FilePath) -> Result<PathBuf> {
     file.clone().into_path().map_err(|_| Error::invalid("Quello scelto non è un file di questo dispositivo"))
 }
 
+/// Su Android si apre solo ciò che il sistema consegna per un documento scelto: un indirizzo
+/// `content://`. Alla finestra «Apri» può rispondere anche un'altra app, e un percorso o un
+/// indirizzo `file://` verrebbero aperti con i permessi di questa: l'archivio compreso.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn document(file: &FilePath) -> Result<FilePath> {
+    match file {
+        FilePath::Url(url) if url.scheme() == "content" => Ok(file.clone()),
+        _ => Err(Error::invalid("Quello scelto non è un documento che l'app può aprire")),
+    }
+}
+
 /// Legge il file scelto, fino a `max` byte. Solo file veri, senza fidarsi della dimensione
 /// dichiarata: gli stessi controlli su desktop e su Android.
 pub fn read(app: &AppHandle, file: &FilePath, max: u64) -> Result<Vec<u8>> {
@@ -82,7 +93,8 @@ pub fn read(app: &AppHandle, file: &FilePath, max: u64) -> Result<Vec<u8>> {
         use tauri_plugin_fs::{FsExt, OpenOptions};
         let mut options = OpenOptions::new();
         options.read(true);
-        backup::read_open_capped(app.fs().open(file.clone(), options)?, max)
+        let open = app.fs().open(document(file)?, options).map_err(|e| Error::Invalid(format!("Non riesco ad aprire il file scelto ({e})")))?;
+        backup::read_open_capped(open, max)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -101,7 +113,7 @@ pub fn write(app: &AppHandle, file: &FilePath, bytes: &[u8]) -> Result<()> {
         use tauri_plugin_fs::{FsExt, OpenOptions};
         let mut options = OpenOptions::new();
         options.read(false).write(true).truncate(true);
-        let open = app.fs().open(file.clone(), options).map_err(|e| Error::Invalid(format!("Non riesco ad aprire il file scelto ({e})")))?;
+        let open = app.fs().open(document(file)?, options).map_err(|e| Error::Invalid(format!("Non riesco ad aprire il file scelto ({e})")))?;
         backup::write_open(open, bytes)
     }
     #[cfg(not(target_os = "android"))]
@@ -183,6 +195,20 @@ mod tests {
         let uri = tauri::Url::parse("content://com.android.providers.downloads.documents/document/42").unwrap();
         let errore = local_path(&FilePath::Url(uri)).unwrap_err().to_string();
         assert_eq!(errore, "Quello scelto non è un file di questo dispositivo");
+    }
+
+    #[test]
+    fn su_android_si_apre_solo_un_indirizzo_content() {
+        let content = FilePath::Url(tauri::Url::parse("content://com.android.providers.downloads.documents/document/42").unwrap());
+        assert!(document(&content).is_ok());
+        for other in [
+            FilePath::Url(tauri::Url::parse("file:///data/user/0/io.github.wcala.personal/data.sqlite").unwrap()),
+            FilePath::Url(tauri::Url::parse("https://example.com/backup.json").unwrap()),
+            FilePath::Path("/data/user/0/io.github.wcala.personal/data.sqlite".into()),
+            FilePath::Path("data.sqlite".into()),
+        ] {
+            assert_eq!(document(&other).unwrap_err().to_string(), "Quello scelto non è un documento che l'app può aprire", "{other:?}");
+        }
     }
 
     #[test]

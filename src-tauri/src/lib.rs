@@ -89,13 +89,31 @@ mod tests {
     /// `build.rs`, che la chiave la chiedono): nessun permesso di un plugin o del nucleo di
     /// Tauri (hanno tutti un prefisso con i due punti). Le finestre dei file si aprono dal
     /// backend (`files.rs`), e non ne hanno bisogno.
+    ///
+    /// Vale per ogni file della cartella `capabilities` (Tauri li carica tutti, anche uno
+    /// aggiunto per una sola piattaforma) e per la configurazione, che potrebbe dichiararne
+    /// altre: con `tauri-plugin-fs` registrato su Android, è ciò che tiene chiusi i comandi
+    /// che leggono e scrivono file.
     #[test]
     fn all_interfaccia_vanno_solo_gli_eventi_e_i_comandi_dell_app() {
-        let capability: Value = serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
-        for permission in capability["permissions"].as_array().unwrap() {
-            let name = permission.as_str().expect("un permesso con un ambito va discusso prima");
-            let event = matches!(name, "core:event:allow-listen" | "core:event:allow-unlisten");
-            assert!(event || (name.starts_with("allow-") && !name.contains(':')), "{name}");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(files, [dir.join("main.json")], "una capability nuova va discussa prima");
+        for file in files {
+            let capability: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(capability["windows"], json!(["main"]));
+            for field in ["remote", "webviews", "platforms"] {
+                assert!(capability.get(field).is_none(), "{field}");
+            }
+            for permission in capability["permissions"].as_array().unwrap() {
+                let name = permission.as_str().expect("un permesso con un ambito va discusso prima");
+                let event = matches!(name, "core:event:allow-listen" | "core:event:allow-unlisten");
+                assert!(event || (name.starts_with("allow-") && !name.contains(':')), "{name}");
+            }
+        }
+        for config in [include_str!("../tauri.conf.json"), include_str!("../tauri.linux.conf.json")] {
+            let config: Value = serde_json::from_str(config).unwrap();
+            assert!(config["app"]["security"].get("capabilities").is_none(), "le capability stanno solo nella loro cartella");
         }
     }
 

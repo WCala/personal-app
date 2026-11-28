@@ -28,5 +28,8 @@ export function importMessage(mode: ImportMode, { imported, older, same, deleted
 
 /** Il backup viene da un repository, la skill installata da un altro: lo si dice prima di chiedere. */
 export function originWarning({ fileOrigin, skillOrigin }: Pick<OriginConfirm, "fileOrigin" | "skillOrigin">): string {
-  return `Questo backup viene da ${fileOrigin}, la skill installata da ${skillOrigin ?? "una cartella di questo dispositivo"}.`;
+  // Tra virgolette: la provenienza del file è testo scritto da chi ha fatto il file, e non
+  // deve potersi confondere con le parole dell'app.
+  const skill = skillOrigin === null ? "una cartella di questo dispositivo" : `«${skillOrigin}»`;
+  return `Questo backup viene da «${fileOrigin}», la skill installata da ${skill}.`;
 }
