@@ -10,6 +10,16 @@ use http::{header, Response, StatusCode};
 use tauri::{Manager, Runtime, UriSchemeContext};
 
 pub const SCHEME: &str = "skill";
+/// La pagina che prende il posto di una skill quando il webview è troppo vecchio: niente
+/// programmi, niente richieste, solo il suo stile.
+///
+/// Proprio su quei webview wry inserisce gli script di Tauri in ogni pagina HTML dei
+/// protocolli, e ne aggiunge gli hash alla CSP: dentro `script-src`, se c'è, altrimenti in
+/// coda. Qui niente `script-src` e niente `;` finale: gli hash finiscono dentro
+/// `frame-ancestors`, dove non valgono, e `default-src 'none'` ferma gli script. Con un
+/// `script-src` gli hash li lascerebbero girare (lo controlla un test).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const BLOCKED_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors http://tauri.localhost";
 const SDK_JS: &str = include_str!("../../public/__sdk__/sdk.js");
 
 fn mime(path: &str) -> &'static str {
@@ -80,12 +90,22 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: http::Request<V
     if request.method() != http::Method::GET {
         return respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", None, Vec::new());
     }
+    let state = ctx.app_handle().state::<AppState>();
+    // Su Android, con un webview troppo vecchio, nessun file delle skill: al loro posto una
+    // pagina che dice perché. Nessun codice di una skill arriva al webview.
+    #[cfg(target_os = "android")]
+    {
+        let version = state.webview.version(crate::webview::WAIT).unwrap_or(None);
+        if !crate::webview::allows_skills(version.as_deref()) {
+            let page = crate::webview::blocked_page(version.as_deref()).into_bytes();
+            return respond(StatusCode::FORBIDDEN, "text/html; charset=utf-8", Some(BLOCKED_CSP), page);
+        }
+    }
     let path = request.uri().path().trim_start_matches('/');
     if path == "__sdk__/sdk.js" {
         return respond(StatusCode::OK, mime(path), None, SDK_JS.as_bytes().to_vec());
     }
     let Some((id, file)) = path.split_once('/') else { return not_found() };
-    let state = ctx.app_handle().state::<AppState>();
     // Il manifest serve sia a sapere che la skill esiste, sia a costruire la CSP.
     let Ok(manifest) = state.installer.manifest(id) else { return not_found() };
     let Ok(disk) = state.installer.resolve(id, file) else { return not_found() };
@@ -120,5 +140,14 @@ mod tests {
         assert!(csp.contains("img-src 'self' skill: http://skill.localhost data: blob: https://www.allkeyshop.com https://*.example.org;"));
         // Le connessioni dirette restano chiuse anche con il permesso di rete.
         assert!(csp.contains("connect-src 'self' skill: http://skill.localhost;"));
+    }
+
+    #[test]
+    fn la_pagina_di_blocco_non_lascia_girare_gli_script_inseriti_da_wry() {
+        // wry accoda «script-src 'sha256-…'» o lo inserisce in un script-src esistente.
+        assert!(BLOCKED_CSP.starts_with("default-src 'none';"));
+        assert!(!BLOCKED_CSP.contains("script-src"));
+        assert!(!BLOCKED_CSP.trim_end().ends_with(';'));
+        assert!(BLOCKED_CSP.trim_end().ends_with("frame-ancestors http://tauri.localhost"));
     }
 }
