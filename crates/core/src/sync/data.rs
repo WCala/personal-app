@@ -6,7 +6,9 @@ use super::message::{Generation, Item};
 use super::policy::{Ctx, Switch, Verdict};
 use crate::backup::{self, Backup, MAX_BACKUP_BYTES, RAW_VALUE_KEY};
 use crate::error::{Error, Result};
-use crate::store::{current_seq, parse_hlc, upsert, Store, MAX_DOC_BYTES, NS_APP, NS_LOCAL};
+use crate::registry::portable_origin;
+use crate::safe_json;
+use crate::store::{drop_ns, parse_hlc, upsert, Store, MAX_DOC_BYTES, MAX_FUTURE_MS, NS_APP, NS_LOCAL};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -16,6 +18,8 @@ use std::path::Path;
 const SCAN: i64 = 2000;
 /// Quanto pesa, oltre al documento, una voce di una pagina (nomi e HLC).
 const ITEM_OVERHEAD: usize = 300;
+/// Al massimo tanti documenti per raccolta di `app` arrivati da un abbinato.
+const MAX_APP_DOCS: i64 = 1000;
 
 pub(crate) fn installed_skills(conn: &Connection) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT id FROM docs WHERE ns = ?1 AND collection = 'installed' AND deleted = 0")?;
@@ -95,31 +99,42 @@ struct Row {
 }
 
 /// Mette una riga in pagina, se ci sta. `None`: la pagina è piena, la riga resta per dopo.
+/// Una riga che non si può mandare (troppo grande, con la chiave riservata, illeggibile)
+/// si salta e si conta: non deve fermare la sincronizzazione.
 fn take(row: Row, items: &mut Vec<Item>, bytes: &mut usize, skipped: &mut usize, max_items: usize, max_bytes: usize) -> Result<Option<()>> {
     let size = row.data.len() + ITEM_OVERHEAD;
-    if row.data.contains(RAW_VALUE_KEY) || size > max_bytes {
+    let data = if row.deleted { Ok(None) } else { safe_json::from_str(&row.data).map(Some) };
+    let Ok(data) = data.ok().filter(|_| !row.data.contains(RAW_VALUE_KEY) && size <= max_bytes).ok_or(()) else {
         *skipped += 1;
         return Ok(Some(()));
-    }
+    };
     if items.len() >= max_items || (!items.is_empty() && *bytes + size > max_bytes) {
         return Ok(None);
     }
     *bytes += size;
-    items.push(Item {
-        ns: row.ns,
-        collection: row.collection,
-        id: row.id,
-        data: if row.deleted { None } else { Some(serde_json::from_str(&row.data)?) },
-        hlc: row.hlc,
-    });
+    items.push(Item { ns: row.ns, collection: row.collection, id: row.id, data, hlc: row.hlc });
     Ok(Some(()))
+}
+
+/// Una provenienza che può uscire da questa macchina: senza percorsi locali né credenziali
+/// (`registry::portable_origin`). Vale in uscita e in entrata.
+pub(crate) fn portable_origin_doc(data: &Value) -> bool {
+    data.as_object().is_some_and(|o| o.len() == 1)
+        && data["source"].as_str().is_some_and(|s| portable_origin(s).as_deref() == Some(s))
+}
+
+/// Che cosa di un namespace è appena arrivato per intero all'abbinato, in questa sessione:
+/// le righe con `seq` fino a `upto` e chiave dopo `from` (da dove è ripartita la ricezione).
+pub(crate) struct FullSent {
+    pub upto: i64,
+    pub from: Option<(String, String)>,
 }
 
 /// I cambiamenti dopo `after` che possono uscire verso `peer`. Non si rimanda a un
 /// abbinato ciò che ha consegnato lui (`origin`), tranne fino a `noskip_until`, né ciò che
 /// gli è appena arrivato per intero (`sent_full`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn page_since(conn: &Connection, ctx: &Ctx, me: &str, peer: &Peer, after: i64, sent_full: &HashSet<String>, max_items: usize, max_bytes: usize) -> Result<Page> {
+pub(crate) fn page_since(conn: &Connection, ctx: &Ctx, me: &str, peer: &Peer, after: i64, sent_full: &HashMap<String, FullSent>, max_items: usize, max_bytes: usize) -> Result<Page> {
     let mut stmt = conn.prepare(
         "SELECT ns, collection, id, data, hlc, deleted, seq, origin FROM docs
          WHERE seq > ?1 AND ns != 'local' ORDER BY seq LIMIT ?2",
@@ -132,7 +147,12 @@ pub(crate) fn page_since(conn: &Connection, ctx: &Ctx, me: &str, peer: &Peer, af
         let origin: String = r.get(7)?;
         let row = Row { ns: r.get(0)?, collection: r.get(1)?, id: r.get(2)?, data: r.get(3)?, hlc: r.get(4)?, deleted: r.get(5)? };
         let from_peer = origin == peer.device_id && seq > peer.noskip_until;
-        if from_peer || sent_full.contains(&row.ns) || !ctx.may_send(me, &row.ns, &row.collection, &row.id, row.deleted) {
+        let just_sent = sent_full.get(&row.ns).is_some_and(|f| {
+            seq <= f.upto && f.from.as_ref().is_none_or(|k| (row.collection.as_str(), row.id.as_str()) > (k.0.as_str(), k.1.as_str()))
+        });
+        let private_origin = row.ns == NS_APP && row.collection == "origins" && !row.deleted
+            && !safe_json::from_str(&row.data).is_ok_and(|v| portable_origin_doc(&v));
+        if from_peer || just_sent || private_origin || !ctx.may_send(me, &row.ns, &row.collection, &row.id, row.deleted) {
             cursor = seq;
             continue;
         }
@@ -205,7 +225,14 @@ fn apply_items(conn: &Connection, ctx: &Ctx, peer: &Peer, items: &[Item], full: 
             Verdict::Ignore => continue,
             Verdict::Accept => {}
         }
-        let Some((ms, _)) = parse_hlc(&it.hlc) else {
+        // Una provenienza con un percorso locale o con credenziali non entra.
+        if it.ns == NS_APP && it.collection == "origins" && !it.data.as_ref().is_some_and(portable_origin_doc) {
+            out.rejected += 1;
+            continue;
+        }
+        // Oltre 24 ore nel futuro non è un orologio un po' avanti: si rifiuta, e non resta
+        // sospesa per sempre.
+        let Some((ms, _)) = parse_hlc(&it.hlc).filter(|(ms, _)| *ms <= now_ms.saturating_add(MAX_FUTURE_MS)) else {
             out.rejected += 1;
             continue;
         };
@@ -233,6 +260,14 @@ fn apply_items(conn: &Connection, ctx: &Ctx, peer: &Peer, items: &[Item], full: 
         // A HLC uguale non si fa nulla: una pagina ripetuta è innocua.
         if current.as_deref().is_some_and(|cur| cur >= it.hlc.as_str()) {
             continue;
+        }
+        // Le raccolte di `app` non crescono senza fine per mano di un abbinato.
+        if current.is_none() && it.ns == NS_APP {
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM docs WHERE ns = ?1 AND collection = ?2", params![NS_APP, it.collection], |r| r.get(0))?;
+            if n >= MAX_APP_DOCS {
+                out.rejected += 1;
+                continue;
+            }
         }
         upsert(conn, &it.ns, &it.collection, &it.id, &text, &it.hlc, deleted, &peer.device_id)?;
         out.applied += 1;
@@ -286,7 +321,7 @@ pub(crate) fn apply_page(store: &Store, ctx: &Ctx, peer: &Peer, items: &[Item], 
         tx.commit()?;
     }
     if let Some(h) = &out.newest {
-        store.observe_hlc(h);
+        store.observe(h);
     }
     Ok(Ok(out))
 }
@@ -308,7 +343,7 @@ pub(crate) fn reapply_held(store: &Store, ctx: &Ctx, peer: &Peer, now_ms: u64, l
             for row in rows {
                 let (ns, collection, id, data, hlc, deleted) = row?;
                 if parse_hlc(&hlc).is_some_and(|(ms, _)| ms <= now_ms.saturating_add(lim.skew_ms)) {
-                    v.push(Item { ns, collection, id, data: if deleted { None } else { Some(serde_json::from_str(&data)?) }, hlc });
+                    v.push(Item { ns, collection, id, data: if deleted { None } else { Some(safe_json::from_str(&data)?) }, hlc });
                 }
             }
             v
@@ -320,7 +355,7 @@ pub(crate) fn reapply_held(store: &Store, ctx: &Ctx, peer: &Peer, now_ms: u64, l
         tx.commit()?;
     }
     if let Some(h) = &out.newest {
-        store.observe_hlc(h);
+        store.observe(h);
     }
     Ok(out)
 }
@@ -344,10 +379,6 @@ pub(crate) fn full_requests(conn: &Connection, peer: &Peer) -> Result<Vec<super:
         Ok(super::message::FullRequest { ns: r.get(0)?, dopo: c.zip(i) })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-pub(crate) fn last_seq(conn: &Connection) -> Result<i64> {
-    Ok(current_seq(conn)?)
 }
 
 /// Salva una copia dei dati di una skill, nello stesso formato di «Esporta i dati», nella
@@ -377,46 +408,69 @@ pub(crate) fn auto_backup(store: &Store, id: &str, device: &str, dir: &Path, kee
     Ok(())
 }
 
-/// Allinea questo archivio agli interruttori con una sorgente: per ogni generazione nuova
-/// che non è di qui, backup automatico, poi il namespace si svuota e si aspetta per intero.
-/// Restituisce le raccolte svuotate (per gli avvisi).
-pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Path, keep: usize, now_ms: u64) -> Result<BTreeSet<(String, String)>> {
+/// Com'è andato l'allineamento agli interruttori.
+#[derive(Debug, Default)]
+pub(crate) struct Reconciled {
+    /// Le raccolte svuotate (per gli avvisi).
+    pub emptied: BTreeSet<(String, String)>,
+    /// Le skill la cui generazione nuova non si è applicata (il backup non è riuscito):
+    /// i loro dati restano, e si riprova alla sessione dopo.
+    pub failed: Vec<String>,
+}
+
+/// Allinea questo archivio agli interruttori. Per ogni generazione nuova con una sorgente
+/// che non è questo dispositivo: backup automatico (se ci sono dati veri), poi il namespace
+/// si svuota e si aspetta per intero da chi ha quella generazione. Un interruttore senza
+/// sorgente, o spento, toglie le attese rimaste a metà. Si può ripetere: è idempotente.
+pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Path, keep: usize, now_ms: u64) -> Result<Reconciled> {
     let (sw, gens, installed) = {
         let conn = store.conn();
         (switches(&conn)?, generations(&conn)?, installed_skills(&conn)?)
     };
-    let mut emptied = BTreeSet::new();
+    let mut out = Reconciled::default();
     for (id, s) in sw {
-        let (Some(src), true) = (&s.sorgente, s.attiva) else { continue };
         let ns = crate::store::skill_ns(&id);
+        let waiting = gens.get(&ns).filter(|(_, complete)| !complete);
+        let Some(src) = s.sorgente.as_ref().filter(|_| s.attiva) else {
+            if waiting.is_some() {
+                store.conn().execute("DELETE FROM sync_generation WHERE ns = ?1 AND complete = 0", [&ns])?;
+            }
+            continue;
+        };
         if gens.get(&ns).is_some_and(|(g, _)| *g == s.generazione) {
             continue;
         }
         if src == me {
-            store.conn().execute(
-                "INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 1)",
-                params![ns, s.generazione],
-            )?;
+            store.conn().execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 1)", params![ns, s.generazione])?;
             continue;
         }
-        if installed.contains(&id) {
-            // Se il backup non riesce i dati restano, e la generazione nuova non si applica.
-            auto_backup(store, &id, device_name, backups, keep, now_ms)?;
-            let collections: Vec<String> = {
-                let conn = store.conn();
-                let mut stmt = conn.prepare("SELECT DISTINCT collection FROM docs WHERE ns = ?1")?;
-                let rows = stmt.query_map([&ns], |r| r.get(0))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            store.drop_namespace(&ns)?;
-            emptied.extend(collections.into_iter().map(|c| (ns.clone(), c)));
+        let (has_rows, collections): (bool, Vec<String>) = {
+            let conn = store.conn();
+            let live: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM docs WHERE ns = ?1 AND deleted = 0)", [&ns], |r| r.get(0))?;
+            let mut stmt = conn.prepare("SELECT DISTINCT collection FROM docs WHERE ns = ?1")?;
+            let rows = stmt.query_map([&ns], |r| r.get(0))?;
+            (live, rows.collect::<rusqlite::Result<_>>()?)
+        };
+        // Il backup solo di dati veri: non di un namespace vuoto, né di uno a metà di una
+        // ricezione completa (la rotazione non deve buttare l'ultimo backup buono).
+        if has_rows && waiting.is_none() && auto_backup(store, &id, device_name, backups, keep, now_ms).is_err() {
+            out.failed.push(id);
+            continue;
         }
-        let conn = store.conn();
-        conn.execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 0)", params![ns, s.generazione])?;
-        conn.execute("DELETE FROM sync_full WHERE ns = ?1", [&ns])?;
-        want_full(&conn, &ns)?;
+        let mut conn = store.conn();
+        let tx = conn.transaction()?;
+        // Anche se la skill qui non è installata: reinstallandola, i dati della generazione
+        // vecchia non devono unirsi a quella nuova.
+        drop_ns(&tx, &ns)?;
+        tx.execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 0)", params![ns, s.generazione])?;
+        tx.execute("DELETE FROM sync_full WHERE ns = ?1", [&ns])?;
+        if installed.contains(&id) {
+            want_full(&tx, &ns)?;
+        }
+        tx.commit()?;
+        out.emptied.extend(collections.into_iter().map(|c| (ns.clone(), c)));
     }
-    Ok(emptied)
+    Ok(out)
 }
 
 /// Scrive un interruttore (lo fa solo il backend).

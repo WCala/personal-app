@@ -30,7 +30,7 @@ use crate::store::{wall_ms, Store, NS_APP};
 use frame::Channel;
 use message::{Msg, MAX_ITEMS};
 use noise::{HsError, Mode};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -194,6 +194,8 @@ pub struct SessionReport {
     /// Avvisi `store-changed` (uno per raccolta toccata, per pagina).
     pub events: usize,
     pub complete: bool,
+    /// Ciò che non è andato e va detto all'utente (senza contenuti né segreti).
+    pub problems: Vec<String>,
 }
 
 struct Offer {
@@ -219,6 +221,11 @@ pub struct SyncEngine {
     opts: Options,
     state: Mutex<State>,
     notify: Notify,
+}
+
+/// Un passo dell'handshake entro la scadenza.
+fn within<T>(r: Result<Result<T, HsError>, tokio::time::error::Elapsed>) -> Result<T, SyncError> {
+    r.map_err(|_| SyncError::Timeout)?.map_err(SyncError::from)
 }
 
 /// Una sessione in corso con un abbinato: si toglie dal registro quando finisce.
@@ -254,6 +261,11 @@ pub enum Incoming<'e, S> {
 
 impl SyncEngine {
     pub fn new(store: Arc<Store>, opts: Options) -> Result<Self, SyncError> {
+        let l = &opts.limits;
+        // Pagine che chi riceve accetta, e che stanno in un messaggio.
+        if l.page_items == 0 || l.page_items > MAX_ITEMS || l.page_bytes < 64 * 1024 || l.page_bytes.saturating_mul(2) > l.message_bytes {
+            return Err(SyncError::Protocol("limiti di pagina non validi"));
+        }
         store.conn().execute_batch(identity::TABLES)?;
         Ok(Self { store, opts, state: Mutex::new(State::default()), notify: Box::new(|_, _| {}) })
     }
@@ -332,22 +344,24 @@ impl SyncEngine {
     /// sincronizzazione. `from` è l'indirizzo di chi chiama (per i tentativi di abbinamento).
     pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S, from: IpAddr) -> Result<Incoming<'_, S>, SyncError> {
         let lim = self.opts.limits.clone();
-        let mode = timeout(lim.handshake, noise::read_mode(&mut io)).await.map_err(|_| SyncError::Timeout)??;
+        // Una sola scadenza per tutto ciò che viene prima dell'autenticazione.
+        let deadline = Instant::now() + lim.handshake;
+        let mode = within(tokio::time::timeout_at(deadline, noise::read_mode(&mut io)).await)?;
         let private = self.private_key()?;
         match mode {
             Mode::Sync => {
-                let started = Instant::now();
-                let (hs, remote) = timeout(lim.handshake, noise::read_first(&mut io, Mode::Sync, &private.0, None)).await.map_err(|_| SyncError::Timeout)??;
+                let (hs, remote) = within(tokio::time::timeout_at(deadline, noise::read_first(&mut io, Mode::Sync, &private.0, None)).await)?;
                 // Una chiave non abbinata: si chiude senza rispondere.
                 let peer = identity::peer_by_key(&self.store.conn(), &remote)?.ok_or(SyncError::NotPaired)?;
-                let guard = self.begin(&remote, false);
-                let left = lim.handshake.saturating_sub(started.elapsed());
-                let done = timeout(left, noise::answer(&mut io, hs)).await.map_err(|_| SyncError::Timeout)??;
+                let done = within(tokio::time::timeout_at(deadline, noise::answer(&mut io, hs)).await)?;
                 let mut ch = Channel::new(io, done.transport, lim.idle, lim.message_bytes);
-                let Some(_guard) = guard else {
+                // Il primo messaggio di IK si può ripetere: nulla cambia, nemmeno il registro
+                // delle sessioni, finché non arriva un messaggio che si decifra.
+                let first = tokio::time::timeout_at(deadline, ch.recv()).await.map_err(|_| SyncError::Timeout)??;
+                let Some(_guard) = self.begin(&remote, false) else {
                     return Err(session::fail(&mut ch, "busy", "sessione già in corso", SyncError::Busy).await);
                 };
-                let report = timeout(lim.session, session::run(self, &mut ch, peer, false)).await.map_err(|_| SyncError::Timeout)??;
+                let report = timeout(lim.session, session::run(self, &mut ch, peer, Some(first))).await.map_err(|_| SyncError::Timeout)??;
                 Ok(Incoming::Synced(report))
             }
             Mode::Pair => {
@@ -366,19 +380,17 @@ impl SyncEngine {
                         None => return Err(SyncError::CodeExpired),
                     }
                 };
-                let started = Instant::now();
-                let (hs, remote) = timeout(lim.handshake, noise::read_first(&mut io, Mode::Pair, &private.0, Some(&secret))).await.map_err(|_| SyncError::Timeout)??;
-                let left = lim.handshake.saturating_sub(started.elapsed());
-                let done = timeout(left, noise::answer(&mut io, hs)).await.map_err(|_| SyncError::Timeout)??;
+                let (hs, remote) = within(tokio::time::timeout_at(deadline, noise::read_first(&mut io, Mode::Pair, &private.0, Some(&secret))).await)?;
+                let done = within(tokio::time::timeout_at(deadline, noise::answer(&mut io, hs)).await)?;
                 let mut ch = Channel::new(io, done.transport, lim.idle, lim.message_bytes);
                 // Senza il segreto giusto l'altro non arriva a mandare un hello che si decifra:
                 // il codice resta valido.
-                let hello = match ch.recv().await {
-                    Ok(text) => match message::decode(&text) {
+                let hello = match tokio::time::timeout_at(deadline, ch.recv()).await {
+                    Ok(Ok(text)) => match message::decode(&text) {
                         Ok(Msg::Hello(h)) => h,
                         _ => return Err(SyncError::CodeInvalid),
                     },
-                    Err(_) => return Err(SyncError::CodeInvalid),
+                    _ => return Err(SyncError::CodeInvalid),
                 };
                 // Il primo che supera il controllo prende il codice.
                 {
@@ -393,7 +405,7 @@ impl SyncEngine {
                     self.close_offer();
                     return Err(session::fail(&mut ch, "refused", "abbinamento non possibile", why).await);
                 }
-                Ok(Incoming::Pair(PendingPair { eng: self, ch, key: remote, hello, fingerprint: identity::fingerprint(&done.hash) }))
+                Ok(Incoming::Pair(PendingPair { eng: self, ch, key: remote, secret, hello, fingerprint: identity::fingerprint(&done.hash) }))
             }
         }
     }
@@ -449,7 +461,7 @@ impl SyncEngine {
             return Err(SyncError::Identity);
         }
         let mut ch = Channel::new(io, done.transport, lim.idle, lim.message_bytes);
-        timeout(lim.session, session::run(self, &mut ch, peer, true)).await.map_err(|_| SyncError::Timeout)?
+        timeout(lim.session, session::run(self, &mut ch, peer, None)).await.map_err(|_| SyncError::Timeout)?
     }
 
     // ---- Skill ----------------------------------------------------------------
@@ -471,10 +483,14 @@ impl SyncEngine {
         let generazione = identity::random_token()?;
         let sorgente = (attiva && sorgente_qui).then(|| self.store.device_id().to_string());
         data::write_switch(&self.store, id, &policy::Switch { attiva, sorgente, generazione })?;
-        for (ns, coll) in self.reconcile()? {
-            (self.notify)(&ns, &coll);
+        let r = self.reconcile()?;
+        for (ns, coll) in &r.emptied {
+            (self.notify)(ns, coll);
         }
-        Ok(())
+        match r.failed.first() {
+            Some(id) => Err(SyncError::Storage(format!("Backup automatico di «{id}» non riuscito: i suoi dati restano com'erano"))),
+            None => Ok(()),
+        }
     }
 
     /// Dopo «Ripristina dal backup» di una skill: con la sincronizzazione accesa diventa una
@@ -487,7 +503,7 @@ impl SyncEngine {
         Ok(())
     }
 
-    fn reconcile(&self) -> Result<BTreeSet<(String, String)>, SyncError> {
+    fn reconcile(&self) -> Result<data::Reconciled, SyncError> {
         Ok(data::reconcile(&self.store, self.store.device_id(), &self.opts.name, &self.opts.backups, self.opts.limits.keep_backups, self.now())?)
     }
 
@@ -520,6 +536,8 @@ pub struct PendingPair<'e, S> {
     eng: &'e SyncEngine,
     ch: Channel<S>,
     key: Vec<u8>,
+    /// Il segreto dell'offerta presa: il sì vale solo per quella.
+    secret: [u8; 32],
     hello: message::Hello,
     fingerprint: String,
 }
@@ -539,8 +557,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PendingPair<'_, S> {
     pub async fn answer(mut self, yes: bool) -> Result<Option<Peer>, SyncError> {
         let valid = {
             let mut st = self.eng.state.lock().unwrap();
-            let ok = st.offer.as_ref().is_some_and(|o| o.claimed && !o.closed && Instant::now() < o.until);
-            if let Some(o) = st.offer.as_mut() {
+            let mine = st.offer.as_mut().filter(|o| o.secret == self.secret);
+            let ok = mine.as_ref().is_some_and(|o| o.claimed && !o.closed && Instant::now() < o.until);
+            if let Some(o) = mine {
                 o.closed = true;
             }
             ok
@@ -556,13 +575,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PendingPair<'_, S> {
             return Err(session::fail(&mut self.ch, "refused", "abbinamento non possibile", why).await);
         }
         let h = &self.hello;
-        identity::insert_peer(&self.eng.store.conn(), &self.key, &h.device_id, &h.name, &h.epoca, self.eng.now())?;
         let mine = session::my_hello(self.eng, None)?;
         session::send(&mut self.ch, &Msg::Hello(mine)).await?;
         match session::recv(&mut self.ch, &h.name).await? {
             Msg::Bye => {}
             _ => return Err(SyncError::Protocol("manca la chiusura")),
         }
+        // Solo dopo la chiusura dell'altro, che a quel punto ha salvato l'abbinamento.
+        if let Some(why) = self.eng.pair_problem(&self.key, &h.device_id)? {
+            return Err(why);
+        }
+        identity::insert_peer(&self.eng.store.conn(), &self.key, &h.device_id, &h.name, &h.epoca, self.eng.now())?;
         Ok(identity::peer_by_key(&self.eng.store.conn(), &self.key)?)
     }
 }

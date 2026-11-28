@@ -28,6 +28,21 @@ pub enum Source {
     Local(PathBuf),
 }
 
+/// La provenienza da far uscire da questa macchina (in un backup, verso un altro
+/// dispositivo): del percorso di una cartella non resta nulla (dice com'è fatta la
+/// macchina), di un indirizzo mai le credenziali.
+pub fn portable_origin(label: &str) -> Option<String> {
+    match Source::parse(label).ok()? {
+        Source::Local(_) => None,
+        Source::Http(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            Some(url.to_string())
+        }
+        github => Some(github.label()),
+    }
+}
+
 impl Source {
     /// Accetta `proprietario/repo`, `proprietario/repo@ramo`, un URL https che punta
     /// alla radice del catalogo, oppure il percorso assoluto di una cartella.

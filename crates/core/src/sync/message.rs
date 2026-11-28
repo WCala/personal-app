@@ -89,7 +89,8 @@ pub struct Item {
     pub ns: String,
     pub collection: String,
     pub id: String,
-    /// `None` (null): il documento è cancellato.
+    /// `None` (null): il documento è cancellato. Letto con `safe_json`.
+    #[serde(deserialize_with = "crate::safe_json::deserialize_opt")]
     pub data: Option<Value>,
     pub hlc: String,
 }
@@ -314,6 +315,10 @@ mod tests {
         let v = json!({"type": "changes", "items": [{"ns": "skill:x", "collection": "c", "id": "a",
             "data": {"$serde_json::private::RawValue": "[1,2]"}, "hlc": "000000000001-0000-dev"}], "cursor": 1, "more": false});
         assert!(matches!(decode(&v.to_string()), Err(Bad::Invalid(_))));
+        // Anche scritta con gli escape, che il controllo sul testo grezzo non vede.
+        let t = r#"{"type":"changes","items":[{"ns":"skill:note","collection":"c","id":"a","data":{"x":{"\u0024serde_json::private::RawValue":"[1,2]"}},"hlc":"000000000001-0000-dev"}],"cursor":1,"more":false}"#;
+        assert!(!t.contains("$serde_json"));
+        assert!(matches!(decode(t), Err(Bad::Invalid(_))));
     }
 
     #[test]

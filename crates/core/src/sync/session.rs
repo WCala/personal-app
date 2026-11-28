@@ -6,6 +6,7 @@ use super::frame::{Channel, FrameError};
 use super::identity::{self, Peer};
 use super::message::{self, Bad, Changes, ErrorMsg, Hello, Msg, PROTO};
 use super::{SessionReport, SyncEngine, SyncError};
+use rusqlite::OptionalExtension;
 use std::collections::HashSet;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -34,7 +35,12 @@ pub(crate) async fn fail<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>,
 /// Il prossimo messaggio. Un errore dell'altro diventa un errore qui.
 pub(crate) async fn recv<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>, peer_name: &str) -> Result<Msg, SyncError> {
     let text = ch.recv().await?;
-    match message::decode(&text) {
+    decoded(ch, peer_name, &text).await
+}
+
+/// Un messaggio già ricevuto, letto e controllato.
+pub(crate) async fn decoded<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<S>, peer_name: &str, text: &str) -> Result<Msg, SyncError> {
+    match message::decode(text) {
         Ok(Msg::Error(e)) => Err(match e.code.as_str() {
             "clock" => SyncError::Clock { peer: peer_name.to_string() },
             "proto" => SyncError::Update { text: e.text },
@@ -68,7 +74,7 @@ pub(crate) fn my_hello(eng: &SyncEngine, peer: Option<&Peer>) -> Result<Hello, S
         name: eng.opts.name.clone(),
         epoca: me.epoch,
         ora: eng.now(),
-        seq: data::last_seq(&conn)?,
+        seq: crate::store::last_seq(&conn)?,
         want_from: peer.map_or(0, |p| p.recv_cursor),
         skills,
         da_ricevere: match peer {
@@ -88,11 +94,18 @@ pub(crate) fn clock_ok(eng: &SyncEngine, h: &Hello) -> bool {
 /// cursore di ricezione è stato azzerato (allora in questa sessione non si salva).
 fn take_hello(eng: &SyncEngine, peer: &Peer, h: &Hello) -> Result<(Peer, bool), SyncError> {
     let conn = eng.store.conn();
-    let last = data::last_seq(&conn)?;
+    let last = crate::store::last_seq(&conn)?;
     // L'altro vuole da un punto che questo archivio non ha ancora raggiunto: è tornato
-    // indietro (rimesso da una copia). Un'epoca nuova, perché tutti rimandino.
+    // indietro (rimesso da una copia). Un'epoca nuova, perché tutti rimandino; al massimo una
+    // volta per ogni stato dell'archivio, così un abbinato non la fa cambiare a ogni sessione.
     if h.want_from > last {
-        identity::renew_epoch(&conn)?;
+        let done: Option<i64> = conn
+            .query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'sync:epoch_renewed_at'", [], |r| r.get(0))
+            .optional()?;
+        if done != Some(last) {
+            identity::renew_epoch(&conn)?;
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('sync:epoch_renewed_at', ?1)", [last.to_string()])?;
+        }
     }
     // L'archivio dell'altro è cambiato per intero, o è tornato indietro: si riceve tutto da
     // capo, e gli si rimanda anche ciò che aveva consegnato lui, fin qui.
@@ -139,6 +152,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
         self.report.rejected += applied.rejected;
     }
 
+    /// Allinea l'archivio agli interruttori; ciò che non riesce finisce nel resoconto.
+    fn reconcile(&mut self) -> Result<(), SyncError> {
+        let r = self.eng.reconcile()?;
+        for (ns, coll) in &r.emptied {
+            (self.eng.notify)(ns, coll);
+            self.report.events += 1;
+        }
+        for id in r.failed {
+            self.report.problems.push(format!("Backup automatico di «{id}» non riuscito: i suoi dati restano com'erano"));
+        }
+        Ok(())
+    }
+
     async fn send_turn(&mut self) -> Result<(), SyncError> {
         let me = self.eng.store.device_id().to_string();
         let l = &self.eng.opts.limits;
@@ -148,13 +174,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
             let conn = self.eng.store.conn();
             data::generations(&conn)?
         };
-        let mut sent_full = HashSet::new();
+        let mut sent_full = std::collections::HashMap::new();
         for req in self.their.da_ricevere.clone() {
             let my_gen = mine.get(&req.ns).filter(|(_, complete)| *complete).map(|(g, _)| g.as_str());
             if !ctx.may_send_full(&req.ns, my_gen) {
                 continue;
             }
             let mut dopo = req.dopo.clone();
+            // Ciò che le pagine complete coprono: le righe fino a questo numero d'ordine.
+            let upto = {
+                let conn = self.eng.store.conn();
+                crate::store::last_seq(&conn)?
+            };
             loop {
                 let page = {
                     let conn = self.eng.store.conn();
@@ -166,14 +197,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
                 let msg = Changes { items: page.items, cursor: None, ns: Some(req.ns.clone()), dopo: page.dopo, more: page.more, fine_ns: !page.more };
                 send(self.ch, &Msg::Changes(msg)).await?;
                 if !page.more {
-                    sent_full.insert(req.ns.clone());
+                    sent_full.insert(req.ns.clone(), data::FullSent { upto, from: req.dopo.clone() });
                     break;
                 }
             }
         }
         let last = {
             let conn = self.eng.store.conn();
-            data::last_seq(&conn)?
+            crate::store::last_seq(&conn)?
         };
         // Se l'altro vuole da un punto oltre quello raggiunto qui, questo archivio è tornato
         // indietro: si manda tutto.
@@ -215,17 +246,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
             let applied = match data::apply_page(&self.eng.store, &ctx, &self.peer, &c.items, mark, self.eng.now(), &lim)? {
                 Ok(a) => a,
                 Err(data::HeldOverflow) => {
+                    // È l'orologio dell'altro a essere avanti: glielo si dice con il suo nome.
                     let peer = self.peer.name.clone();
-                    let text = format!("L'orologio di {} è avanti", self.eng.opts.name);
+                    let text = format!("L'orologio di {peer} è avanti");
                     return Err(fail(self.ch, "clock", &text, SyncError::Clock { peer }).await);
                 }
             };
             self.touched(&applied);
             if applied.switches_changed {
-                for (ns, coll) in self.eng.reconcile()? {
-                    (self.eng.notify)(&ns, &coll);
-                    self.report.events += 1;
-                }
+                self.reconcile()?;
                 ctx = self.ctx()?;
             }
             if c.ns.is_none() && !c.more {
@@ -235,16 +264,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
     }
 }
 
-/// La sessione dopo l'handshake. `peer` è l'abbinato legato alla chiave dell'altro.
-pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch: &mut Channel<S>, peer: Peer, initiator: bool) -> Result<SessionReport, SyncError> {
-    let their = if initiator {
-        let mine = my_hello(eng, Some(&peer))?;
-        send(ch, &Msg::Hello(mine)).await?;
-        expect_hello(eng, ch, &peer).await?
-    } else {
-        expect_hello(eng, ch, &peer).await?
+/// La sessione dopo l'handshake. `peer` è l'abbinato legato alla chiave dell'altro. Chi
+/// risponde passa il primo messaggio già letto (`first`): il posto nel registro lo prende
+/// solo dopo un messaggio che si decifra.
+pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch: &mut Channel<S>, peer: Peer, first: Option<String>) -> Result<SessionReport, SyncError> {
+    let initiator = first.is_none();
+    let their = match first {
+        None => {
+            let mine = my_hello(eng, Some(&peer))?;
+            send(ch, &Msg::Hello(mine)).await?;
+            expect_hello(eng, ch, &peer, None).await?
+        }
+        Some(text) => expect_hello(eng, ch, &peer, Some(text)).await?,
     };
     let (peer, reset) = take_hello(eng, &peer, &their)?;
+    // Chi risponde manda il suo hello dopo aver letto l'altro: un cursore azzerato vale già
+    // lì. Chi chiama lo aveva mandato prima: in questa sessione non salva il cursore.
+    let reset = reset && initiator;
     if !initiator {
         // Dopo aver letto l'altro: un cursore azzerato vale già in questo hello.
         let mine = my_hello(eng, Some(&peer))?;
@@ -252,6 +288,8 @@ pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch:
     }
     let mut turn = Turn { eng, ch, peer, their, report: SessionReport::default(), reset };
     turn.report.peer = turn.peer.device_id.clone();
+    // Una generazione che non si era potuta applicare si riprova a ogni sessione.
+    turn.reconcile()?;
     let ctx = turn.ctx()?;
     let held = data::reapply_held(&eng.store, &ctx, &turn.peer, eng.now(), &turn.lim())?;
     turn.touched(&held);
@@ -275,8 +313,12 @@ pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch:
 
 /// L'hello dell'abbinato: deve venire dal `device_id` legato alla sua chiave, e con
 /// l'orologio entro lo scarto ammesso.
-async fn expect_hello<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch: &mut Channel<S>, peer: &Peer) -> Result<Hello, SyncError> {
-    let h = match recv(ch, &peer.name).await? {
+async fn expect_hello<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch: &mut Channel<S>, peer: &Peer, first: Option<String>) -> Result<Hello, SyncError> {
+    let msg = match first {
+        Some(text) => decoded(ch, &peer.name, &text).await?,
+        None => recv(ch, &peer.name).await?,
+    };
+    let h = match msg {
         Msg::Hello(h) => h,
         _ => return Err(fail(ch, "protocol", "mi aspettavo un hello", SyncError::Protocol("mi aspettavo un hello")).await),
     };

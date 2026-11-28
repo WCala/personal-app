@@ -72,8 +72,9 @@ pub const MAX_COLLECTIONS: usize = 1_000;
 
 /// La chiave con cui `serde_json` (con `raw_value`) riconosce un valore da prendere così
 /// com'è: un oggetto con questa chiave, interpretato, diventerebbe il JSON scritto nel suo
-/// valore. In un documento non ha nessun motivo di esserci.
-pub(crate) const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+/// valore. In un documento non ha nessun motivo di esserci. I documenti si leggono con
+/// `safe_json`, che la rifiuta anche scritta con gli escape.
+pub(crate) use crate::safe_json::RAW_VALUE_KEY;
 
 /// Un file in ingresso, con la forma giusta ma non ancora controllato. La skill e i
 /// documenti restano pezzi di testo dentro il file: non si interpretano finché non se ne
@@ -156,7 +157,7 @@ impl ParsedBackup<'_> {
             Ok(StoredDoc {
                 collection: doc.collection.into_owned(),
                 id: doc.id.into_owned(),
-                data: serde_json::from_str(doc.data.get())?,
+                data: crate::safe_json::from_str(doc.data.get())?,
                 hlc: doc.hlc.into_owned(),
             })
         })
@@ -356,7 +357,7 @@ impl Backup {
                 return Err(bad_doc(i, "contiene una chiave riservata a chi legge il JSON"));
             }
             // Interpretato per controllarlo, e subito lasciato andare.
-            let data: Value = serde_json::from_str(doc.data.get()).map_err(|_| bad_doc(i, "il contenuto non è leggibile"))?;
+            let data: Value = crate::safe_json::from_str(doc.data.get()).map_err(|_| bad_doc(i, "il contenuto non è leggibile"))?;
             if let Some(why) = doc_problem(&doc.collection, &doc.id, &data, &doc.hlc)? {
                 return Err(bad_doc(i, &why));
             }
@@ -725,6 +726,14 @@ mod tests {
         let small = text.replace(&"x".repeat(MAX_DOC_BYTES), "x");
         let err = refused_bytes(small.as_bytes());
         assert!(err.contains("(il numero 2)") && !err.contains("troppo grande"), "{err}");
+    }
+
+    #[test]
+    fn la_chiave_riservata_scritta_con_gli_escape_e_rifiutata() {
+        let text = serde_json::to_string(&file()).unwrap().replace(r#"{"testo":"ciao"}"#, r#"{"x":{"\u0024serde_json::private::RawValue":"[1,2]"}}"#);
+        assert!(!text.contains("$serde_json"));
+        let err = refused_bytes(text.as_bytes());
+        assert!(err.contains("(il numero 2)"), "{err}");
     }
 
     #[test]

@@ -90,10 +90,18 @@ async fn il_primo_messaggio_di_ik_ripetuto_non_ha_effetti() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(a);
     };
-    let (r, _) = tokio::join!(ascolta, chiudi);
+    // Mentre la ripetizione aspetta, una sessione vera con lo stesso dispositivo passa: il
+    // registro non è occupato da chi non ha mandato nulla di cifrato.
+    let (x2, y2) = duplex(BUF);
+    let vera = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::join!(tel.sync_with(x2, "pc0000000001"), pc.accept(y2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))))
+    };
+    let (r, _, (ra, rb)) = tokio::join!(ascolta, chiudi, vera);
+    assert!(ra.is_ok(), "{:?}", ra.err());
+    assert!(matches!(rb, Ok(Incoming::Synced(_))));
     assert!(matches!(r, Err(SyncError::Disconnected)), "{:?}", r.err());
-    let tel_come_peer = identity::peer_by_device(&pc.store.conn(), "tel000000001").unwrap().unwrap();
-    assert_eq!((tel_come_peer.last_sync, tel_come_peer.recv_cursor), (None, 0));
+
 }
 
 #[test]
@@ -151,4 +159,72 @@ fn le_migrazioni_si_fanno_una_volta_sola() {
     // Il documento di prima non lascia lapidi da mandare.
     let (rest, _) = store.changes_since(0, 100).unwrap();
     assert!(rest.iter().all(|c| !(c.collection == "settings" && c.id == "main")));
+}
+
+#[tokio::test]
+async fn una_chiave_non_abbinata_viene_chiusa_senza_risposta() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    // Il PC ha tolto il telefono; il telefono no.
+    pc.store.conn().execute("DELETE FROM sync_peers", []).unwrap();
+    let (x, y) = duplex(BUF);
+    let (ra, rb) = tokio::join!(tel.sync_with(x, "pc0000000001"), pc.accept(y, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+    assert!(matches!(rb, Err(SyncError::NotPaired)), "{:?}", rb.err());
+    assert!(ra.is_err());
+}
+
+#[test]
+fn limiti_di_pagina_non_validi_sono_rifiutati() {
+    for (items, bytes) in [(0, 1 << 20), (message::MAX_ITEMS + 1, 1 << 20), (500, 2 << 20), (500, 1000)] {
+        let mut o = Options::new("PC", std::env::temp_dir());
+        o.limits.page_items = items;
+        o.limits.page_bytes = bytes;
+        assert!(SyncEngine::new(Arc::new(Store::open_in_memory("pc0000000001").unwrap()), o).is_err(), "{items} {bytes}");
+    }
+}
+
+/// Le righe di `skill:note` dell'archivio, in ordine di id.
+fn note(e: &SyncEngine) -> Vec<String> {
+    e.store.list("skill:note", "note", None, None).unwrap().into_iter().map(|d| d.id).collect()
+}
+
+async fn sync(a: &SyncEngine, b: &SyncEngine, b_id: &str) {
+    let (x, y) = duplex(BUF);
+    let (ra, rb) = tokio::join!(a.sync_with(x, b_id), b.accept(y, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+    ra.unwrap();
+    assert!(matches!(rb, Ok(Incoming::Synced(_))));
+}
+
+#[tokio::test]
+async fn un_archivio_tornato_indietro_riprende_anche_cio_che_aveva_consegnato_lui() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    for e in [&pc, &tel] {
+        e.store.put(NS_LOCAL, "installed", "note", &json!({ "id": "note" })).unwrap();
+    }
+    pc.store.put("skill:note", "note", "a1", &json!(1)).unwrap();
+    tel.store.put("skill:note", "note", "b1", &json!(1)).unwrap();
+    sync(&tel, &pc, "pc0000000001").await;
+    // La «copia» del telefono: com'era qui.
+    let cursore = identity::peer_by_device(&tel.store.conn(), "pc0000000001").unwrap().unwrap().recv_cursor;
+    let seq_prima = crate::store::last_seq(&tel.store.conn()).unwrap();
+    pc.store.put("skill:note", "note", "a2", &json!(2)).unwrap();
+    tel.store.put("skill:note", "note", "b2", &json!(2)).unwrap();
+    sync(&tel, &pc, "pc0000000001").await;
+    assert_eq!(note(&tel), ["a1", "a2", "b1", "b2"]);
+    // Il telefono torna alla copia: perde a2 e b2, il numero d'ordine torna indietro, e il
+    // cursore verso il PC è quello di allora.
+    {
+        let c = tel.store.conn();
+        c.execute("DELETE FROM docs WHERE seq > ?1", [seq_prima]).unwrap();
+        c.execute("DELETE FROM meta WHERE key = 'seq'", []).unwrap();
+        c.execute("UPDATE sync_peers SET recv_cursor = ?1", [cursore]).unwrap();
+    }
+    assert_eq!(note(&tel), ["a1", "b1"]);
+    // Il PC vede che il telefono è indietro: gli rimanda tutto, anche b2 che gli aveva
+    // consegnato il telefono stesso.
+    sync(&tel, &pc, "pc0000000001").await;
+    sync(&tel, &pc, "pc0000000001").await;
+    assert_eq!(note(&tel), ["a1", "a2", "b1", "b2"]);
+    assert_eq!(note(&pc), note(&tel));
 }

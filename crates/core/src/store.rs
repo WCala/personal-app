@@ -155,7 +155,7 @@ pub(crate) fn check_key(collection: &str, id: &str) -> Result<()> {
 /// le righe si possono anche cancellare davvero (`drop_namespace`, la migrazione), e allora
 /// vale quello messo da parte in `meta`: chi ha già ricevuto i cambiamenti fino a un certo
 /// numero non deve perdersi una modifica nuova che lo riprende.
-fn last_seq(conn: &Connection) -> rusqlite::Result<i64> {
+pub(crate) fn last_seq(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT MAX(COALESCE((SELECT MAX(seq) FROM docs), 0),
                     COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq'), 0))",
@@ -180,9 +180,12 @@ pub(crate) fn upsert(tx: &Connection, ns: &str, coll: &str, id: &str, data: &str
     Ok(seq)
 }
 
-/// L'ultimo numero d'ordine, per chi lo chiede da fuori della transazione.
-pub(crate) fn current_seq(conn: &Connection) -> rusqlite::Result<i64> {
-    last_seq(conn)
+/// Cancella fisicamente un namespace dentro una transazione di chi chiama (vedi
+/// `drop_namespace`).
+pub(crate) fn drop_ns(conn: &Connection, ns: &str) -> rusqlite::Result<()> {
+    keep_seq(conn)?;
+    conn.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
+    Ok(())
 }
 
 fn once_seen(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
@@ -287,7 +290,7 @@ impl Store {
         format!("{:012x}-{:04x}-{}", c.ms, c.counter, self.device_id)
     }
 
-    fn observe(&self, hlc: &str) {
+    pub(crate) fn observe(&self, hlc: &str) {
         if let Some((ms, counter)) = parse_hlc(hlc) {
             let mut c = self.clock.lock().unwrap();
             if (ms, counter) > (c.ms, c.counter) {
@@ -523,36 +526,30 @@ impl Store {
     /// Il documento di prima (`app/settings/main`) si cancella senza lapide: non è mai uscito
     /// da qui. Una volta sola (segno in `meta`); restituisce se c'era qualcosa da spostare.
     pub fn migrate_settings(&self) -> Result<bool> {
-        let main: Option<(String, i32)> = {
-            let conn = self.conn.lock().unwrap();
-            if once_seen(&conn, "migrated:settings")? {
-                return Ok(false);
-            }
-            conn.query_row(
-                "SELECT data, deleted FROM docs WHERE ns='app' AND collection='settings' AND id='main'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-        };
-        let old = match main {
-            Some((data, 0)) => serde_json::from_str::<Value>(&data)?,
-            _ => Value::Null,
-        };
-        let moved = old.is_object();
-        let docs = [
-            (NS_APP, "accent", old.get("accent")),
-            (NS_APP, "country", old.get("country")),
-            (NS_LOCAL, "registries", old.get("registries")),
-        ];
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         if once_done(&tx, "migrated:settings")? {
             return Ok(false);
         }
-        for (ns, id, value) in docs {
+        let main: Option<(String, i32)> = tx
+            .query_row(
+                "SELECT data, deleted FROM docs WHERE ns='app' AND collection='settings' AND id='main'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let old = match main {
+            Some((data, 0)) => serde_json::from_str::<Value>(&data)?,
+            _ => Value::Null,
+        };
+        for (ns, id, value) in [
+            (NS_APP, "accent", old.get("accent")),
+            (NS_APP, "country", old.get("country")),
+            (NS_LOCAL, "registries", old.get("registries")),
+        ] {
             if let Some(v) = value.filter(|v| !v.is_null()) {
                 let text = serde_json::to_string(&serde_json::json!({ "value": v }))?;
+                // `tick` usa solo l'orologio, non la connessione.
                 let hlc = self.tick();
                 upsert(&tx, ns, "settings", id, &text, &hlc, false, "")?;
             }
@@ -560,7 +557,7 @@ impl Store {
         keep_seq(&tx)?;
         tx.execute("DELETE FROM docs WHERE ns='app' AND collection='settings' AND id='main'", [])?;
         tx.commit()?;
-        Ok(moved)
+        Ok(old.is_object())
     }
 
     // ---- Per il modulo `sync` -----------------------------------------------
@@ -568,11 +565,6 @@ impl Store {
     /// La connessione, per le tabelle e le transazioni della sincronizzazione.
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap()
-    }
-
-    /// Fa avanzare l'orologio dopo aver applicato un HLC arrivato da fuori.
-    pub(crate) fn observe_hlc(&self, hlc: &str) {
-        self.observe(hlc)
     }
 
     // ---- Sincronizzazione -------------------------------------------------

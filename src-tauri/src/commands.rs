@@ -7,7 +7,7 @@ use personal_core::backup::{self, Backup, MAX_BACKUP_BYTES};
 use personal_core::catalog;
 use personal_core::country::effective_country;
 use personal_core::manifest::Manifest;
-use personal_core::registry::{IndexEntry, Registry, Source};
+use personal_core::registry::{IndexEntry, Registry};
 use personal_core::net::NetRequest;
 use personal_core::settings;
 use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
@@ -370,20 +370,7 @@ fn installed_doc(store: &Store, skill_id: &str) -> Result<Doc> {
         .ok_or_else(|| Error::NotFound(format!("la skill «{skill_id}» non è installata")))
 }
 
-/// La provenienza da scrivere in un backup: solo ciò che ha senso fuori da questa macchina.
-/// Il file è fatto per essere spostato e conservato altrove: del percorso di una cartella
-/// non resta nulla (dice com'è fatta la macchina), di un indirizzo mai le credenziali.
-fn portable_origin(label: &str) -> Option<String> {
-    match Source::parse(label).ok()? {
-        Source::Local(_) => None,
-        Source::Http(mut url) => {
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            Some(url.to_string())
-        }
-        github => Some(github.label()),
-    }
-}
+use personal_core::registry::portable_origin;
 
 /// Esporta i dati di una skill in un file scelto dall'utente nella finestra del sistema.
 /// Lo fa solo l'app, dalla sua pagina: non è un metodo di `skill_call`, e il ponte non lo
