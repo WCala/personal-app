@@ -73,7 +73,7 @@ pub const MAX_COLLECTIONS: usize = 1_000;
 /// La chiave con cui `serde_json` (con `raw_value`) riconosce un valore da prendere così
 /// com'è: un oggetto con questa chiave, interpretato, diventerebbe il JSON scritto nel suo
 /// valore. In un documento non ha nessun motivo di esserci.
-const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+pub(crate) const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
 
 /// Un file in ingresso, con la forma giusta ma non ancora controllato. La skill e i
 /// documenti restano pezzi di testo dentro il file: non si interpretano finché non se ne
