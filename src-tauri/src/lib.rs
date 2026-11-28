@@ -132,6 +132,8 @@ pub fn run() {
             sync::sync_skill_set,
             #[cfg(all(target_os = "linux", debug_assertions))]
             sync::sync_elsewhere,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_revocation_answer,
         ])
         .run(tauri::generate_context!())
         .expect("errore nell'avvio dell'applicazione");

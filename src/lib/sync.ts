@@ -5,7 +5,7 @@
 export const SYNC_CODES = [
   "non_disponibile", "non_raggiungibile", "rifiutato", "orologio", "rimosso", "versione", "occupato",
   "codice_scaduto", "codice_usato", "codice_non_valido", "troppi_tentativi", "troppi_dispositivi",
-  "gia_abbinato", "identita", "non_trovato", "conflitto", "skill_non_condivisa", "backup", "in_attesa", "protocollo", "archivio",
+  "gia_abbinato", "identita", "non_trovato", "conflitto", "skill_non_condivisa", "backup", "in_attesa", "sospeso", "protocollo", "archivio",
 ] as const;
 export type SyncCode = (typeof SYNC_CODES)[number];
 
@@ -16,7 +16,8 @@ export type DeviceState =
   | { tipo: "non_raggiungibile" }
   | { tipo: "rifiutato" }
   | { tipo: "orologio"; minuti: number; avanti: boolean }
-  | { tipo: "rimosso" };
+  | { tipo: "rimosso" }
+  | { tipo: "sospeso"; da: string };
 
 export type Device = { id: string; nome: string; piattaforma: string | null; stato: DeviceState };
 export type Sorgente = { tipo: "qui" } | { tipo: "peer"; id: string } | { tipo: "unisci" };
@@ -26,6 +27,7 @@ export type SkillSync = {
   attiva: boolean;
   stato:
     | { tipo: "ok" }
+    | { tipo: "catalogo_locale" }
     | { tipo: "conflitto" }
     | { tipo: "in_attesa" }
     | { tipo: "repository_diverso"; dispositivo: string }
@@ -33,6 +35,8 @@ export type SkillSync = {
   /** Gli abbinati che hanno la stessa skill (per le scelte). */
   altri: string[];
   backup: { file: string; quando: number } | null;
+  /** Già 10 backup automatici recenti: una sostituzione non partirebbe. */
+  backupPieno: boolean;
 };
 
 export type LogEntry = { quando: number; tipo: string; dispositivo: string | null; skill: string | null; volte: number; via: string | null };

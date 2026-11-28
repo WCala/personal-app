@@ -132,6 +132,8 @@ pub enum SyncError {
     Backup { skill: String },
     /// Questo dispositivo aspetta ancora i dati di una scelta di prima.
     Waiting,
+    /// La sincronizzazione con quel dispositivo è sospesa: un altro chiede di rimuoverlo.
+    Suspended,
     /// La sorgente scelta non ha la stessa skill (o non è un abbinato valido).
     NotShared,
     /// Un errore dell'altro: `text` è già ripulito, da mostrare solo come testo.
@@ -162,6 +164,7 @@ impl std::fmt::Display for SyncError {
             SyncError::Disconnected => f.write_str("La connessione si è chiusa"),
             SyncError::Protocol(why) => write!(f, "Errore di protocollo: {why}"),
             SyncError::NotFound => f.write_str("Non trovato"),
+            SyncError::Suspended => f.write_str("Sincronizzazione sospesa: un altro dispositivo chiede di rimuoverlo"),
             SyncError::Waiting => f.write_str("Qui i dati non sono ancora arrivati per intero: scegli un altro dispositivo o «Unisci»"),
             SyncError::Backup { skill } => write!(f, "Backup automatico di «{skill}» non riuscito: i suoi dati restano com'erano"),
             SyncError::NotShared => f.write_str("Quel dispositivo non ha la stessa skill"),
@@ -208,6 +211,11 @@ pub struct SkillShare {
     pub conflitto: bool,
     /// Aspetta i dati per intero dalla sorgente scelta.
     pub in_attesa: bool,
+    /// Ci sono già 10 backup automatici recenti: una sostituzione non partirebbe.
+    pub backup_pieno: bool,
+    /// Il repository di questa skill non è portabile (una cartella, un indirizzo locale):
+    /// i dati restano qui.
+    pub locale: bool,
     /// Gli abbinati che la hanno, con il confronto.
     pub altri: Vec<(String, PeerSkill)>,
 }
@@ -249,6 +257,7 @@ pub fn code(e: &SyncError) -> &'static str {
         SyncError::NotShared => "skill_non_condivisa",
         SyncError::Backup { .. } => "backup",
         SyncError::Waiting => "in_attesa",
+        SyncError::Suspended => "sospeso",
         SyncError::Protocol(_) | SyncError::Remote { .. } => "protocollo",
         SyncError::Storage(_) => "archivio",
     }
@@ -424,6 +433,22 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// La risposta dell'utente a una revoca ricevuta da un altro abbinato: sì la applica (come
+    /// «Rimuovi», ma il documento c'è già), no toglie la sospensione.
+    pub fn answer_revocation(&self, device_id: &str, yes: bool) -> Result<(), SyncError> {
+        let peer = identity::peer_by_device(&self.store.conn(), device_id)?.filter(|p| !p.revoked && p.suspended_via.is_some()).ok_or(SyncError::NotFound)?;
+        if yes {
+            identity::revoke(&self.store.conn(), device_id)?;
+            self.log_event("revoca_confermata", Some(device_id), None);
+        } else {
+            self.store.conn().execute("UPDATE sync_peers SET suspended_via = NULL WHERE device_id = ?1", [device_id])?;
+            self.log_event("revoca_rifiutata", Some(device_id), None);
+        }
+        let _ = peer;
+        (self.notify)(NS_APP, "devices");
+        Ok(())
+    }
+
     /// Salva la sottorete e l'ultimo indirizzo di un abbinato (li sa chi è in rete).
     pub fn set_peer_network(&self, device_id: &str, network: Option<&str>, addr: Option<&str>) -> Result<(), SyncError> {
         let conn = self.store.conn();
@@ -525,6 +550,9 @@ impl SyncEngine {
                 if peer.revoked {
                     self.log_event("sessione_rifiutata", Some(&peer.device_id), None);
                     return Err(session::fail(&mut ch, "removed", "rimosso", SyncError::Removed).await);
+                }
+                if peer.suspended_via.is_some() {
+                    return Err(session::fail(&mut ch, "suspended", "sospeso", SyncError::Suspended).await);
                 }
                 let Some(_guard) = self.begin(&remote, false) else {
                     return Err(session::fail(&mut ch, "busy", "sessione già in corso", SyncError::Busy).await);
@@ -631,9 +659,13 @@ impl SyncEngine {
     /// Sincronizza con l'abbinato `device_id` sulla connessione `io` (chi chiama).
     pub async fn sync_with<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S, device_id: &str) -> Result<SessionReport, SyncError> {
         let peer = identity::peer_by_device(&self.store.conn(), device_id)?.ok_or(SyncError::NotPaired)?;
-        // Un abbinato rimosso non riceve più nulla da qui, chiunque chiami.
+        // Un abbinato rimosso non riceve più nulla da qui, chiunque chiami; uno sospeso nemmeno,
+        // finché l'utente non decide.
         if peer.revoked {
             return Err(SyncError::Removed);
+        }
+        if peer.suspended_via.is_some() {
+            return Err(SyncError::Suspended);
         }
         let _guard = self.begin(&peer.public, true).ok_or(SyncError::Busy)?;
         let lim = self.opts.limits.clone();
@@ -682,8 +714,16 @@ impl SyncEngine {
                 Some(x)
             }
         };
-        let base = data::switches(&self.store.conn())?.remove(id).map(|s| s.generazione);
-        let generazione = identity::random_token()?;
+        // Solo una sorgente, o una scelta che chiude un conflitto, crea una generazione nuova (con
+        // la base: quella in vigore). Spegnere e «Unisci» cambiano solo `attiva` e `sorgente`.
+        let current = data::switches(&self.store.conn())?.remove(id);
+        let in_conflict = data::conflicts(&self.store.conn())?.contains(id);
+        let in_force = current.as_ref().map_or(data::GENESIS.to_string(), |s| s.generazione.clone());
+        let (generazione, base) = if sorgente.is_some() || in_conflict {
+            (identity::random_token()?, Some(in_force))
+        } else {
+            (in_force, current.and_then(|s| s.base))
+        };
         data::write_switch(&self.store, id, &policy::Switch { attiva, sorgente, generazione, base })?;
         let r = self.reconcile()?;
         for (ns, coll) in &r.emptied {
@@ -739,6 +779,8 @@ impl SyncEngine {
                 attiva: switches.get(&mine.id).is_none_or(|s| s.attiva),
                 conflitto: conflicts.contains(&mine.id),
                 in_attesa: waiting.contains(&crate::store::skill_ns(&mine.id)),
+                backup_pieno: !data::auto_backup_room(&self.opts.backups, &mine.id, self.opts.limits.keep_backups, self.now()).unwrap_or(true),
+                locale: mine.repository.is_none(),
                 altri: peers
                     .iter()
                     .filter_map(|p| {

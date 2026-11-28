@@ -275,11 +275,11 @@ fn una_revoca_si_applica_solo_contro_un_terzo() {
         doc("app", "revoked", "tel000000001", json!({ "quando": 1 }), "tel000000001"),
     ]);
     assert_eq!((out.applied, out.rejected), (1, 2));
+    // Non si applica da sola: il tablet è sospeso finché l'utente non decide.
     let tab = identity::peer_by_device(&store.conn(), "tab000000001").unwrap().unwrap();
-    assert!(tab.revoked);
+    assert!(!tab.revoked);
+    assert_eq!(tab.suspended_via.as_deref(), Some("tel000000001"));
     assert!(!identity::peer_by_device(&store.conn(), "tel000000001").unwrap().unwrap().revoked);
-    assert!(store.get("app", "devices", "tab000000001").unwrap().is_none());
-    assert!(identity::search_keys(&store.conn()).unwrap().iter().all(|k| k.device_id != "tab000000001"));
     // Una lapide non la cancella da remoto.
     let mut lapide = doc("app", "revoked", "tab000000001", json!(null), "tel000000001");
     lapide.data = None;
@@ -289,6 +289,31 @@ fn una_revoca_si_applica_solo_contro_un_terzo() {
     let log = identity::log_entries(&store.conn()).unwrap();
     assert_eq!(log[0].tipo, "revoca_ricevuta");
     assert_eq!((log[0].dispositivo.as_deref(), log[0].via.as_deref()), (Some("tab000000001"), Some("tel000000001")));
+    // L'utente conferma: il tablet è tolto, la chiave resta, il suo dispositivo sparisce.
+    let dir = std::env::temp_dir().join(format!("personal-sync-{}", uuid::Uuid::new_v4().simple()));
+    let eng = SyncEngine::new(Arc::new(store), Options::new("PC", dir)).unwrap();
+    eng.answer_revocation("tab000000001", true).unwrap();
+    let tab = identity::peer_by_device(&eng.store.conn(), "tab000000001").unwrap().unwrap();
+    assert!(tab.revoked && tab.suspended_via.is_none());
+    assert!(eng.store.get("app", "devices", "tab000000001").unwrap().is_none());
+    assert!(identity::search_keys(&eng.store.conn()).unwrap().iter().all(|k| k.device_id != "tab000000001"));
+    assert_eq!(eng.answer_revocation("tab000000001", true).unwrap_err(), SyncError::NotFound);
+}
+
+#[tokio::test]
+async fn una_revoca_rifiutata_toglie_la_sospensione() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    pc.store.conn().execute("UPDATE sync_peers SET suspended_via = 'tab000000001'", []).unwrap();
+    // Sospeso: niente sessioni, in nessuno dei due sensi.
+    assert_eq!(pc.sync_with(duplex(BUF).0, "tel000000001").await.unwrap_err(), SyncError::Suspended);
+    let (x, y) = duplex(BUF);
+    let (ra, rb) = tokio::join!(tel.sync_with(x, "pc0000000001"), pc.accept(y, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+    assert!(matches!(ra, Err(SyncError::Suspended)), "{ra:?}");
+    assert!(matches!(rb, Err(SyncError::Suspended)));
+    pc.answer_revocation("tel000000001", false).unwrap();
+    assert!(pc.peers().unwrap()[0].suspended_via.is_none());
+    sync(&tel, &pc, "pc0000000001").await;
 }
 
 #[tokio::test]
@@ -317,24 +342,23 @@ fn sw(attiva: bool, sorgente: Option<&str>, g: char, base: Option<char>) -> poli
 fn il_destino_di_un_interruttore_arrivato() {
     use data::{switch_fate, SwitchFate::*};
     let qui = sw(true, Some("pc"), '1', Some('0'));
-    // Lo stesso: nulla. Senza un nostro: entra. Uno che sostituisce il nostro: entra.
-    assert_eq!(switch_fate(Some(&qui), None, &qui), Known);
-    assert_eq!(switch_fate(None, None, &qui), Newer);
-    assert_eq!(switch_fate(Some(&qui), None, &sw(true, None, '2', Some('1'))), Newer);
-    // Uno vecchio, che il nostro ha già sostituito: nulla.
-    assert_eq!(switch_fate(Some(&qui), None, &sw(true, None, '0', None)), Known);
-    // Due scelte diverse sulla stessa base: conflitto.
-    assert_eq!(switch_fate(Some(&qui), None, &sw(true, Some("tel"), '3', Some('0'))), Conflict);
-    assert_eq!(switch_fate(Some(&qui), None, &sw(true, None, '3', Some('0'))), Conflict);
-    // Stesso effetto (spento e spento, Unisci e Unisci): non è un conflitto.
-    assert_eq!(switch_fate(Some(&sw(false, None, '1', Some('0'))), None, &sw(false, None, '3', Some('0'))), Newer);
-    assert_eq!(switch_fate(Some(&sw(true, None, '1', None)), None, &sw(true, None, '3', None)), Newer);
-    // Con il conflitto aperto: la scelta nuova, con base una delle due, lo chiude.
-    let altra = "3".repeat(32);
-    assert_eq!(switch_fate(Some(&qui), Some(&altra), &sw(true, None, '4', Some('3'))), Resolves);
-    assert_eq!(switch_fate(Some(&qui), Some(&altra), &sw(true, None, '4', Some('1'))), Resolves);
-    assert_eq!(switch_fate(Some(&qui), Some(&altra), &sw(true, Some("tel"), '3', Some('0'))), Known);
-    assert_eq!(switch_fate(Some(&qui), Some(&altra), &sw(true, None, '5', Some('0'))), Conflict);
+    // La stessa generazione (spenta, accesa, Unisci): decide l'ultima modifica.
+    assert_eq!(switch_fate(Some(&qui), &sw(false, None, '1', Some('0'))), Newer);
+    assert_eq!(switch_fate(None, &qui), Newer);
+    // Una scelta sulla nostra generazione entra, qualunque sia l'orologio.
+    assert_eq!(switch_fate(Some(&qui), &sw(true, None, '2', Some('1'))), Descendant);
+    // Una vecchia, che la nostra ha già sostituito: nulla.
+    assert_eq!(switch_fate(Some(&qui), &sw(true, None, '0', None)), Known);
+    // Due generazioni sulla stessa base, con sorgenti diverse: conflitto.
+    assert_eq!(switch_fate(Some(&qui), &sw(true, Some("tel"), '3', Some('0'))), Conflict);
+    // Spegnere e riaccendere sui due lati, offline: le basi restano quella di partenza, e il
+    // conflitto si vede (il punto 41).
+    let a = sw(true, Some("pc"), '4', Some('0'));
+    let b = sw(true, Some("tel"), '5', Some('0'));
+    assert_eq!(switch_fate(Some(&a), &b), Conflict);
+    assert_eq!(switch_fate(Some(&b), &a), Conflict);
+    // La stessa sorgente scelta su due dispositivi: stesso effetto, nessun conflitto.
+    assert_eq!(switch_fate(Some(&qui), &sw(true, Some("pc"), '6', Some('0'))), Newer);
 }
 
 #[test]
@@ -346,15 +370,25 @@ fn due_scelte_in_conflitto_non_le_decide_l_orologio() {
     let v = json!({ "attiva": true, "sorgente": theirs.sorgente, "generazione": theirs.generazione, "base": null });
     // Anche con un HLC più recente del nostro, non vince.
     let out = apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", v, "tel000000001")]);
-    assert_eq!(out.conflicts.iter().collect::<Vec<_>>(), ["note"]);
+    assert_eq!(out.conflict_docs, [("note".to_string(), "1".repeat(32), "2".repeat(32))]);
     assert_eq!(data::switches(&store.conn()).unwrap()["note"], mine);
-    assert!(data::conflicts(&store.conn()).unwrap().contains("note"));
-    // Un interruttore storto si rifiuta.
+    // Un interruttore storto, o un conflitto storto, si rifiuta.
     let out = apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", json!({ "attiva": "sì" }), "tel000000001")]);
     assert_eq!(out.rejected, 1);
-    // La scelta nuova fatta altrove, sulla nostra generazione, chiude il conflitto.
+    let out = apply(&store, "tel000000001", vec![doc("app", "sync_conflict", "note", json!({ "generazioni": ["x"] }), "tel000000001")]);
+    assert_eq!(out.rejected, 1);
+    // Il documento del conflitto (arrivato da chiunque) sospende la skill finché la generazione
+    // in vigore qui è una delle due.
+    let c = json!({ "generazioni": ["1".repeat(32), "2".repeat(32)] });
+    let mut d = doc("app", "sync_conflict", "note", c, "tel000000001");
+    d.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() + 10);
+    apply(&store, "tel000000001", vec![d]);
+    assert!(data::conflicts(&store.conn()).unwrap().contains("note"));
+    // Una scelta nuova (generazione nuova, base la nostra) lo chiude.
     let nuova = json!({ "attiva": true, "sorgente": null, "generazione": "4".repeat(32), "base": "1".repeat(32) });
-    apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", nuova, "tel000000001")]);
+    let mut n = doc("app", "sync_skill", "note", nuova, "tel000000001");
+    n.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() + 20);
+    apply(&store, "tel000000001", vec![n]);
     assert!(data::conflicts(&store.conn()).unwrap().is_empty());
     assert_eq!(data::switches(&store.conn()).unwrap()["note"].generazione, "4".repeat(32));
 }
@@ -374,14 +408,37 @@ fn i_backup_automatici_restano_nella_loro_cartella() {
     std::fs::write(root.join("fuori.json"), b"x").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("fuori.json"), dir.join(format!("note-{:020}.auto.personal.json", 0))).unwrap();
-    for t in 2..6 {
-        data::auto_backup(&store, "note", "PC", &dir, 3, t).unwrap();
+    // Uno ogni 8 giorni: oltre gli ultimi 3, quelli più vecchi di 7 giorni se ne vanno.
+    let giorni = |d: u64| 1 + d * 8 * 24 * 60 * 60 * 1000;
+    for d in 1..5 {
+        data::auto_backup(&store, "note", "PC", &dir, 3, giorni(d)).unwrap();
     }
     let left = data::auto_backups(&dir, "note").unwrap();
-    assert_eq!(left.iter().map(|(_, t)| *t).collect::<Vec<_>>(), [3, 4, 5]);
+    assert_eq!(left.iter().map(|(_, t)| *t).collect::<Vec<_>>(), [giorni(2), giorni(3), giorni(4)]);
     assert!(left.iter().all(|(p, _)| p.parent() == Some(dir.canonicalize().unwrap().as_path())));
     assert_eq!(data::delete_auto_backups(&dir, "note").unwrap(), 3);
     assert!(root.join("fuori.json").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn i_backup_di_meno_di_7_giorni_restano_fino_a_10_poi_la_sostituzione_non_parte() {
+    let root = std::env::temp_dir().join(format!("personal-backup-{}", uuid::Uuid::new_v4().simple()));
+    let dir = root.join("backup");
+    let store = Store::open_in_memory("pc0000000001").unwrap();
+    store.put("skill:note", "note", "a", &json!({ "t": 1 })).unwrap();
+    let ora = 100 * 24 * 60 * 60 * 1000;
+    // Un'ora uno dall'altro: tutti recenti, nessuno si cancella, anche oltre gli ultimi 3.
+    for i in 0..10 {
+        data::auto_backup(&store, "note", "PC", &dir, 3, ora + i * 3_600_000).unwrap();
+    }
+    assert_eq!(data::auto_backups(&dir, "note").unwrap().len(), 10);
+    // L'undicesimo non si fa: la sostituzione non parte.
+    assert!(data::auto_backup(&store, "note", "PC", &dir, 3, ora + 11 * 3_600_000).is_err());
+    assert!(!data::auto_backup_room(&dir, "note", 3, ora + 11 * 3_600_000).unwrap());
+    assert_eq!(data::auto_backups(&dir, "note").unwrap().len(), 10);
+    // Passati 7 giorni dal primo, c'è di nuovo posto.
+    assert!(data::auto_backup_room(&dir, "note", 3, ora + data::AUTO_YOUNG_MS + 1).unwrap());
     std::fs::remove_dir_all(&root).unwrap();
 }
 

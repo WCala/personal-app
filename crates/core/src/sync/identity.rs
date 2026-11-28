@@ -38,6 +38,7 @@ const PEER_COLUMNS_ADDED: &[(&str, &str)] = &[
     ("search_key", "BLOB"),
     ("network", "TEXT"),
     ("addr", "TEXT"),
+    ("suspended_via", "TEXT"),
 ];
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
@@ -126,9 +127,12 @@ pub struct Peer {
     pub network: Option<String>,
     /// L'ultimo indirizzo noto («192.168.1.20:47821»).
     pub addr: Option<String>,
+    /// Un altro abbinato (questo `device_id`) chiede di rimuoverlo: finché l'utente non
+    /// conferma o rifiuta, con lui la sincronizzazione è sospesa.
+    pub suspended_via: Option<String>,
 }
 
-const PEER_COLUMNS: &str = "public, device_id, name, epoch, recv_cursor, noskip_until, last_sync, skills, revoked, network, addr";
+const PEER_COLUMNS: &str = "public, device_id, name, epoch, recv_cursor, noskip_until, last_sync, skills, revoked, network, addr, suspended_via";
 
 fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
     let skills: String = r.get(7)?;
@@ -144,6 +148,7 @@ fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
         revoked: r.get(8)?,
         network: r.get(9)?,
         addr: r.get(10)?,
+        suspended_via: r.get(11)?,
     })
 }
 
@@ -257,25 +262,21 @@ pub(crate) fn insert_peer(conn: &Connection, key: &[u8], device_id: &str, name: 
 }
 
 /// Una revoca arrivata da un altro dispositivo: vale solo per l'abbinamento che conosceva chi
-/// l'ha scritta (la stessa chiave, abbinato prima della revoca). Così una revoca vecchia,
-/// ancora in giro, non toglie un dispositivo riabbinato dopo.
-pub(crate) fn revoke_received(conn: &Connection, device_id: &str, key_hex: &str, when_ms: i64) -> Result<bool> {
-    let matches: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sync_peers WHERE device_id = ?1 AND revoked = 0 AND lower(hex(public)) = ?2 AND paired_at < ?3)",
-            params![device_id, key_hex, when_ms],
-            |r| r.get(0),
-        )?;
-    if !matches {
-        return Ok(false);
-    }
-    revoke(conn, device_id)
+/// l'ha scritta (la stessa chiave, abbinato prima della revoca), così una revoca vecchia non
+/// tocca un dispositivo riabbinato dopo. E non si applica da sola: sospende l'abbinato finché
+/// l'utente non conferma (un dispositivo rubato potrebbe revocare quello che lo sta rimuovendo).
+pub(crate) fn suspend_received(conn: &Connection, device_id: &str, key_hex: &str, when_ms: i64, via: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE sync_peers SET suspended_via = ?4 WHERE device_id = ?1 AND revoked = 0 AND lower(hex(public)) = ?2 AND paired_at < ?3",
+        params![device_id, key_hex, when_ms, via],
+    )?;
+    Ok(n > 0)
 }
 
 /// Revoca un abbinato: le sue sessioni da qui in poi si rifiutano, e il suo `app/devices`
 /// sparisce. Restituisce se c'era un abbinato da revocare.
 pub(crate) fn revoke(conn: &Connection, device_id: &str) -> Result<bool> {
-    let n = conn.execute("UPDATE sync_peers SET revoked = 1, search_key = NULL WHERE device_id = ?1 AND revoked = 0", [device_id])?;
+    let n = conn.execute("UPDATE sync_peers SET revoked = 1, search_key = NULL, suspended_via = NULL WHERE device_id = ?1 AND revoked = 0", [device_id])?;
     // Una riga cancellata non deve liberare il suo numero d'ordine: la prossima scrittura
     // (la revoca stessa) lo riprenderebbe, e chi l'aveva già ricevuto non la vedrebbe mai.
     crate::store::keep_seq(conn)?;

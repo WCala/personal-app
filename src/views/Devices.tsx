@@ -27,6 +27,8 @@ function describe(s: DeviceState, nome: string): string {
       return `L'orologio di ${nome} è diverso dal tuo di ${minutes(s.minuti)} (${s.avanti ? "avanti" : "indietro"}). Finché non torna a posto non si scambia nulla.`;
     case "rimosso":
       return "Sei stato rimosso da questo dispositivo.";
+    case "sospeso":
+      return `${s.da} chiede di rimuoverlo. Finché non scegli, la sincronizzazione con lui è sospesa.`;
   }
 }
 
@@ -34,7 +36,9 @@ const LOG: Record<string, string> = {
   abbinamento_accettato: "Abbinamento accettato",
   abbinamento_rifiutato: "Abbinamento rifiutato",
   revoca_data: "Rimosso da qui",
-  revoca_ricevuta: "Rimosso da un altro dispositivo",
+  revoca_ricevuta: "Un altro dispositivo chiede di rimuoverlo",
+  revoca_confermata: "Rimozione confermata",
+  revoca_rifiutata: "Rimozione rifiutata",
   sessione_rifiutata: "Sessione rifiutata",
   conflitto: "Scelte in conflitto",
 };
@@ -193,13 +197,23 @@ export default function Devices({ backend, dev, onBack }: Props) {
                 <div className="device-main">
                   <strong>{d.nome}</strong>
                   {d.piattaforma && <span className="help">{PLATFORM[d.piattaforma] ?? d.piattaforma}</span>}
-                  <span className={"help device-state" + (["non_raggiungibile", "orologio", "rimosso", "rifiutato"].includes(d.stato.tipo) ? " is-warn" : "")}>{describe(d.stato, d.nome)}</span>
+                  <span className={"help device-state" + (["non_raggiungibile", "orologio", "rimosso", "rifiutato", "sospeso"].includes(d.stato.tipo) ? " is-warn" : "")}>{describe(d.stato, d.nome)}</span>
                   {d.stato.tipo === "non_raggiungibile" && (
                     <span className="help">Controlla che tutti e due siano sulla stessa Wi-Fi, che il firewall lasci passare Personal e che non sia una rete per ospiti.</span>
                   )}
                 </div>
                 <div className="device-actions">
-                  <button type="button" className="btn" onClick={() => act(() => backend.syncCall("sync_now", { id: d.id }))}>
+                  {d.stato.tipo === "sospeso" && (
+                    <>
+                      <button type="button" className="btn btn-danger" onClick={() => act(() => backend.syncCall("sync_revocation_answer", { id: d.id, si: true }))}>
+                        Conferma la rimozione
+                      </button>
+                      <button type="button" className="btn" onClick={() => act(() => backend.syncCall("sync_revocation_answer", { id: d.id, si: false }))}>
+                        Rifiuta
+                      </button>
+                    </>
+                  )}
+                  <button type="button" className="btn" disabled={d.stato.tipo === "sospeso"} onClick={() => act(() => backend.syncCall("sync_now", { id: d.id }))}>
                     Sincronizza ora
                   </button>
                   <button type="button" className="btn btn-quiet" onClick={() => setRenaming({ id: d.id, nome: d.nome })}>

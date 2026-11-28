@@ -17,6 +17,7 @@
     "allow-sync-peer-remove",
     "allow-sync-skills",
     "allow-sync-skill-set",
-    "allow-sync-elsewhere"
+    "allow-sync-elsewhere",
+    "allow-sync-revocation-answer"
   ]
 }

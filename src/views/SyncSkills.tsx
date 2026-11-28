@@ -61,6 +61,8 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
 
   const note = (s: SkillSync): string | null => {
     switch (s.stato.tipo) {
+      case "catalogo_locale":
+        return "Catalogo locale: i dati restano su questo dispositivo.";
       case "conflitto":
         return "Scelte diverse fatte su due dispositivi: nulla passa finché non scegli di nuovo qui.";
       case "in_attesa":
@@ -99,11 +101,16 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
             <input type="checkbox" id={`sync-${s.id}`} checked={s.attiva && s.stato.tipo !== "conflitto"} onChange={() => (s.stato.tipo === "conflitto" ? setChoosing({ skill: s, scelta: "unisci" }) : toggle(s))} />
             {nameOf(s.id)}
           </label>
-          {note(s) && <p className={"help" + (s.stato.tipo === "ok" || s.stato.tipo === "in_attesa" ? "" : " is-warn")}>{note(s)}</p>}
+          {note(s) && <p className={"help" + (["ok", "in_attesa", "catalogo_locale"].includes(s.stato.tipo) ? "" : " is-warn")}>{note(s)}</p>}
           {s.stato.tipo === "conflitto" && (
             <button type="button" className="btn" onClick={() => setChoosing({ skill: s, scelta: "unisci" })}>
               Scegli di nuovo
             </button>
+          )}
+          {s.backupPieno && (
+            <p className="help is-warn">
+              Ci sono già 10 backup automatici degli ultimi 7 giorni: una sostituzione dei dati non partirebbe. Togli dalla cartella dei backup quelli che non ti servono.
+            </p>
           )}
           {s.backup && (
             <p className="help">

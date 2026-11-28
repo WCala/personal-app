@@ -74,6 +74,8 @@ impl Ctx {
             return match collection {
                 "settings" => matches!(id, "accent" | "country"),
                 "profile" | "sync_skill" => true,
+                // I conflitti tra scelte viaggiano, perché arrivino anche a chi sta dietro.
+                "sync_conflict" => !deleted,
                 // Le lapidi delle provenienze non viaggiano.
                 "origins" => !deleted,
                 // Ognuno manda solo il suo.
@@ -121,6 +123,8 @@ impl Ctx {
                 "settings" if matches!(id, "accent" | "country") => Verdict::Accept,
                 "profile" => Verdict::Accept,
                 "sync_skill" if crate::manifest::is_valid_id(id) => Verdict::Accept,
+                "sync_conflict" if deleted => Verdict::Ignore,
+                "sync_conflict" if crate::manifest::is_valid_id(id) => Verdict::Accept,
                 "origins" if deleted => Verdict::Ignore,
                 // Una provenienza di un altro dispositivo non cambia mai quella di una skill
                 // installata qui: vale solo come suggerimento per un'installazione futura.

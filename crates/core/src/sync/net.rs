@@ -346,6 +346,7 @@ mod tests {
             revoked,
             network: network.map(String::from),
             addr: None,
+            suspended_via: None,
         }
     }
 

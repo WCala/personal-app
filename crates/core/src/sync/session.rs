@@ -59,6 +59,7 @@ pub(crate) async fn decoded<S: AsyncRead + AsyncWrite + Unpin>(ch: &mut Channel<
                 SyncError::Clock { peer: peer_name.to_string(), minuti, avanti }
             }
             "removed" => SyncError::Removed,
+            "suspended" => SyncError::Suspended,
             "proto" => SyncError::Update { text: e.text },
             "busy" => SyncError::Busy,
             "refused" => SyncError::Refused,
@@ -273,6 +274,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
                 }
             };
             self.touched(&applied);
+            // Un conflitto visto qui diventa un documento che viaggia: arriva anche a chi sta
+            // dietro a questo dispositivo, e sospende la skill dappertutto.
+            for (id, mine, theirs) in &applied.conflict_docs {
+                self.eng.store.put(crate::store::NS_APP, "sync_conflict", id, &serde_json::json!({ "generazioni": [mine, theirs] }))?;
+                (self.eng.notify)(crate::store::NS_APP, "sync_conflict");
+            }
             if applied.switches_changed {
                 self.reconcile()?;
                 ctx = self.ctx()?;

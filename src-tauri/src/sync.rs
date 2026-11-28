@@ -42,6 +42,8 @@ pub enum DeviceState {
     Rifiutato,
     Orologio { minuti: u64, avanti: bool },
     Rimosso,
+    /// Un altro abbinato chiede di rimuoverlo: in attesa della conferma dell'utente.
+    Sospeso { da: String },
 }
 
 enum Poke {
@@ -311,7 +313,7 @@ impl Hub {
         for peer in self.eng.peers().unwrap_or_default() {
             // Solo gli abbinati di questa rete: altrove non si cercano nemmeno.
             let here = peer.network.as_deref() == Some(cidr.as_str()) || net.ip.is_loopback();
-            if peer.revoked || !here || only.is_some_and(|o| o != peer.device_id) {
+            if peer.revoked || peer.suspended_via.is_some() || !here || only.is_some_and(|o| o != peer.device_id) {
                 continue;
             }
             self.set_device(&peer.device_id, DeviceState::InCorso);
@@ -389,7 +391,7 @@ fn state_of(e: &SyncError) -> DeviceState {
     match e {
         SyncError::Clock { minuti, avanti, .. } => DeviceState::Orologio { minuti: *minuti, avanti: *avanti },
         SyncError::Removed => DeviceState::Rimosso,
-        SyncError::Refused | SyncError::NotPaired | SyncError::Identity => DeviceState::Rifiutato,
+        SyncError::Refused | SyncError::NotPaired | SyncError::Identity | SyncError::Suspended => DeviceState::Rifiutato,
         _ => DeviceState::NonRaggiungibile,
     }
 }
@@ -445,14 +447,18 @@ fn hub() -> Result<Arc<Hub>> {
 
 // ---- Comandi ---------------------------------------------------------------------------
 
-fn device_json(p: &Peer, st: Option<&DeviceState>, store: &Store) -> Value {
+fn device_json(p: &Peer, st: Option<&DeviceState>, store: &Store, names: &HashMap<String, String>) -> Value {
     // Scritta dall'altro: solo i valori conosciuti.
     let platform = store
         .get(NS_APP, "devices", &p.device_id)
         .ok()
         .flatten()
         .and_then(|d| d.data.get("platform").and_then(Value::as_str).filter(|x| matches!(*x, "linux" | "windows" | "android")).map(String::from));
-    let stato = if p.revoked { DeviceState::Rimosso } else { st.cloned().unwrap_or(DeviceState::Mai) };
+    let stato = match (&p.suspended_via, p.revoked) {
+        (_, true) => DeviceState::Rimosso,
+        (Some(via), false) => DeviceState::Sospeso { da: names.get(via).cloned().unwrap_or_else(|| "un altro dispositivo".into()) },
+        (None, false) => st.cloned().unwrap_or(DeviceState::Mai),
+    };
     json!({ "id": p.device_id, "nome": p.name, "piattaforma": platform, "stato": stato })
 }
 
@@ -462,7 +468,8 @@ pub fn sync_status(state: State<'_, AppState>, token: String) -> Result<Value> {
     let h = hub()?;
     let peers = h.eng.peers().map_err(err)?;
     let st = h.st.lock().unwrap();
-    let devices: Vec<Value> = peers.iter().filter(|p| !p.revoked).map(|p| device_json(p, st.devices.get(&p.device_id), &state.store)).collect();
+    let names: HashMap<String, String> = peers.iter().map(|p| (p.device_id.clone(), p.name.clone())).collect();
+    let devices: Vec<Value> = peers.iter().filter(|p| !p.revoked).map(|p| device_json(p, st.devices.get(&p.device_id), &state.store, &names)).collect();
     let log: Vec<Value> = h.eng.log().map_err(err)?.into_iter().map(|e| json!({ "quando": e.quando, "tipo": e.tipo, "dispositivo": e.dispositivo, "skill": e.skill, "volte": e.volte, "via": e.via })).collect();
     Ok(json!({
         "disponibile": true,
@@ -612,6 +619,19 @@ pub fn sync_peer_rename(state: State<'_, AppState>, token: String, id: String, n
     Ok(())
 }
 
+/// La risposta dell'utente a una revoca arrivata da un altro dispositivo.
+#[tauri::command]
+pub fn sync_revocation_answer(state: State<'_, AppState>, token: String, id: String, si: bool) -> Result<()> {
+    state.session.check(&token)?;
+    let h = hub()?;
+    h.eng.answer_revocation(&id, si).map_err(err)?;
+    h.set_device(&id, if si { DeviceState::Rimosso } else { DeviceState::Mai });
+    if !si {
+        let _ = h.poke.send(Poke::One(id));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn sync_peer_remove(state: State<'_, AppState>, token: String, id: String) -> Result<()> {
     state.session.check(&token)?;
@@ -635,7 +655,9 @@ pub fn sync_skills(state: State<'_, AppState>, token: String) -> Result<Vec<Valu
             PeerSkill::VersioneDiversa { versione } => Some(json!({ "tipo": "versioni_diverse", "dispositivo": d, "versione": versione })),
             PeerSkill::Uguale => None,
         });
-        let stato = if s.conflitto {
+        let stato = if s.locale {
+            json!({ "tipo": "catalogo_locale" })
+        } else if s.conflitto {
             json!({ "tipo": "conflitto" })
         } else if let Some(d) = diverso {
             d
@@ -646,7 +668,7 @@ pub fn sync_skills(state: State<'_, AppState>, token: String) -> Result<Vec<Valu
         };
         let backup = h.eng.auto_backups(&s.id).map_err(err)?.pop().map(|(f, t)| json!({ "file": f.to_string_lossy(), "quando": t }));
         let altri: Vec<&String> = s.altri.iter().filter(|(_, p)| *p == PeerSkill::Uguale).map(|(d, _)| d).collect();
-        out.push(json!({ "id": s.id, "attiva": s.attiva, "stato": stato, "altri": altri, "backup": backup }));
+        out.push(json!({ "id": s.id, "attiva": s.attiva, "stato": stato, "altri": altri, "backup": backup, "backupPieno": s.backup_pieno }));
     }
     Ok(out)
 }
