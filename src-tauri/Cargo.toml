@@ -23,3 +23,9 @@ http = "1"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 sys-locale = "0.3.2"
+
+# Su Android la finestra dei file dà un indirizzo `content://`, che solo questo plugin sa
+# aprire (`files.rs`). Si usa dall'API Rust: nessun permesso `fs:` all'interfaccia. Altrove
+# i file scelti sono percorsi, e il plugin non viene né registrato né usato.
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-fs = "2"

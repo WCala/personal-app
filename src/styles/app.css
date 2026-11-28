@@ -82,17 +82,24 @@ code {
 
 /* ---------- Struttura ---------- */
 
+/* Aree sicure. Su Android l'app disegna fino ai bordi dello schermo, anche sotto la barra
+   di stato e quella di navigazione: `env(safe-area-inset-*)` dice quanto spazio occupano.
+   Ciò che si legge o si tocca resta dentro; in alto e in basso lo sfondo (le luci, il colore
+   del menù) arriva fino al bordo. Ai lati, dove può esserci una tacca, si ritira tutta
+   l'app. Dove lo schermo non ha barre sopra la pagina (Linux, Windows) valgono zero. */
 .app {
   display: grid;
   grid-template-columns: 88px minmax(0, 1fr);
   height: 100dvh;
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
 }
 
 .sidebar {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 14px 0;
+  padding: calc(14px + env(safe-area-inset-top)) 0 calc(14px + env(safe-area-inset-bottom));
   background: color-mix(in srgb, var(--paper) 86%, transparent);
   border-right: 1px solid var(--line);
   z-index: 2;
@@ -149,6 +156,10 @@ code {
   min-width: 0;
   overflow: hidden;
   container-type: size;
+  /* Le pagine iniziano sotto la barra di stato e finiscono sopra quella di navigazione;
+     le luci, che sono posizionate sui bordi di questo riquadro, restano a tutto schermo. */
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
 }
 
 /* ---------- Luci d'ambiente ---------- */
@@ -479,6 +490,7 @@ input:disabled {
   z-index: 50;
   display: flex;
   flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   background:
     radial-gradient(ellipse 60% 50% at 50% 0, var(--accent-soft), transparent),
     var(--paper);
@@ -535,6 +547,8 @@ input:disabled {
 
 .search {
   flex: 1;
+  /* Può stringersi: a 360 px, senza, spinge «Aggiorna» fuori dallo schermo. */
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -550,6 +564,7 @@ input:disabled {
 }
 
 .search input {
+  min-width: 0;
   border: 0;
   padding: 0.62rem 0;
   background: none;
@@ -847,6 +862,9 @@ progress::-webkit-progress-value { background: var(--accent); }
   gap: 12px;
   margin: 14px 0 22px;
   color: var(--muted);
+  /* Un testo lungo senza spazi (un indirizzo, la provenienza di un backup) va a capo
+     invece di allargare la finestra. */
+  overflow-wrap: anywhere;
 }
 
 /* L'indirizzo che una skill chiede di aprire: va letto per intero. */
@@ -1285,6 +1303,12 @@ select {
   .app {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  /* Sotto c'è la barra con Home, Profilo e Impostazioni: lo spazio per la barra di
+     navigazione lo lascia lei. */
+  .main {
+    padding-bottom: 0;
   }
 
   .sidebar {

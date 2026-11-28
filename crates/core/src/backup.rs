@@ -8,6 +8,9 @@ use crate::error::{Error, Result};
 use crate::manifest::{is_shown_as_written, is_valid_id};
 use crate::store::{check_key, is_acceptable_hlc, is_hlc, is_reserved_collection, StoredDoc, MAX_DOC_BYTES, SETTINGS_COLLECTION, SETTINGS_DOC};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
@@ -33,8 +36,8 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option
     Option::deserialize(d)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Il backup da scrivere in un file: lo costruisce l'esportazione.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Backup {
     #[serde(rename = "formato")]
     pub format: String,
@@ -54,6 +57,202 @@ pub struct Backup {
 struct Head {
     formato: Option<String>,
     versione: Option<u64>,
+}
+
+/// Quanti documenti può avere un file di backup. Uno esportato dall'app ne ha meno: il
+/// più piccolo, rientrato, occupa un centinaio di byte, e il file non supera i 50 MiB.
+pub const MAX_DOCS: usize = 600_000;
+
+const TOO_MANY: &str = "Il backup contiene troppi documenti: al massimo";
+
+/// La chiave con cui `serde_json` (con `raw_value`) riconosce un valore da prendere così
+/// com'è: un oggetto con questa chiave, interpretato, diventerebbe il JSON scritto nel suo
+/// valore. In un documento non ha nessun motivo di esserci.
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+/// Un file in ingresso, con la forma giusta ma non ancora controllato. La skill e i
+/// documenti restano pezzi di testo dentro il file: non si interpretano finché non se ne
+/// conoscono la forma e il peso.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBackup<'a> {
+    formato: String,
+    versione: u64,
+    #[serde(borrow)]
+    skill: &'a RawValue,
+    esportato: String,
+    dispositivo: String,
+    #[serde(borrow, deserialize_with = "capped_docs")]
+    documenti: Vec<&'a RawValue>,
+}
+
+/// L'elenco dei documenti, fino a `MAX_DOCS`: oltre ci si ferma, senza tenerne altri.
+fn capped_docs<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<&'de RawValue>, D::Error> {
+    struct Docs;
+    impl<'de> serde::de::Visitor<'de> for Docs {
+        type Value = Vec<&'de RawValue>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("un elenco di documenti")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut docs = Vec::new();
+            while let Some(doc) = seq.next_element()? {
+                if docs.len() == MAX_DOCS {
+                    return Err(serde::de::Error::custom(TOO_MANY));
+                }
+                docs.push(doc);
+            }
+            Ok(docs)
+        }
+    }
+    d.deserialize_seq(Docs)
+}
+
+/// Legge un oggetto JSON in una struttura. Chi legge una struttura accetterebbe anche un
+/// elenco con i valori in ordine: la forma di un backup è fatta di oggetti con i loro nomi.
+fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
+    raw.trim_start().starts_with('{').then(|| serde_json::from_str(raw).ok()).flatten()
+}
+
+/// Un documento di un file in ingresso: i tre campi corti, e il contenuto ancora come testo.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDoc<'a> {
+    #[serde(borrow)]
+    collection: Cow<'a, str>,
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    #[serde(borrow)]
+    data: &'a RawValue,
+    #[serde(borrow)]
+    hlc: Cow<'a, str>,
+}
+
+/// Un file di backup letto e controllato per intero. I documenti restano testo dentro il
+/// file e si interpretano uno alla volta, quando servono: tenuti tutti interpretati, quelli
+/// di un file da 50 MiB occuperebbero fino a dieci volte tanto.
+#[derive(Debug)]
+pub struct ParsedBackup<'a> {
+    pub skill: BackupSkill,
+    pub exported: String,
+    pub device: String,
+    docs: Vec<&'a RawValue>,
+    /// La data di modifica più avanti nel tempo tra quelle dei documenti.
+    latest: Option<String>,
+}
+
+impl ParsedBackup<'_> {
+    /// I documenti, nell'ordine del file, interpretati uno alla volta.
+    pub fn docs(&self) -> impl Iterator<Item = Result<StoredDoc>> + '_ {
+        self.docs.iter().map(|raw| {
+            let doc: RawDoc = object(raw.get()).ok_or_else(unreadable)?;
+            Ok(StoredDoc {
+                collection: doc.collection.into_owned(),
+                id: doc.id.into_owned(),
+                data: serde_json::from_str(doc.data.get())?,
+                hlc: doc.hlc.into_owned(),
+            })
+        })
+    }
+
+    /// Per «Importa», che conserva le date di modifica del file: nessuna può stare oltre 24
+    /// ore nel futuro, altrimenti quel documento vincerebbe su ogni modifica per molto tempo.
+    pub fn check_clock(&self, now_ms: u64) -> Result<()> {
+        // Le date hanno tutte la stessa forma, e l'ordine dei testi è quello del tempo:
+        // basta guardare la più avanti.
+        if self.latest.as_deref().is_none_or(|hlc| is_acceptable_hlc(hlc, now_ms)) {
+            return Ok(());
+        }
+        Err(Error::invalid(
+            "Il backup contiene modifiche con una data oltre 24 ore nel futuro: controlla l'orologio di questo dispositivo, oppure usa «Ripristina dal backup»",
+        ))
+    }
+}
+
+fn unreadable() -> Error {
+    Error::invalid("Il backup non è leggibile: ha campi mancanti, in più o del tipo sbagliato")
+}
+
+/// Dice se un valore JSON, scritto compatto come sta nell'archivio, supera di sicuro `max`
+/// byte. Serve a pesare un documento prima di interpretarlo, e si ferma appena supera. Non
+/// conta gli spazi di rientro (quelli fuori dai testi), e conta per uno ogni sequenza con
+/// `\` (`\n`, `\u00e8`), che nell'archivio occupa da uno a quattro byte: per un file
+/// esportato dall'app il conto è quasi esatto, per uno riscritto da un altro programma è
+/// per difetto. Il conto esatto si fa dopo, sul documento interpretato (`doc_problem`).
+fn compact_exceeds(raw: &str, max: usize) -> bool {
+    let (mut len, mut in_text, mut escaped, mut skip) = (0usize, false, false, 0u8);
+    for b in raw.bytes() {
+        if skip > 0 {
+            // Le quattro cifre di `\uXXXX`: già contate con la sequenza.
+            skip -= 1;
+            continue;
+        }
+        if in_text {
+            if escaped {
+                escaped = false;
+                if b == b'u' {
+                    skip = 4;
+                }
+            } else if b == b'\\' {
+                escaped = true;
+                continue;
+            } else if b == b'"' {
+                in_text = false;
+            }
+        } else if b == b'"' {
+            in_text = true;
+        } else if matches!(b, b' ' | b'\n' | b'\t' | b'\r') {
+            continue;
+        }
+        len += 1;
+        if len > max {
+            return true;
+        }
+    }
+    false
+}
+
+/// I controlli sull'intestazione, che valgono in entrata e in uscita.
+fn check_head(format: &str, version: u64, skill: &BackupSkill, exported: &str, device: &str, skill_id: &str) -> Result<()> {
+    if format != FORMAT || version != VERSION || !is_valid_id(&skill.id) {
+        return Err(Error::invalid("Questo file non è un backup di Personal"));
+    }
+    if skill.id != skill_id {
+        return Err(Error::Invalid(format!("Questo file contiene i dati di «{}», non di questa skill", skill.id)));
+    }
+    let origin_ok = skill.origin.as_deref().is_none_or(|o| is_short_text(o, 300));
+    if !is_short_text(&skill.version, 40) || !origin_ok || !is_short_text(exported, 40) || !is_short_text(device, 60) {
+        return Err(Error::invalid("Il backup non è leggibile: l'intestazione non è valida"));
+    }
+    Ok(())
+}
+
+/// Il motivo per cui un documento non può stare in un backup, se c'è. Valgono in entrata e
+/// in uscita: così non si scrive mai un file che poi non si potrebbe rileggere.
+fn doc_problem(collection: &str, id: &str, data: &Value, hlc: &str) -> Result<Option<String>> {
+    if let Err(e) = check_key(collection, id) {
+        return Ok(Some(e.to_string()));
+    }
+    let settings = collection == SETTINGS_COLLECTION && id == SETTINGS_DOC && data.is_object();
+    Ok(if is_reserved_collection(collection) && !settings {
+        Some("la raccolta è riservata all'app".into())
+    } else if data.is_null() {
+        Some("non ha contenuto".into())
+    } else if serde_json::to_string(data)?.len() > MAX_DOC_BYTES {
+        Some(TOO_BIG.into())
+    } else if !is_hlc(hlc) {
+        Some("la data di modifica non è valida".into())
+    } else {
+        None
+    })
+}
+
+const TOO_BIG: &str = "è troppo grande (max 256 KB)";
+
+fn bad_doc(index: usize, why: &str) -> Error {
+    Error::Invalid(format!("Il backup contiene un documento non valido (il numero {}): {why}", index + 1))
 }
 
 /// Un testo corto che si può mostrare così com'è.
@@ -92,38 +291,15 @@ impl Backup {
         }
     }
 
-    /// I controlli che valgono in entrata e in uscita: così non si scrive mai un file che
-    /// poi non si potrebbe rileggere.
-    fn check(&self, skill_id: &str) -> Result<()> {
-        if self.format != FORMAT || self.version != VERSION || !is_valid_id(&self.skill.id) {
-            return Err(Error::invalid("Questo file non è un backup di Personal"));
-        }
-        if self.skill.id != skill_id {
-            return Err(Error::Invalid(format!("Questo file contiene i dati di «{}», non di questa skill", self.skill.id)));
-        }
-        let origin_ok = self.skill.origin.as_deref().is_none_or(|o| is_short_text(o, 300));
-        if !is_short_text(&self.skill.version, 40) || !origin_ok || !is_short_text(&self.exported, 40) || !is_short_text(&self.device, 60) {
-            return Err(Error::invalid("Il backup non è leggibile: l'intestazione non è valida"));
-        }
+    fn check(&self) -> Result<()> {
+        check_head(&self.format, self.version, &self.skill, &self.exported, &self.device, &self.skill.id)?;
         let mut seen = HashSet::new();
         for (i, doc) in self.docs.iter().enumerate() {
-            let bad = |why: &str| Error::Invalid(format!("Il backup contiene un documento non valido (il numero {}): {why}", i + 1));
-            check_key(&doc.collection, &doc.id).map_err(|e| bad(&e.to_string()))?;
-            let settings = doc.collection == SETTINGS_COLLECTION && doc.id == SETTINGS_DOC && doc.data.is_object();
-            if is_reserved_collection(&doc.collection) && !settings {
-                return Err(bad("la raccolta è riservata all'app"));
-            }
-            if doc.data.is_null() {
-                return Err(bad("non ha contenuto"));
-            }
-            if serde_json::to_string(&doc.data)?.len() > MAX_DOC_BYTES {
-                return Err(bad("è troppo grande (max 256 KB)"));
-            }
-            if !is_hlc(&doc.hlc) {
-                return Err(bad("la data di modifica non è valida"));
+            if let Some(why) = doc_problem(&doc.collection, &doc.id, &doc.data, &doc.hlc)? {
+                return Err(bad_doc(i, &why));
             }
             if !seen.insert((doc.collection.as_str(), doc.id.as_str())) {
-                return Err(bad("compare due volte"));
+                return Err(bad_doc(i, "compare due volte"));
             }
         }
         Ok(())
@@ -131,7 +307,7 @@ impl Backup {
 
     /// Il contenuto del file: JSON rientrato, che l'utente può aprire e leggere.
     pub fn to_bytes(&self, max: u64) -> Result<Vec<u8>> {
-        self.check(&self.skill.id)?;
+        self.check()?;
         let bytes = serde_json::to_vec_pretty(self)?;
         check_export_size(bytes.len() as u64, max)?;
         Ok(bytes)
@@ -139,12 +315,15 @@ impl Backup {
 
     /// Legge un file scelto dall'utente per la skill `skill_id`. Restituisce un backup che ha
     /// superato tutti i controlli, oppure il motivo per cui il file è rifiutato.
-    pub fn parse(bytes: &[u8], skill_id: &str, max: u64) -> Result<Self> {
+    pub fn parse<'a>(bytes: &'a [u8], skill_id: &str, max: u64) -> Result<ParsedBackup<'a>> {
         if bytes.len() as u64 > max {
             return Err(Error::Invalid(format!("Il file è troppo grande: un backup può pesare al massimo {} MB", megabytes(max))));
         }
+        // Il segno che alcuni programmi (il Blocco note di Windows) mettono in testa ai file UTF-8.
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
         let not_ours = || Error::invalid("Questo file non è un backup di Personal");
-        let head: Head = serde_json::from_slice(bytes).map_err(|_| not_ours())?;
+        let text = std::str::from_utf8(bytes).map_err(|_| not_ours())?;
+        let head: Head = object(text).ok_or_else(not_ours)?;
         if head.formato.as_deref() != Some(FORMAT) {
             return Err(not_ours());
         }
@@ -153,21 +332,36 @@ impl Backup {
             Some(v) if v > VERSION => return Err(Error::invalid("Questo file è stato creato da una versione più recente di Personal")),
             _ => return Err(not_ours()),
         }
-        let backup: Backup = serde_json::from_slice(bytes)
-            .map_err(|_| Error::invalid("Il backup non è leggibile: ha campi mancanti, in più o del tipo sbagliato"))?;
-        backup.check(skill_id)?;
-        Ok(backup)
-    }
-
-    /// Per «Importa», che conserva le date di modifica del file: nessuna può stare oltre 24
-    /// ore nel futuro, altrimenti quel documento vincerebbe su ogni modifica per molto tempo.
-    pub fn check_clock(&self, now_ms: u64) -> Result<()> {
-        if self.docs.iter().all(|d| is_acceptable_hlc(&d.hlc, now_ms)) {
-            return Ok(());
+        let raw: RawBackup = serde_json::from_str(text).map_err(|e| match e.to_string().starts_with(TOO_MANY) {
+            true => Error::Invalid(format!("{TOO_MANY} {MAX_DOCS}")),
+            false => unreadable(),
+        })?;
+        let skill: BackupSkill = object(raw.skill.get()).ok_or_else(unreadable)?;
+        check_head(&raw.formato, raw.versione, &skill, &raw.esportato, &raw.dispositivo, skill_id)?;
+        let mut seen = HashSet::new();
+        let mut latest: Option<Cow<str>> = None;
+        for (i, raw_doc) in raw.documenti.iter().enumerate() {
+            let doc: RawDoc = object(raw_doc.get()).ok_or_else(unreadable)?;
+            // Il peso prima di tutto: un documento enorme non va nemmeno interpretato.
+            if compact_exceeds(doc.data.get(), MAX_DOC_BYTES) {
+                return Err(bad_doc(i, TOO_BIG));
+            }
+            if doc.data.get().contains(RAW_VALUE_KEY) {
+                return Err(bad_doc(i, "contiene una chiave riservata a chi legge il JSON"));
+            }
+            // Interpretato per controllarlo, e subito lasciato andare.
+            let data: Value = serde_json::from_str(doc.data.get()).map_err(|_| bad_doc(i, "il contenuto non è leggibile"))?;
+            if let Some(why) = doc_problem(&doc.collection, &doc.id, &data, &doc.hlc)? {
+                return Err(bad_doc(i, &why));
+            }
+            if latest.as_ref().is_none_or(|l| *l < doc.hlc) {
+                latest = Some(doc.hlc);
+            }
+            if !seen.insert((doc.collection, doc.id)) {
+                return Err(bad_doc(i, "compare due volte"));
+            }
         }
-        Err(Error::invalid(
-            "Il backup contiene modifiche con una data oltre 24 ore nel futuro: controlla l'orologio di questo dispositivo, oppure usa «Ripristina dal backup»",
-        ))
+        Ok(ParsedBackup { skill, exported: raw.esportato, device: raw.dispositivo, docs: raw.documenti, latest: latest.map(Cow::into_owned) })
     }
 }
 
@@ -209,13 +403,43 @@ pub fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(Error::invalid("Quello scelto non è un file"));
     }
-    let file = std::fs::File::open(path)?;
+    read_open_capped(std::fs::File::open(path)?, max)
+}
+
+/// Come `read_capped`, per un file già aperto: dove il sistema non dà un percorso ma un file
+/// (Android, con gli indirizzi `content://`). Stessi controlli: un file vero, e il tetto.
+pub fn read_open_capped(file: std::fs::File, max: u64) -> Result<Vec<u8>> {
+    if !file.metadata()?.is_file() {
+        return Err(Error::invalid("Quello scelto non è un file"));
+    }
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(Error::Invalid(format!("Il file è troppo grande: un backup può pesare al massimo {} MB", megabytes(max))));
     }
     Ok(bytes)
+}
+
+/// Scrive su un file già aperto, dove non c'è una cartella in cui preparare un file
+/// provvisorio da scambiare (Android: il documento esiste già quando il sistema lo consegna).
+/// Il contenuto è già tutto in memoria e parte in una volta sola, dall'inizio del file, ma
+/// se la scrittura si interrompe nel file resta un pezzo: lo si dice. Un pezzo non è un backup valido, e
+/// l'importazione lo rifiuta.
+pub fn write_open(mut file: std::fs::File, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    // Il file finisce dove finisce il backup: se chi lo ha aperto non lo ha svuotato (su
+    // Android dipende dal fornitore dei file), dopo non deve restare la coda di ciò che c'era.
+    let written = file.write_all(bytes).and_then(|()| {
+        // Un canale (alcuni fornitori di file di Android ne danno uno) non si accorcia né
+        // si forza su disco: lì basta che la scrittura sia riuscita.
+        match file.metadata()?.is_file() {
+            true => file.set_len(bytes.len() as u64).and_then(|()| file.sync_all()),
+            false => Ok(()),
+        }
+    });
+    written.map_err(|e| {
+        Error::Invalid(format!("Non sono riuscito a scrivere tutto il backup ({e}): il file potrebbe essere incompleto, non usarlo. Riprova a esportare"))
+    })
 }
 
 /// Scrive il file in un colpo solo: prima un file provvisorio accanto, poi lo scambio. Se
@@ -268,24 +492,34 @@ mod tests {
         })
     }
 
-    fn parse(v: &Value) -> Result<Backup> {
-        Backup::parse(&serde_json::to_vec(v).unwrap(), "note", MAX)
+    fn parse(v: &Value) -> Result<Vec<StoredDoc>> {
+        Backup::parse(&serde_json::to_vec(v).unwrap(), "note", MAX).map(|b| docs(&b))
+    }
+
+    /// I documenti di un file letto, interpretati tutti.
+    fn docs(b: &ParsedBackup) -> Vec<StoredDoc> {
+        b.docs().collect::<Result<_>>().unwrap()
     }
 
     fn refused(v: &Value) -> String {
         parse(v).expect_err(&v.to_string()).to_string()
     }
 
+    fn refused_bytes(bytes: &[u8]) -> String {
+        Backup::parse(bytes, "note", MAX).err().expect("doveva essere rifiutato").to_string()
+    }
+
     #[test]
     fn un_file_valido_si_legge() {
-        let b = parse(&file()).unwrap();
+        let bytes = serde_json::to_vec(&file()).unwrap();
+        let b = Backup::parse(&bytes, "note", MAX).unwrap();
         assert_eq!(b.skill.origin.as_deref(), Some("un_utente/skills"));
-        assert_eq!(b.docs, [doc("_impostazioni", "main", json!({ "soglia": 3 })), doc("appunti", "a", json!({ "testo": "ciao" }))]);
+        assert_eq!(docs(&b), [doc("_impostazioni", "main", json!({ "soglia": 3 })), doc("appunti", "a", json!({ "testo": "ciao" }))]);
         // La provenienza può mancare, e i documenti pure.
         let mut v = file();
         v["skill"]["provenienza"] = Value::Null;
         v["documenti"] = json!([]);
-        assert!(parse(&v).unwrap().docs.is_empty());
+        assert!(parse(&v).unwrap().is_empty());
         // «Può mancare» vuol dire `null`: il campo deve esserci.
         v["skill"].as_object_mut().unwrap().remove("provenienza");
         assert!(refused(&v).starts_with("Il backup non è leggibile"));
@@ -296,7 +530,9 @@ mod tests {
         let docs = vec![doc("_impostazioni", "main", json!({ "soglia": 3 })), doc("appunti", "a", json!({ "testo": "ciao «mondo»\n" }))];
         let b = Backup::new("note", "1.0.1", Some("un_utente/skills"), "2026-11-27T18:42:10+01:00", "PC Linux", docs);
         let bytes = b.to_bytes(MAX).unwrap();
-        assert_eq!(Backup::parse(&bytes, "note", MAX).unwrap(), b);
+        let read = Backup::parse(&bytes, "note", MAX).unwrap();
+        assert_eq!((&read.skill, &read.exported, &read.device), (&b.skill, &b.exported, &b.device));
+        assert_eq!(self::docs(&read), b.docs);
         // Un file che una persona può aprire: rientrato, con i campi della specifica.
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.starts_with("{\n  \"formato\": \"personal-backup\",\n  \"versione\": 1,\n  \"skill\": {"), "{text}");
@@ -328,7 +564,7 @@ mod tests {
         assert!(err.starts_with("Il file è troppo grande"), "{err}");
         Backup::parse(&bytes, "note", bytes.len() as u64).unwrap();
 
-        let b = parse(&file()).unwrap();
+        let b = Backup::new("note", "1.0.1", None, "2026-11-27T18:42:10+01:00", "PC Linux", parse(&file()).unwrap());
         let size = b.to_bytes(MAX).unwrap().len() as u64;
         assert!(b.to_bytes(size - 1).unwrap_err().to_string().contains("non si possono esportare"));
         b.to_bytes(size).unwrap();
@@ -444,10 +680,12 @@ mod tests {
         let now = 1_800_000_000_000u64;
         let mut v = file();
         v["documenti"][1]["hlc"] = json!(format!("{:012x}-0000-altro", now + MAX_FUTURE_MS));
-        parse(&v).unwrap().check_clock(now).unwrap();
+        let bytes = serde_json::to_vec(&v).unwrap();
+        Backup::parse(&bytes, "note", MAX).unwrap().check_clock(now).unwrap();
         v["documenti"][1]["hlc"] = json!(format!("{:012x}-0000-altro", now + MAX_FUTURE_MS + 1));
         // Il file in sé è valido («Ripristina» non usa quelle date), ma «Importa» non lo accetta.
-        let b = parse(&v).unwrap();
+        let bytes = serde_json::to_vec(&v).unwrap();
+        let b = Backup::parse(&bytes, "note", MAX).unwrap();
         assert!(b.check_clock(now).unwrap_err().to_string().contains("oltre 24 ore nel futuro"));
     }
 
@@ -456,11 +694,148 @@ mod tests {
         let s = Store::open_in_memory("qui").unwrap();
         s.put(NS_APP, "settings", "main", &json!({})).unwrap();
         s.put(NS_LOCAL, "installed", "note", &json!({})).unwrap();
-        let b = parse(&file()).unwrap();
-        let out = s.import("skill:note", &b.docs, ImportMode::Merge).unwrap();
+        let bytes = serde_json::to_vec(&file()).unwrap();
+        let b = Backup::parse(&bytes, "note", MAX).unwrap();
+        let out = s.import("skill:note", b.docs(), ImportMode::Merge).unwrap();
         assert_eq!(out.written.len(), 2);
         // Ciò che si esporta dopo è ciò che è entrato, e nient'altro.
-        assert_eq!(s.export_ns("skill:note").unwrap(), b.docs);
+        assert_eq!(s.export_ns("skill:note").unwrap(), docs(&b));
+    }
+
+    #[test]
+    fn un_documento_troppo_grande_si_rifiuta_prima_di_interpretarlo() {
+        // Annidato oltre ciò che serde_json accetta di interpretare (128 livelli): se il
+        // documento venisse interpretato, l'errore sarebbe quello, non il peso.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let huge = format!(r#"{{"testo":"{}","annidato":{deep}}}"#, "x".repeat(MAX_DOC_BYTES));
+        let text = serde_json::to_string(&file()).unwrap().replace(r#"{"testo":"ciao"}"#, &huge);
+        assert!(text.len() > MAX_DOC_BYTES);
+        let err = refused_bytes(text.as_bytes());
+        assert!(err.starts_with("Il backup contiene un documento non valido (il numero 2)") && err.contains("troppo grande"), "{err}");
+        // Lo stesso documento, piccolo: lì si arriva a interpretarlo, e l'errore è un altro.
+        let small = text.replace(&"x".repeat(MAX_DOC_BYTES), "x");
+        let err = refused_bytes(small.as_bytes());
+        assert!(err.contains("(il numero 2)") && !err.contains("troppo grande"), "{err}");
+    }
+
+    #[test]
+    fn il_peso_di_un_documento_si_conta_senza_gli_spazi_di_rientro() {
+        assert!(!compact_exceeds(r#"{ "a" : [ 1 , 2 ] }"#, 11));
+        assert!(compact_exceeds(r#"{ "a" : [ 1 , 2 ] }"#, 10));
+        // Dentro un testo gli spazi contano, e le virgolette precedute da `\` non lo chiudono.
+        // Una sequenza con `\` conta per uno: nell'archivio pesa da uno a quattro byte.
+        assert!(!compact_exceeds(r#""a \" b""#, 7));
+        assert!(compact_exceeds(r#""a \" b""#, 6));
+        assert!(!compact_exceeds(r#"["\\", 1]"#, 7));
+        assert!(compact_exceeds(r#"["\\", 1]"#, 6));
+        assert!(!compact_exceeds(r#""\u00e8\n\ud83d\ude00""#, 6));
+        assert!(compact_exceeds(r#""\u00e8\n\ud83d\ude00""#, 5));
+        // I caratteri non ASCII scritti così come sono contano per i byte che occupano.
+        assert!(!compact_exceeds("\"è\"", 4));
+        assert!(compact_exceeds("\"è\"", 3));
+        // Un documento da 230 KB, scritto rientrato come fa l'esportazione, nel file pesa
+        // più del doppio di `MAX_DOC_BYTES`: resta valido.
+        let data = json!((0..40_000).collect::<Vec<u32>>());
+        let b = Backup::new("note", "1.0.1", None, "2026-11-27T18:42:10+01:00", "PC Linux", vec![doc("appunti", "a", data.clone())]);
+        let bytes = b.to_bytes(MAX).unwrap();
+        assert!(bytes.len() > 2 * MAX_DOC_BYTES);
+        assert_eq!(docs(&Backup::parse(&bytes, "note", MAX).unwrap())[0].data, data);
+    }
+
+    #[test]
+    fn un_file_ripassato_da_un_altro_programma_si_accetta() {
+        // Molti programmi riscrivono i caratteri non ASCII come `\uXXXX`: nel file il
+        // documento pesa il triplo, nell'archivio no.
+        let escaped = r"\u00e8".repeat(50_000);
+        let text = serde_json::to_string(&file()).unwrap().replace(r#"{"testo":"ciao"}"#, &format!(r#"{{"testo":"{escaped}"}}"#));
+        assert!(escaped.len() > MAX_DOC_BYTES);
+        let b = Backup::parse(text.as_bytes(), "note", MAX).unwrap();
+        assert_eq!(docs(&b)[1].data, json!({ "testo": "è".repeat(50_000) }));
+    }
+
+    #[test]
+    fn un_documento_che_riscritto_supera_il_tetto_e_rifiutato() {
+        // Nel file `1E2` occupa tre byte; l'archivio lo scrive `100.0`. Il primo conteggio
+        // lo lascia passare, quello fatto sul documento interpretato no.
+        let numbers = vec!["1E2"; 60_000].join(",");
+        let text = serde_json::to_string(&file()).unwrap().replace(r#"{"testo":"ciao"}"#, &format!("[{numbers}]"));
+        assert!(numbers.len() < MAX_DOC_BYTES);
+        let err = refused_bytes(text.as_bytes());
+        assert!(err.contains("(il numero 2)") && err.contains("troppo grande"), "{err}");
+    }
+
+    #[test]
+    fn la_stessa_chiave_scritta_in_due_modi_e_un_doppione() {
+        let mut v = file();
+        v["documenti"][0] = json!({ "collection": "appunti", "id": "a", "data": 1, "hlc": HLC });
+        let text = serde_json::to_string(&v).unwrap().replacen(r#""id":"a""#, r#""id":"\u0061""#, 1);
+        assert!(text.contains(r#""id":"\u0061""#) && text.contains(r#""id":"a""#));
+        assert!(refused_bytes(text.as_bytes()).contains("compare due volte"));
+    }
+
+    #[test]
+    fn il_file_i_documenti_e_la_skill_sono_oggetti_non_elenchi() {
+        // Chi legge una struttura accetta di suo anche un elenco con i valori in ordine: qui no.
+        let unreadable = "Il backup non è leggibile: ha campi mancanti, in più o del tipo sbagliato";
+        let whole = format!(r#"["personal-backup",1,{{"id":"note","versione":"1","provenienza":null}},"2026-11-27T18:42:10+01:00","PC Linux",[]]"#);
+        assert_eq!(refused_bytes(whole.as_bytes()), "Questo file non è un backup di Personal");
+        let mut v = file();
+        v["skill"] = json!(["note", "1.0.1", null]);
+        assert_eq!(refused(&v), unreadable);
+        v = file();
+        v["documenti"][1] = json!(["appunti", "a", { "testo": "ciao" }, HLC]);
+        assert_eq!(refused(&v), unreadable);
+    }
+
+    #[test]
+    fn un_file_con_troppi_documenti_e_rifiutato_prima_di_guardarli() {
+        // Milioni di documenti minuscoli stanno in 50 MiB: solo tenerne l'elenco peserebbe
+        // centinaia di MB. Un file esportato dall'app non può averne così tanti.
+        let with = |n: usize| serde_json::to_string(&file()).unwrap().replace(r#""documenti":["#, &format!(r#""documenti":[{}"#, "{},".repeat(n)));
+        let err = refused_bytes(with(MAX_DOCS - 1).as_bytes());
+        assert_eq!(err, format!("Il backup contiene troppi documenti: al massimo {MAX_DOCS}"));
+        // Uno in meno: si arriva a guardarli (e il primo, vuoto, non è un documento).
+        assert!(refused_bytes(with(MAX_DOCS - 2).as_bytes()).starts_with("Il backup non è leggibile"));
+    }
+
+    #[test]
+    fn un_documento_con_la_chiave_interna_di_serde_json_e_rifiutato() {
+        // Con `raw_value`, un oggetto con questa sola chiave verrebbe sostituito dal JSON
+        // scritto nel suo valore: un secondo documento nascosto nel primo.
+        let mut v = file();
+        v["documenti"][1]["data"] = json!({ "dentro": { "$serde_json::private::RawValue": "[1, 2]" } });
+        let err = refused(&v);
+        assert!(err.contains("(il numero 2)") && err.contains("riservata"), "{err}");
+    }
+
+    #[test]
+    fn un_file_con_il_bom_si_accetta() {
+        // Il Blocco note di Windows lo mette in testa ai file che salva.
+        let plain = serde_json::to_vec(&file()).unwrap();
+        let with_bom = [&b"\xEF\xBB\xBF"[..], &plain].concat();
+        assert_eq!(docs(&Backup::parse(&with_bom, "note", MAX).unwrap()).len(), 2);
+        // Uno solo, e solo in testa.
+        assert_eq!(refused_bytes(&[&b"\xEF\xBB\xBF"[..], &with_bom].concat()), "Questo file non è un backup di Personal");
+        assert_eq!(refused_bytes(&[&plain[..1], &b"\xEF\xBB\xBF"[..], &plain[1..]].concat()), "Questo file non è un backup di Personal");
+        // Ciò che scrive l'app resta senza.
+        let written = Backup::new("note", "1.0.1", None, "2026-11-27T18:42:10+01:00", "PC Linux", vec![]).to_bytes(MAX).unwrap();
+        assert!(written.starts_with(b"{"));
+    }
+
+    #[test]
+    fn un_file_troncato_e_rifiutato_in_qualunque_punto() {
+        // Dove la scrittura non è in un colpo solo (Android), se si interrompe resta un
+        // pezzo del file: non deve mai entrare a metà.
+        let all = vec![doc("_impostazioni", "main", json!({ "soglia": 3 })), doc("appunti", "a", json!({ "testo": "ciao" })), doc("appunti", "b", json!([1, 2]))];
+        for bytes in [
+            Backup::new("note", "1.0.1", Some("un_utente/skills"), "2026-11-27T18:42:10+01:00", "PC Linux", all).to_bytes(MAX).unwrap(),
+            serde_json::to_vec(&file()).unwrap(),
+        ] {
+            Backup::parse(&bytes, "note", MAX).unwrap();
+            for cut in 0..bytes.len() {
+                assert!(Backup::parse(&bytes[..cut], "note", MAX).is_err(), "tagliato a {cut} byte su {}", bytes.len());
+            }
+        }
     }
 
     #[test]
@@ -502,6 +877,69 @@ mod tests {
         assert_eq!(read_capped(dir.path(), 10).unwrap_err().to_string(), "Quello scelto non è un file");
         #[cfg(unix)]
         assert_eq!(read_capped(Path::new("/dev/zero"), 10).unwrap_err().to_string(), "Quello scelto non è un file");
+    }
+
+    #[test]
+    fn anche_un_file_gia_aperto_si_legge_con_il_tetto_e_deve_essere_un_file() {
+        // Su Android il sistema consegna un file già aperto, non un percorso.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dati.json");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let open = || std::fs::File::open(&path).unwrap();
+        assert_eq!(read_open_capped(open(), 10).unwrap(), b"0123456789");
+        assert!(read_open_capped(open(), 9).unwrap_err().to_string().starts_with("Il file è troppo grande"));
+        assert_eq!(read_open_capped(std::fs::File::open(dir.path()).unwrap(), 10).unwrap_err().to_string(), "Quello scelto non è un file");
+        #[cfg(unix)]
+        assert_eq!(read_open_capped(std::fs::File::open("/dev/zero").unwrap(), 10).unwrap_err().to_string(), "Quello scelto non è un file");
+    }
+
+    #[test]
+    fn su_un_file_gia_aperto_si_scrive_tutto_in_una_volta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dati.json");
+        std::fs::write(&path, b"il backup di ieri, piu lungo").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        write_open(file, b"oggi").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"oggi");
+    }
+
+    #[test]
+    fn la_scrittura_su_un_file_aperto_toglie_cio_che_c_era_dopo() {
+        // Chi apre il file dovrebbe averlo già svuotato, ma su Android lo fa il fornitore
+        // dei file, e non tutti lo fanno: senza, resterebbe «backup nuovo + coda del vecchio».
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dati.json");
+        std::fs::write(&path, b"il backup di ieri, piu lungo").unwrap();
+        let not_truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        write_open(not_truncated, b"oggi").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"oggi");
+    }
+
+    #[test]
+    fn se_la_scrittura_su_un_file_aperto_fallisce_si_dice_di_non_usarlo() {
+        // Qui non c'è un file provvisorio da scambiare: ciò che resta può essere un pezzo.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dati.json");
+        std::fs::write(&path, b"").unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+        let err = write_open(read_only, b"oggi").unwrap_err().to_string();
+        assert!(err.contains("potrebbe essere incompleto") && err.contains("non usarlo"), "{err}");
+        // Disco pieno a metà scrittura.
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let err = write_open(full, &[b'x'; 100_000]).unwrap_err().to_string();
+            assert!(err.contains("potrebbe essere incompleto"), "{err}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dove_il_file_aperto_non_e_un_file_vero_basta_che_la_scrittura_riesca() {
+        // Alcuni fornitori di file di Android consegnano un canale, non un file: lì non si
+        // può né accorciare né chiedere di scrivere su disco, e non è un errore.
+        let device = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+        write_open(device, b"oggi").unwrap();
     }
 
     #[test]

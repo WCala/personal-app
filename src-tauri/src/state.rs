@@ -1,3 +1,4 @@
+use crate::files::PendingImport;
 use crate::limiter::OpenLimiter;
 use crate::session::Session;
 use personal_core::catalog::Merged;
@@ -60,6 +61,9 @@ pub struct AppState {
     pub settings_lock: Mutex<()>,
     /// Una sola finestra di scelta del file alla volta (`files.rs`).
     pub dialog_lock: Mutex<()>,
+    /// L'importazione in attesa della conferma dell'utente, quando il backup viene da un
+    /// altro repository: solo in memoria, e solo finché la pagina che l'ha chiesta c'è.
+    pub imports: PendingImport<tauri_plugin_dialog::FilePath>,
     pub view: Mutex<Option<Arc<CatalogView>>>,
     registries: Mutex<HashMap<String, Arc<Registry>>>,
 }
@@ -79,9 +83,17 @@ impl AppState {
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
             settings_lock: Mutex::new(()),
             dialog_lock: Mutex::new(()),
+            imports: PendingImport::default(),
             view: Mutex::new(None),
             registries: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// La pagina principale sta ricaricando: la prossima potrà chiedere una chiave nuova, e
+    /// ciò che la pagina di prima aveva lasciato in sospeso non vale più.
+    pub fn page_reloaded(&self) {
+        self.session.reset();
+        self.imports.clear();
     }
 
     pub fn env_registries() -> Option<Vec<String>> {
@@ -143,6 +155,22 @@ mod tests {
             assert_eq!(state.store.get("local", "installed", "note").unwrap().unwrap().data["version"], "1.0.0");
             assert!(state.store.list(NS_APP, "installed", None, None).unwrap().is_empty());
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quando_la_pagina_si_ricarica_chiave_e_biglietto_non_valgono_piu() {
+        use personal_core::store::ImportMode;
+        let dir = std::env::temp_dir().join(format!("personal-prova-{}", uuid::Uuid::new_v4().simple()));
+        let state = AppState::open(&dir).unwrap();
+        let token = state.session.claim().unwrap();
+        let now = std::time::Instant::now();
+        let file = tauri_plugin_dialog::FilePath::Path("/tmp/note.personal.json".into());
+        let ticket = state.imports.issue("note", ImportMode::Merge, file, now);
+
+        state.page_reloaded();
+        assert!(state.session.check(&token).is_err());
+        assert!(state.imports.redeem(&ticket, "note", ImportMode::Merge, now).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

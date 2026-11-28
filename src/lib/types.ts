@@ -99,12 +99,22 @@ export type AvatarConfig = {
 
 export type StoreChange = { ns: string; collection: string; id: string };
 
-/** Un'esportazione riuscita: il nome del file scelto e quanti documenti contiene. */
-export type ExportOutcome = { file: string; documents: number };
+/** Un'esportazione riuscita: il nome del file scelto (su Android non si conosce) e quanti documenti contiene. */
+export type ExportOutcome = { file: string | null; documents: number };
 /** `merge` unisce (resta la versione più recente); `restore` fa vincere il file su tutto. */
 export type ImportMode = "merge" | "restore";
-/** Documenti scritti, lasciati perché più vecchi di quelli presenti, lasciati perché uguali. */
-export type ImportOutcome = { imported: number; older: number; same: number };
+/**
+ * Documenti scritti; lasciati perché più vecchi di quelli presenti; lasciati perché uguali;
+ * lasciati perché qui sono stati cancellati dopo il backup.
+ */
+export type ImportOutcome = { imported: number; older: number; same: number; deleted: number };
+/**
+ * Il backup viene da un repository diverso da quello della skill installata (`null`: una
+ * cartella di questo dispositivo). Non è entrato nulla: per importarlo lo stesso si richiama
+ * `importSkill` con `ticket`, che il backend accetta una volta sola e per pochi minuti.
+ */
+export type OriginConfirm = { ticket: string; fileOrigin: string; skillOrigin: string | null };
+export type ImportResult = ImportOutcome | { confirm: OriginConfirm };
 
 export interface Backend {
   info(): Promise<AppInfo>;
@@ -118,7 +128,7 @@ export interface Backend {
   uninstall(id: string, deleteData: boolean): Promise<void>;
   /** Il file lo sceglie l'utente nella finestra del sistema. `null` se annulla. */
   exportSkill(id: string): Promise<ExportOutcome | null>;
-  importSkill(id: string, mode: ImportMode): Promise<ImportOutcome | null>;
+  importSkill(id: string, mode: ImportMode, originTicket?: string): Promise<ImportResult | null>;
   skillCall(skillId: string, method: string, params: unknown): Promise<unknown>;
   skillUrl(skill: Installed, info: AppInfo): string;
   openExternal(url: string): Promise<void>;
