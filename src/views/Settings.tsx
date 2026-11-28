@@ -4,6 +4,7 @@ import { ACCENTS } from "../lib/color";
 import { COUNTRIES, countryInUse, countryName } from "../lib/countries";
 import type { AppInfo, Backend, Installed, Settings as SettingsData, SourceStatus } from "../lib/types";
 import SkillSettings from "./SkillSettings";
+import { useBack } from "../lib/useBack";
 
 type Props = {
   settings: SettingsData;
@@ -22,6 +23,8 @@ export default function Settings({ settings, info, backend, installed, onChange 
   // La skill di cui si stanno guardando le impostazioni, se una è aperta.
   const [openSkill, setOpenSkill] = useState<string | null>(null);
   const [countryError, setCountryError] = useState("");
+  // Dalle impostazioni di una skill «Indietro» di Android riporta alle Impostazioni.
+  useBack(openSkill !== null, () => setOpenSkill(null));
   // Tornando dalle impostazioni di una skill il fuoco riprende dal suo bottone.
   const lastSkill = useRef<string | null>(null);
   useEffect(() => {

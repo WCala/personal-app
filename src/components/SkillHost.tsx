@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { exportMessage, importMessage, originWarning } from "../lib/backup";
 import { attachBridge, type BridgeHandle } from "../lib/bridge";
 import type { AppInfo, Backend, ImportMode, Installed, OriginConfirm } from "../lib/types";
+import { useBack } from "../lib/useBack";
 import ActionsMenu from "./ActionsMenu";
 import Confirm from "./Confirm";
 import Icon from "./Icon";
@@ -21,6 +22,8 @@ type Props = {
 export default function SkillHost({ skill, info, backend, accent, onBack, onDownload, onUninstall }: Props) {
   const frame = useRef<HTMLIFrameElement>(null);
   const bridge = useRef<BridgeHandle | null>(null);
+  // «Indietro» di Android chiude la skill, come la freccia nella barra.
+  useBack(true, onBack);
   // La finestra dell'app aperta, se ce n'è una: una richiesta della skill aspetta che si chiuda.
   const [dialog, setDialog] = useState<"uninstall" | "export" | "import" | null>(null);
   const [deleteData, setDeleteData] = useState(false);
