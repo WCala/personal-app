@@ -25,7 +25,8 @@ impl Notices {
                 match arrivato {
                     Ok((ns, collection, id)) => coalescer.push(&ns, &collection, id.as_deref(), Instant::now()),
                     Err(RecvTimeoutError::Timeout) => {}
-                    // L'app si sta chiudendo.
+                    // Solo per sicurezza: lo stato dell'app tiene il canale aperto finché il
+                    // processo vive, e alla chiusura il thread finisce con lui.
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
                 for n in coalescer.take_due(Instant::now()) {

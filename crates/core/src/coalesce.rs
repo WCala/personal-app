@@ -189,8 +189,10 @@ mod tests {
         assert_eq!(c.next_due(), Some(t1 + WINDOW));
     }
 
+    // Nel thread `take_due` gira a ogni cambiamento e a ogni scadenza: le raccolte ferme da
+    // MIN_GAP si dimenticano al giro dopo. Restano al massimo quelle avvisate negli ultimi 50 ms.
     #[test]
-    fn le_raccolte_ferme_non_restano_in_memoria() {
+    fn le_raccolte_ferme_si_dimenticano_al_giro_dopo() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         for i in 0..1000u32 {

@@ -12,7 +12,7 @@
  * serve solo a questo: non dice chi è la skill e non decide nessun permesso.
  */
 
-/** Il numero massimo di chiamate in corso per skill, scelto con delle misure. */
+/** Il numero massimo di chiamate in corso per skill. Provvisorio: si sceglie con le misure nell'emulatore. */
 export const MAX_IN_FLIGHT = 128;
 
 export const tooMany = (max: number) =>
