@@ -15,7 +15,7 @@ e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
 - Profilo (mascotte modificabile) e Impostazioni (colore, paese, repository).
 - Paese dell'utente, ricavato dalla lingua del dispositivo o scelto nelle Impostazioni: le skill lo leggono senza chiedere permessi.
 - Impostazioni delle skill: ogni skill dichiara le sue nel manifest, e l'app le mostra e le custodisce.
-- Backup dei dati di una skill: dal suo menu «Altre azioni» li esporti in un file e li reimporti, unendoli a quelli presenti o ripristinandoli.
+- Backup dei dati di una skill: dal suo menu «Altre azioni» li esporti in un file e li reimporti, unendoli a quelli presenti o ripristinandoli. Se il file viene da un repository diverso da quello della skill installata, l'app chiede prima di importarlo.
 - Archivio già pronto per la sincronizzazione tra dispositivi; le skill installate sono di ogni dispositivo.
 
 ## Avvio
@@ -55,17 +55,24 @@ Altri comandi:
 
 ### Android
 
-Servono Android Studio (SDK e NDK), `JAVA_HOME` e `ANDROID_HOME` impostati, e i target Rust:
+Servono l'SDK Android con l'NDK (li installa Android Studio, oppure `sdkmanager` degli
+strumenti a riga di comando: piattaforma e build-tools 37, NDK, platform-tools), un JDK,
+le variabili `ANDROID_HOME`, `NDK_HOME` e `JAVA_HOME`, e i target Rust:
 
 ```bash
 rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-npm run tauri android init     # una volta sola: crea src-tauri/gen/android
-npm run tauri android dev      # sul telefono collegato o sull'emulatore
-npm run tauri android build    # crea l'APK
+npm run tauri android dev                # sul telefono collegato o sull'emulatore
+npm run tauri android build -- --debug --apk --target x86_64   # un APK di prova per l'emulatore
+npm run tauri android build -- --apk     # l'APK per tutte le architetture, non firmato
 ```
 
-La build Android non è ancora stata provata: il codice è scritto per compilare anche
-lì (nessuna dipendenza da librerie di sistema), ma va verificato su un dispositivo.
+Il progetto Android è in `src-tauri/gen/android` (lo ha creato `tauri android init`: non
+serve rilanciarlo). L'APK di `--apk` non è firmato: un telefono non lo installa finché non
+lo si firma con una chiave propria, che non sta in questo repository.
+
+Su Android l'app è stata provata **solo in un emulatore** (Android 17), mai su un telefono
+vero né su versioni precedenti di Android: funzionano il catalogo, l'installazione e
+l'uso delle skill, le Impostazioni, il Profilo e il backup dei dati.
 
 ## Com'è fatto
 
@@ -108,8 +115,9 @@ Le skill sono codice scaricato, quindi l'app non si fida:
 3. **Permessi dal manifest approvato.** All'installazione l'app salva il manifest del catalogo;
    i controlli si fanno su quello, non su ciò che la skill dichiara mentre gira.
 4. **Chiave di sessione.** Ogni comando del backend chiede una chiave consegnata una sola volta
-   alla pagina principale. Su Linux e Android il motore web non distingue le richieste di un
-   riquadro da quelle della pagina, e questa chiave è ciò che tiene comunque fuori le skill.
+   alla pagina principale. Il motore web non sempre distingue le richieste di un riquadro da
+   quelle della pagina (su Linux e sui sistemi Android meno recenti non lo fa), e questa
+   chiave è ciò che tiene comunque fuori le skill.
 5. **File verificati.** Ogni file scaricato deve corrispondere per dimensione e sha256 a
    `index.json`; altrimenti l'installazione si annulla e resta la versione precedente.
 6. **Impostazioni disegnate dall'app.** Una skill dichiara le sue impostazioni nel manifest;
