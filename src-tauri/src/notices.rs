@@ -1,0 +1,43 @@
+//! Il thread che manda all'interfaccia gli avvisi `store-changed`, raggruppati per
+//! raccolta (`personal_core::coalesce`): chi scrive mette il cambiamento in un canale, e
+//! l'avviso parte alla scadenza della sua finestra.
+
+use personal_core::coalesce::Coalescer;
+use serde_json::json;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::Instant;
+use tauri::{AppHandle, Emitter};
+
+type Change = (String, String, Option<String>);
+
+pub struct Notices(Sender<Change>);
+
+impl Notices {
+    pub fn start(app: AppHandle) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<Change>();
+        std::thread::Builder::new().name("avvisi".into()).spawn(move || {
+            let mut coalescer = Coalescer::default();
+            loop {
+                let arrivato = match coalescer.next_due() {
+                    Some(due) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match arrivato {
+                    Ok((ns, collection, id)) => coalescer.push(&ns, &collection, id.as_deref(), Instant::now()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    // L'app si sta chiudendo.
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                for n in coalescer.take_due(Instant::now()) {
+                    let _ = app.emit("store-changed", json!({ "ns": n.ns, "collection": n.collection, "id": n.id }));
+                }
+            }
+        })?;
+        Ok(Self(tx))
+    }
+
+    /// Un cambiamento in una raccolta: `id` è il documento, `None` se ne sono cambiati più d'uno.
+    pub fn changed(&self, ns: &str, collection: &str, id: Option<&str>) {
+        let _ = self.0.send((ns.to_string(), collection.to_string(), id.map(str::to_string)));
+    }
+}
