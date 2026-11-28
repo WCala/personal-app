@@ -81,10 +81,22 @@ export default function Devices({ backend, dev, onBack }: Props) {
   const [removing, setRemoving] = useState<Device | null>(null);
   const [paste, setPaste] = useState("");
   const title = useRef<HTMLHeadingElement>(null);
+  // Le richieste a cui l'utente ha già risposto: restano nello stato finché l'abbinamento non
+  // finisce, e non devono ricomparire.
+  const answered = useRef(new Set<number>());
 
   const refresh = useCallback(async () => {
     try {
-      setStatus(await backend.syncCall<SyncStatus>("sync_status"));
+      const s = await backend.syncCall<SyncStatus>("sync_status");
+      setStatus(s);
+      // Una richiesta arrivata mentre la pagina era chiusa si mostra ora.
+      if (s.disponibile && s.richiesta !== null && !answered.current.has(s.richiesta)) {
+        const id = s.richiesta;
+        setRequest((cur) => {
+          if (cur?.id !== id) backend.syncCall<PairRequest>("sync_pair_request", { id }).then(setRequest, () => {});
+          return cur;
+        });
+      }
     } catch (e) {
       setError(syncMessage(e));
     }
@@ -94,7 +106,7 @@ export default function Devices({ backend, dev, onBack }: Props) {
     title.current?.focus();
     refresh();
     return backend.onSyncEvent(async (name, id) => {
-      if (name === "sync-pair-request" && id !== null) {
+      if (name === "sync-pair-request" && id !== null && !answered.current.has(id)) {
         try {
           setRequest(await backend.syncCall<PairRequest>("sync_pair_request", { id }));
         } catch (e) {
@@ -129,6 +141,7 @@ export default function Devices({ backend, dev, onBack }: Props) {
   });
   const answer = (si: boolean) => {
     const r = request!;
+    answered.current.add(r.id);
     setRequest(null);
     if (si) setOffer(null);
     act(() => backend.syncCall("sync_pair_answer", { id: r.id, impronta: r.impronta, si }));
@@ -272,6 +285,7 @@ export default function Devices({ backend, dev, onBack }: Props) {
                 {when(e.quando)}: {LOG[e.tipo] ?? e.tipo}
                 {e.dispositivo ? `, ${names[e.dispositivo] ?? e.dispositivo}` : ""}
                 {e.skill ? `, ${e.skill}` : ""}
+                {e.via ? ` (da ${names[e.via] ?? e.via})` : ""}
                 {e.volte > 1 ? ` (${e.volte} volte)` : ""}
               </li>
             ))}

@@ -38,8 +38,8 @@ const SYNC_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
-    let release = std::env::var("PROFILE").as_deref() == Ok("release");
-    println!("cargo:rerun-if-env-changed=PROFILE");
+    // La stessa condizione del codice (`cfg(debug_assertions)`), non il nome del profilo.
+    let release = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();
     let commands: &'static [&'static str] = if release {
         COMMANDS
     } else {

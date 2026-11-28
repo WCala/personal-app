@@ -46,6 +46,8 @@ pub enum DeviceState {
 
 enum Poke {
     Now,
+    /// Solo con quel dispositivo.
+    One(String),
     Changed,
     Net,
 }
@@ -79,6 +81,8 @@ pub struct Hub {
     app: AppHandle,
     st: Mutex<HubState>,
     poke: mpsc::UnboundedSender<Poke>,
+    /// Le skill aperte in questo avvio, con il giorno.
+    opened: Mutex<HashMap<String, String>>,
 }
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
@@ -98,7 +102,25 @@ pub fn local_change(ns: &str) {
 pub fn installed(id: &str) {
     if let Some(h) = HUB.get() {
         let _ = h.eng.skill_installed(id);
+        h.refresh_device();
         let _ = h.poke.send(Poke::Now);
+    }
+}
+
+/// Dopo una disinstallazione: `app/devices` non la elenca più.
+pub fn uninstalled() {
+    if let Some(h) = HUB.get() {
+        h.refresh_device();
+    }
+}
+
+/// Una skill sta lavorando: in `app/devices` il giorno dell'ultima apertura (non l'ora).
+pub fn opened(id: &str) {
+    let Some(h) = HUB.get() else { return };
+    let today = personal_core::backup::local_time(now_ms() / 1000, 0).map(|(t, _)| t[..10].to_string()).unwrap_or_default();
+    let changed = h.opened.lock().unwrap().insert(id.to_string(), today.clone()).as_deref() != Some(today.as_str());
+    if changed {
+        h.refresh_device();
     }
 }
 
@@ -144,13 +166,13 @@ pub fn start(app: &AppHandle, data_dir: &std::path::Path) -> Result<()> {
         .map_err(err)?
         .on_change(move |ns, coll| notify_app.state::<crate::notices::Notices>().changed_by_sync(ns, coll));
     let (tx, rx) = mpsc::unbounded_channel();
-    let hub = Arc::new(Hub { eng: Arc::new(eng), app: app.clone(), st: Mutex::new(HubState::default()), poke: tx });
+    let hub = Arc::new(Hub { eng: Arc::new(eng), app: app.clone(), st: Mutex::new(HubState::default()), poke: tx, opened: Mutex::new(HashMap::new()) });
     for p in hub.eng.peers().map_err(err)? {
         let s = if p.revoked { DeviceState::Rimosso } else { p.last_sync.map_or(DeviceState::Mai, |q| DeviceState::Sincronizzato { quando: q }) };
         hub.st.lock().unwrap().devices.insert(p.device_id, s);
     }
     let _ = HUB.set(hub.clone());
-    let _ = hub.eng.write_device(crate::commands::platform(), &[]);
+    hub.refresh_device();
     tauri::async_runtime::spawn(run(hub, rx));
     Ok(())
 }
@@ -164,6 +186,22 @@ fn current_network() -> Option<Network> {
 }
 
 impl Hub {
+    /// Riscrive `app/devices` di questo dispositivo (solo se cambia): le skill installate, e il
+    /// giorno dell'ultima apertura, tenuto anche tra un avvio e l'altro.
+    fn refresh_device(&self) {
+        let mut opened: HashMap<String, String> = HashMap::new();
+        if let Ok(Some(doc)) = self.eng.store().get(NS_APP, "devices", self.eng.store().device_id()) {
+            for s in doc.data.get("skills").and_then(Value::as_array).into_iter().flatten() {
+                if let (Some(id), Some(day)) = (s.get("id").and_then(Value::as_str), s.get("aperta").and_then(Value::as_str)) {
+                    opened.insert(id.to_string(), day.to_string());
+                }
+            }
+        }
+        opened.extend(self.opened.lock().unwrap().clone());
+        let list: Vec<(String, String)> = opened.into_iter().collect();
+        let _ = self.eng.write_device(crate::commands::platform(), &list);
+    }
+
     fn emit(&self) {
         let _ = self.app.emit("sync-status", ());
     }
@@ -237,9 +275,9 @@ impl Hub {
     }
 
     /// Trova l'indirizzo di un abbinato: l'ultimo noto, poi la ricerca sulla sottorete.
-    async fn reach(&self, peer: &Peer, net: &Network, port: u16) -> Option<tokio::net::TcpStream> {
+    async fn reach(&self, peer: &Peer, net: &Network, port: u16, skip_last: bool) -> Option<tokio::net::TcpStream> {
         let last: Option<SocketAddrV4> = peer.addr.as_deref().and_then(|a| a.parse().ok()).filter(|a: &SocketAddrV4| net.contains(*a.ip()) || a.ip().is_loopback());
-        if let Some(a) = last {
+        if let Some(a) = last.filter(|_| !skip_last) {
             if let Ok(s) = net::connect(a, CONNECT).await {
                 return Some(s);
             }
@@ -277,16 +315,26 @@ impl Hub {
                 continue;
             }
             self.set_device(&peer.device_id, DeviceState::InCorso);
-            let state = match self.reach(&peer, &net, port).await {
-                None => DeviceState::NonRaggiungibile,
-                Some(stream) => match self.eng.sync_with(stream, &peer.device_id).await {
+            let mut state = DeviceState::NonRaggiungibile;
+            // Se all'ultimo indirizzo noto risponde qualcun altro (l'indirizzo è passato a
+            // un'altra macchina), si rifà la ricerca.
+            for skip_last in [false, true] {
+                let Some(stream) = self.reach(&peer, &net, port, skip_last).await else { break };
+                match self.eng.sync_with(stream, &peer.device_id).await {
                     Ok(r) => {
                         again |= r.rerun;
-                        DeviceState::Sincronizzato { quando: now_ms() as i64 }
+                        state = DeviceState::Sincronizzato { quando: now_ms() as i64 };
+                        break;
                     }
-                    Err(e) => state_of(&e),
-                },
-            };
+                    Err(e @ (SyncError::Disconnected | SyncError::Timeout | SyncError::Protocol(_) | SyncError::Identity)) if !skip_last && !net.ip.is_loopback() => {
+                        state = state_of(&e);
+                    }
+                    Err(e) => {
+                        state = state_of(&e);
+                        break;
+                    }
+                }
+            }
             self.set_device(&peer.device_id, state);
         }
         again
@@ -305,8 +353,14 @@ impl Hub {
                 };
                 let _ = self.app.emit("sync-pair-request", json!({ "id": id }));
             }
-            NetEvent::PairDone(result) => {
-                self.st.lock().unwrap().ask = None;
+            NetEvent::PairDone { fingerprint, result } => {
+                {
+                    // Solo la richiesta di cui si tratta: una nuova, arrivata nel frattempo, resta.
+                    let mut st = self.st.lock().unwrap();
+                    if st.ask.as_ref().is_some_and(|a| a.fingerprint == fingerprint) {
+                        st.ask = None;
+                    }
+                }
                 if let Ok(Some(p)) = result {
                     let cidr = self.st.lock().unwrap().network.as_ref().map(Network::cidr);
                     let _ = self.eng.set_peer_network(&p.device_id, cidr.as_deref(), None);
@@ -340,11 +394,20 @@ fn state_of(e: &SyncError) -> DeviceState {
 
 async fn run(hub: Arc<Hub>, mut pokes: mpsc::UnboundedReceiver<Poke>) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    // Gli eventi della rete (richieste di abbinamento, sessioni in entrata) non aspettano la
+    // fine di una sincronizzazione in uscita.
+    let events_hub = hub.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            events_hub.on_event(ev);
+        }
+    });
     hub.check_network(&ev_tx).await;
     let mut next_sync = Instant::now();
     let mut first_change: Option<Instant> = None;
     let mut last_change = Instant::now();
     let mut net_tick = tokio::time::interval(NET_CHECK);
+    net_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let due = match first_change {
             Some(first) => (last_change + QUIET).min(first + MAX_WAIT).min(next_sync),
@@ -358,13 +421,17 @@ async fn run(hub: Arc<Hub>, mut pokes: mpsc::UnboundedReceiver<Poke>) {
             }
             Some(p) = pokes.recv() => match p {
                 Poke::Now => next_sync = Instant::now(),
+                Poke::One(id) => {
+                    if hub.sync_all(Some(&id)).await {
+                        next_sync = next_sync.min(Instant::now() + Duration::from_secs(2));
+                    }
+                }
                 Poke::Changed => {
                     last_change = Instant::now();
                     first_change.get_or_insert(last_change);
                 }
                 Poke::Net => hub.check_network(&ev_tx).await,
             },
-            Some(ev) = ev_rx.recv() => hub.on_event(ev),
             _ = net_tick.tick() => hub.check_network(&ev_tx).await,
         }
     }
@@ -377,7 +444,12 @@ fn hub() -> Result<Arc<Hub>> {
 // ---- Comandi ---------------------------------------------------------------------------
 
 fn device_json(p: &Peer, st: Option<&DeviceState>, store: &Store) -> Value {
-    let platform = store.get(NS_APP, "devices", &p.device_id).ok().flatten().and_then(|d| d.data.get("platform").and_then(Value::as_str).map(String::from));
+    // Scritta dall'altro: solo i valori conosciuti.
+    let platform = store
+        .get(NS_APP, "devices", &p.device_id)
+        .ok()
+        .flatten()
+        .and_then(|d| d.data.get("platform").and_then(Value::as_str).filter(|x| matches!(*x, "linux" | "windows" | "android")).map(String::from));
     let stato = if p.revoked { DeviceState::Rimosso } else { st.cloned().unwrap_or(DeviceState::Mai) };
     json!({ "id": p.device_id, "nome": p.name, "piattaforma": platform, "stato": stato })
 }
@@ -389,7 +461,7 @@ pub fn sync_status(state: State<'_, AppState>, token: String) -> Result<Value> {
     let peers = h.eng.peers().map_err(err)?;
     let st = h.st.lock().unwrap();
     let devices: Vec<Value> = peers.iter().filter(|p| !p.revoked).map(|p| device_json(p, st.devices.get(&p.device_id), &state.store)).collect();
-    let log: Vec<Value> = h.eng.log().map_err(err)?.into_iter().map(|e| json!({ "quando": e.quando, "tipo": e.tipo, "dispositivo": e.dispositivo, "skill": e.skill, "volte": e.volte })).collect();
+    let log: Vec<Value> = h.eng.log().map_err(err)?.into_iter().map(|e| json!({ "quando": e.quando, "tipo": e.tipo, "dispositivo": e.dispositivo, "skill": e.skill, "volte": e.volte, "via": e.via })).collect();
     Ok(json!({
         "disponibile": true,
         "ascolto": st.listening.map(|(ip, port)| json!({ "indirizzo": ip.to_string(), "porta": port })),
@@ -405,6 +477,9 @@ pub fn sync_status(state: State<'_, AppState>, token: String) -> Result<Value> {
 pub async fn sync_pair_start(state: State<'_, AppState>, token: String) -> Result<Value> {
     state.session.check(&token)?;
     let h = hub()?;
+    if h.eng.peers().map_err(err)?.iter().filter(|p| !p.revoked).count() >= 8 {
+        return Err(err(SyncError::TooManyPeers));
+    }
     let net = current_network().ok_or_else(|| Error::invalid("non_raggiungibile: nessuna rete"))?;
     // Il codice prima, perché con un abbinamento in corso si ascolta anche su una rete nuova;
     // la porta la sa chi ascolta.
@@ -415,9 +490,9 @@ pub async fn sync_pair_start(state: State<'_, AppState>, token: String) -> Resul
         if let Some((_, p)) = h.st.lock().unwrap().listening {
             if p != port {
                 // La porta è cambiata: un codice nuovo con quella vera.
-                return finish_code(&h, h.eng.pair_offer(&[net.ip], p).map_err(err)?);
+                return finish_code(h.eng.pair_offer(&[net.ip], p).map_err(err)?);
             }
-            return finish_code(&h, code);
+            return finish_code(code);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -425,10 +500,9 @@ pub async fn sync_pair_start(state: State<'_, AppState>, token: String) -> Resul
     Err(Error::invalid("non_raggiungibile: non riesco ad ascoltare su questa rete"))
 }
 
-fn finish_code(h: &Hub, code: String) -> Result<Value> {
+fn finish_code(code: String) -> Result<Value> {
     let qr = qrcode::QrCode::new(code.as_bytes()).map_err(|_| Error::invalid("protocollo: QR"))?;
     let moduli: String = qr.to_colors().iter().map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' }).collect();
-    let _ = h;
     Ok(json!({ "codice": code, "qr": { "lato": qr.width(), "moduli": moduli }, "scade": 120 }))
 }
 
@@ -437,6 +511,7 @@ pub fn sync_pair_cancel(state: State<'_, AppState>, token: String) -> Result<()>
     state.session.check(&token)?;
     let h = hub()?;
     h.eng.cancel_pair();
+    h.st.lock().unwrap().join = None;
     let ask = h.st.lock().unwrap().ask.take();
     if let Some(mut a) = ask {
         if let Some(r) = a.reply.take() {
@@ -514,10 +589,15 @@ pub async fn sync_pair_join(state: State<'_, AppState>, token: String, codice: S
 pub fn sync_now(state: State<'_, AppState>, token: String, id: Option<String>) -> Result<()> {
     state.session.check(&token)?;
     let h = hub()?;
-    if let Some(id) = id.as_deref() {
-        h.eng.peers().map_err(err)?.iter().find(|p| p.device_id == id && !p.revoked).ok_or_else(|| Error::invalid("non_trovato: dispositivo"))?;
+    match id {
+        Some(id) => {
+            h.eng.peers().map_err(err)?.iter().find(|p| p.device_id == id && !p.revoked).ok_or_else(|| Error::invalid("non_trovato: dispositivo"))?;
+            let _ = h.poke.send(Poke::One(id));
+        }
+        None => {
+            let _ = h.poke.send(Poke::Now);
+        }
     }
-    let _ = h.poke.send(Poke::Now);
     Ok(())
 }
 
@@ -584,7 +664,7 @@ pub fn sync_elsewhere(state: State<'_, AppState>, token: String) -> Result<Vec<V
         for s in doc.data.get("skills").and_then(Value::as_array).into_iter().flatten().take(200) {
             let id = s.get("id").and_then(Value::as_str).filter(|i| personal_core::manifest::is_valid_id(i));
             let versione = s.get("versione").and_then(Value::as_str).filter(|v| core::is_version(v));
-            let repository = s.get("repository").and_then(Value::as_str).filter(|r| core::is_repository(r));
+            let repository = s.get("repository").and_then(Value::as_str).filter(|r| core::is_repository(r) && !local_or_ip(r));
             let (Some(id), Some(versione)) = (id, versione) else { continue };
             if mine.contains(id) || out.iter().any(|o| o["id"] == id) {
                 continue;
@@ -596,6 +676,17 @@ pub fn sync_elsewhere(state: State<'_, AppState>, token: String) -> Result<Vec<V
         }
     }
     Ok(out)
+}
+
+/// Un repository proposto da un altro dispositivo che punta a questa macchina o a un indirizzo
+/// IP (della rete locale o no): non si propone.
+fn local_or_ip(repo: &str) -> bool {
+    let Ok(url) = tauri::Url::parse(repo) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().is_ok()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
 }
 
 #[derive(Deserialize)]
@@ -619,4 +710,26 @@ pub fn sync_skill_set(state: State<'_, AppState>, token: String, skill: String, 
     let _ = h.poke.send(Poke::Now);
     h.emit();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_repository_che_punta_a_questa_macchina_o_a_un_ip_non_si_propone() {
+        for r in ["http://127.0.0.1:8000/", "https://192.168.1.5/skills/", "https://[::1]/x/", "http://localhost/", "https://nas.local/s/", "https://a.localhost/"] {
+            assert!(local_or_ip(r), "{r}");
+        }
+        for r in ["WCala/personal-skills", "https://esempio.it/skills/"] {
+            assert!(!local_or_ip(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn lo_stato_di_un_errore() {
+        assert_eq!(state_of(&SyncError::Removed), DeviceState::Rimosso);
+        assert_eq!(state_of(&SyncError::Clock { peer: "x".into(), minuti: 10, avanti: true }), DeviceState::Orologio { minuti: 10, avanti: true });
+        assert_eq!(state_of(&SyncError::Timeout), DeviceState::NonRaggiungibile);
+    }
 }

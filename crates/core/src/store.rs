@@ -203,7 +203,7 @@ fn once_done(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
 }
 
 /// Da chiamare prima di cancellare righe: mette da parte l'ultimo numero d'ordine.
-fn keep_seq(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn keep_seq(conn: &Connection) -> rusqlite::Result<()> {
     let last = last_seq(conn)?;
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('seq', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -546,7 +546,7 @@ impl Store {
             (NS_APP, "accent", old.get("accent")),
             (NS_APP, "country", old.get("country")),
             // Le versioni più vecchie salvavano un repository solo, in `registry`.
-            (NS_LOCAL, "registries", old.get("registries").or(old.get("registry")).map(|v| if v.is_string() { serde_json::json!([v]) } else { v.clone() }).as_ref()),
+            (NS_LOCAL, "registries", old.get("registries").filter(|v| !v.is_null()).or(old.get("registry")).map(|v| if v.is_string() { serde_json::json!([v]) } else { v.clone() }).as_ref()),
         ] {
             // Solo i valori che c'erano: chi migra non crea valori predefiniti. I documenti
             // nuovi tengono l'HLC di `main`, così l'ultimo dispositivo che migra non vince

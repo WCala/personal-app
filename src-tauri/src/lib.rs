@@ -51,8 +51,12 @@ pub fn run() {
             let dir = dev::options().data_dir.clone().unwrap_or(dir);
             app.manage(AppState::open(&dir)?);
             app.manage(notices::Notices::start(app.handle().clone())?);
+            // Un errore della sincronizzazione non ferma l'app: senza, le pagine dicono che
+            // non è avviata.
             #[cfg(all(target_os = "linux", debug_assertions))]
-            sync::start(app.handle(), &dir)?;
+            if let Err(e) = sync::start(app.handle(), &dir) {
+                eprintln!("sincronizzazione non avviata: {e}");
+            }
             // La versione del webview, da un altro thread: Tauri la chiede al thread
             // principale, che qui è occupato. Finché non è nota le skill restano chiuse.
             #[cfg(target_os = "android")]
@@ -161,8 +165,14 @@ mod tests {
     #[test]
     fn all_interfaccia_vanno_solo_gli_eventi_e_i_comandi_dell_app() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
-        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
-        assert_eq!(files, [dir.join("main.json")], "una capability nuova va discussa prima");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        // `dev.json`: solo la build di sviluppo (build.rs la esclude da quella di rilascio), e
+        // solo i comandi della sincronizzazione.
+        assert_eq!(files, [dir.join("dev.json"), dir.join("main.json")], "una capability nuova va discussa prima");
+        let dev: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("dev.json")).unwrap()).unwrap();
+        assert!(dev["permissions"].as_array().unwrap().iter().all(|p| p.as_str().is_some_and(|p| p.starts_with("allow-sync-"))));
+        assert!(include_str!("../build.rs").contains("capabilities_path_pattern(\"./capabilities/main.json\")"));
         for file in files {
             let capability: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             assert_eq!(capability["windows"], json!(["main"]));

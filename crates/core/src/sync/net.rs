@@ -145,18 +145,21 @@ pub async fn listen(ip: Ipv4Addr, preferred: Option<u16>) -> std::io::Result<(Tc
 /// indirizzo noto, risposte) e uno sull'indirizzo di broadcast della sottorete, che riceve
 /// le domande in broadcast. Tutti e due con SO_REUSEADDR e SO_BROADCAST prima del bind.
 pub fn udp_sockets(net: &Network, port: u16) -> std::io::Result<(UdpSocket, Option<UdpSocket>)> {
-    let unicast = udp(SocketAddrV4::new(net.ip, port))?;
+    let unicast = udp(SocketAddrV4::new(net.ip, port), false)?;
     let broadcast = match net.broadcast.filter(|b| *b != net.ip) {
-        Some(b) => Some(udp(SocketAddrV4::new(b, port))?),
+        Some(b) => Some(udp(SocketAddrV4::new(b, port), true)?),
         None => None,
     };
     Ok((unicast, broadcast))
 }
 
-fn udp(addr: SocketAddrV4) -> std::io::Result<UdpSocket> {
+/// SO_REUSEADDR solo sul socket del broadcast, che con quello unicast condivide la porta: in
+/// UDP non controlla l'utente, e un altro utente della macchina potrebbe prendersi le domande
+/// e le risposte rivolte all'indirizzo dell'interfaccia.
+fn udp(addr: SocketAddrV4, reuse: bool) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    s.set_reuse_address(true)?;
+    s.set_reuse_address(reuse)?;
     s.set_broadcast(true)?;
     s.set_nonblocking(true)?;
     s.bind(&SocketAddr::V4(addr).into())?;
@@ -168,7 +171,8 @@ pub enum NetEvent {
     /// Una richiesta di abbinamento: il sì o il no dell'utente va in `reply`.
     PairAsk { fingerprint: String, name: String, reply: oneshot::Sender<bool> },
     /// Com'è finito un abbinamento chiesto da qui (`Ok(None)`: l'utente ha detto no).
-    PairDone(Result<Option<Peer>, SyncError>),
+    /// `fingerprint`: di quale richiesta si tratta.
+    PairDone { fingerprint: String, result: Result<Option<Peer>, SyncError> },
     /// Una sessione in entrata, finita.
     Synced { from: Ipv4Addr, result: Result<super::SessionReport, SyncError> },
 }
@@ -177,7 +181,11 @@ pub enum NetEvent {
 /// si chiudono subito. L'handshake ha il tempo del motore (3 s nell'app).
 pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gate>, events: mpsc::UnboundedSender<NetEvent>) {
     loop {
-        let Ok((stream, from)) = listener.accept().await else { continue };
+        let Ok((stream, from)) = listener.accept().await else {
+            // Descrittori esauriti o simili: una pausa, invece di girare a vuoto.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
         let Some(permit) = gate.enter(from.ip()) else {
             drop(stream);
             continue;
@@ -194,13 +202,14 @@ pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gat
                 }
                 Ok(Incoming::Pair(pending)) => {
                     let (tx, rx) = oneshot::channel();
-                    let ask = NetEvent::PairAsk { fingerprint: pending.fingerprint().to_string(), name: pending.name().to_string(), reply: tx };
+                    let fingerprint = pending.fingerprint().to_string();
+                    let ask = NetEvent::PairAsk { fingerprint: fingerprint.clone(), name: pending.name().to_string(), reply: tx };
                     if events.send(ask).is_err() {
                         return;
                     }
                     // Senza risposta entro la validità del codice, vale no.
                     let yes = tokio::time::timeout(engine.opts.limits.pair_valid, rx).await.ok().and_then(Result::ok).unwrap_or(false);
-                    let _ = events.send(NetEvent::PairDone(pending.answer(yes).await));
+                    let _ = events.send(NetEvent::PairDone { fingerprint, result: pending.answer(yes).await });
                 }
                 Err(e) => {
                     // Le connessioni rifiutate prima dell'autenticazione non si raccontano.
@@ -220,7 +229,10 @@ pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: 
     let mut buf = [0u8; MAX_PACKET + 1];
     let mut last: HashMap<Ipv4Addr, Instant> = HashMap::new();
     loop {
-        let Ok((n, from)) = sock.recv_from(&mut buf).await else { continue };
+        let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
         let SocketAddr::V4(from) = from else { continue };
         if n > MAX_PACKET || !net.contains(*from.ip()) || *from.ip() == net.ip {
             continue;
@@ -231,10 +243,11 @@ pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: 
             continue;
         }
         last.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
+        // Il limite vale per ogni domanda ben formata, prima di leggere le chiavi.
+        last.insert(*from.ip(), now);
         let Ok(keys) = engine.search_keys() else { continue };
         let keys: Vec<(String, [u8; 32])> = keys.into_iter().map(|k| (k.device_id, k.key)).collect();
-        let Some((device, key)) = q.matching(&keys) else { continue };
-        last.insert(*from.ip(), now);
+        let Some((device, key)) = q.matching(&keys, *from.ip()) else { continue };
         on_seen(device, SocketAddrV4::new(*from.ip(), q.port));
         let reply = Reply::new(key, &q.nonce, net.ip, tcp_port);
         let _ = sock.send_to(&reply.to_bytes(), from).await;
@@ -254,22 +267,22 @@ pub async fn find(engine: &SyncEngine, sock: &UdpSocket, net: &Network, tcp_port
     getrandom::fill(&mut nonce).map_err(|_| SyncError::Protocol("generatore casuale"))?;
     let raw: Vec<[u8; 32]> = keys.iter().map(|(_, k)| *k).collect();
     for chunk in raw.chunks(super::discovery::MAX_LABELS) {
-        let q = Query::new(chunk, nonce, tcp_port).to_bytes();
+        let q = Query::new(chunk, nonce, net.ip, tcp_port).to_bytes();
         for t in targets {
             let _ = sock.send_to(&q, *t).await;
         }
     }
     let deadline = tokio::time::Instant::now() + wait;
     let mut buf = [0u8; MAX_PACKET + 1];
-    let mut replies = 0;
-    while replies < MAX_REPLIES && found.len() < keys.len() {
+    // Si contano solo le risposte autenticate: quelle false non esauriscono il tetto (la
+    // scadenza basta a fermare la raffica).
+    while found.len() < MAX_REPLIES.min(keys.len()) {
         let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await else { break };
         let SocketAddr::V4(from) = from else { continue };
         if n > MAX_PACKET || !net.contains(*from.ip()) || *from.ip() == net.ip {
             continue;
         }
         let Some(r) = Reply::parse(&buf[..n]) else { continue };
-        replies += 1;
         if let Some((device, _)) = keys.iter().find(|(_, k)| r.verify(k, &nonce, *from.ip())) {
             found.insert(device.clone(), SocketAddrV4::new(*from.ip(), r.port));
         }

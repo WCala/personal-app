@@ -9,7 +9,7 @@ import { useBack } from "./lib/useBack";
 import { backendReady } from "./lib/backend";
 import { applyAccent, DEFAULT_ACCENT, isHexColor } from "./lib/color";
 import { countryInUse, isCountryCode } from "./lib/countries";
-import { DEFAULT_REGISTRY, type AppInfo, type AvatarConfig, type Backend, type Installed, type Settings as SettingsData } from "./lib/types";
+import { DEFAULT_REGISTRY, type AppInfo, type AvatarConfig, type Backend, type Installed, type Settings as SettingsData, type StoredSettings } from "./lib/types";
 import Home from "./views/Home";
 import Profile from "./views/Profile";
 import Settings from "./views/Settings";
@@ -98,7 +98,13 @@ export default function App() {
       applyAccent(next.accent);
       // Senza una scelta il paese non si salva (null lo toglie): ogni dispositivo usa il suo.
       try {
-        await app!.backend.setSettings({ accent: next.accent, registries: next.registries, country: next.country ?? null });
+        // Solo i campi cambiati: gli altri documenti (colore, paese) non si riscrivono, così
+        // non coprono una scelta fatta su un altro dispositivo.
+        const changed: Partial<StoredSettings> = {};
+        if ("accent" in patch) changed.accent = next.accent;
+        if ("registries" in patch) changed.registries = next.registries;
+        if ("country" in patch) changed.country = next.country ?? null;
+        await app!.backend.setSettings(changed);
       } catch (e) {
         // Non salvato: l'interfaccia torna a ciò che c'è nell'archivio, che è ciò che vedono le skill.
         const saved = normalizeSettings(await app!.backend.settings().catch(() => null));
@@ -196,6 +202,7 @@ export default function App() {
           origin={menu.origin}
           initialSkill={menu.skill}
           onInstall={install}
+          sync={app.info.sync}
           onOpenSkill={(id) => {
             setMenu(null);
             setView({ name: "skill", id });

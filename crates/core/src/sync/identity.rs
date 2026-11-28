@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS sync_conflict (
   skill TEXT PRIMARY KEY, other TEXT NOT NULL, peer TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sync_log (
   n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL,
-  device TEXT, skill TEXT, count INTEGER NOT NULL DEFAULT 1);
+  device TEXT, skill TEXT, count INTEGER NOT NULL DEFAULT 1, via TEXT);
 ";
 
 /// Le colonne aggiunte nella fase 3, per gli archivi creati prima.
@@ -177,19 +177,37 @@ pub(crate) fn search_keys(conn: &Connection) -> Result<Vec<SearchKey>> {
 /// Una voce del registro degli eventi di sicurezza (in questo archivio, mai sincronizzato):
 /// nessun contenuto, solo che cosa, quando, con chi. Le sessioni rifiutate di fila dallo
 /// stesso dispositivo si contano sulla stessa riga. Restano le ultime 100.
+/// `via`: chi ha consegnato (per una revoca ricevuta).
 pub(crate) fn log(conn: &Connection, now_ms: u64, kind: &str, device: Option<&str>, skill: Option<&str>) -> Result<()> {
-    let last: Option<(i64, String, Option<String>, Option<String>)> = conn
-        .query_row("SELECT n, kind, device, skill FROM sync_log ORDER BY n DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .optional()?;
-    match last {
-        Some((n, k, d, s)) if kind == "sessione_rifiutata" && k == kind && d.as_deref() == device && s.as_deref() == skill => {
+    log_via(conn, now_ms, kind, device, skill, None)
+}
+
+pub(crate) fn log_via(conn: &Connection, now_ms: u64, kind: &str, device: Option<&str>, skill: Option<&str>, via: Option<&str>) -> Result<()> {
+    // Le sessioni rifiutate dallo stesso dispositivo nell'ultima ora stanno su una riga sola,
+    // anche se in mezzo ce ne sono altre.
+    let same: Option<i64> = if kind == "sessione_rifiutata" {
+        conn.query_row(
+            "SELECT n FROM sync_log WHERE kind = ?1 AND device IS ?2 AND at >= ?3 ORDER BY n DESC LIMIT 1",
+            params![kind, device, now_ms as i64 - 3_600_000],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    match same {
+        Some(n) => {
             conn.execute("UPDATE sync_log SET count = count + 1, at = ?1 WHERE n = ?2", params![now_ms as i64, n])?;
         }
-        _ => {
-            conn.execute("INSERT INTO sync_log (at, kind, device, skill) VALUES (?1, ?2, ?3, ?4)", params![now_ms as i64, kind, device, skill])?;
+        None => {
+            conn.execute("INSERT INTO sync_log (at, kind, device, skill, via) VALUES (?1, ?2, ?3, ?4, ?5)", params![now_ms as i64, kind, device, skill, via])?;
         }
     }
-    conn.execute("DELETE FROM sync_log WHERE n <= (SELECT MAX(n) FROM sync_log) - 100", [])?;
+    // Le sessioni rifiutate non fanno uscire dal registro revoche, abbinamenti e conflitti:
+    // ognuno dei due gruppi tiene le sue ultime 100 righe.
+    for cond in ["kind = 'sessione_rifiutata'", "kind != 'sessione_rifiutata'"] {
+        conn.execute(&format!("DELETE FROM sync_log WHERE {cond} AND n NOT IN (SELECT n FROM sync_log WHERE {cond} ORDER BY n DESC LIMIT 100)"), [])?;
+    }
     Ok(())
 }
 
@@ -200,11 +218,13 @@ pub struct LogEntry {
     pub dispositivo: Option<String>,
     pub skill: Option<String>,
     pub volte: i64,
+    /// Chi ha consegnato una revoca ricevuta.
+    pub via: Option<String>,
 }
 
 pub(crate) fn log_entries(conn: &Connection) -> Result<Vec<LogEntry>> {
-    let mut stmt = conn.prepare("SELECT at, kind, device, skill, count FROM sync_log ORDER BY n DESC")?;
-    let rows = stmt.query_map([], |r| Ok(LogEntry { quando: r.get(0)?, tipo: r.get(1)?, dispositivo: r.get(2)?, skill: r.get(3)?, volte: r.get(4)? }))?;
+    let mut stmt = conn.prepare("SELECT at, kind, device, skill, count, via FROM sync_log ORDER BY at DESC, n DESC")?;
+    let rows = stmt.query_map([], |r| Ok(LogEntry { quando: r.get(0)?, tipo: r.get(1)?, dispositivo: r.get(2)?, skill: r.get(3)?, volte: r.get(4)?, via: r.get(5)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -225,6 +245,10 @@ pub(crate) fn peers(conn: &Connection) -> Result<Vec<Peer>> {
 /// Salva un abbinamento nuovo. Una chiave revocata che l'utente riabbina riparte da capo.
 pub(crate) fn insert_peer(conn: &Connection, key: &[u8], device_id: &str, name: &str, epoch: &str, search_key: &[u8; 32], now_ms: u64) -> Result<()> {
     conn.execute("DELETE FROM sync_peers WHERE revoked = 1 AND (public = ?1 OR device_id = ?2)", params![key, device_id])?;
+    // La revoca di prima non deve continuare a viaggiare verso gli abbinati nuovi (le lapidi
+    // non viaggiano: la riga si toglie, tenendo il numero d'ordine).
+    crate::store::keep_seq(conn)?;
+    conn.execute("DELETE FROM docs WHERE ns = 'app' AND collection = 'revoked' AND id = ?1", [device_id])?;
     conn.execute(
         "INSERT INTO sync_peers (public, device_id, name, epoch, search_key, paired_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![key, device_id, name, epoch, search_key.as_slice(), now_ms as i64],
@@ -236,6 +260,9 @@ pub(crate) fn insert_peer(conn: &Connection, key: &[u8], device_id: &str, name: 
 /// sparisce. Restituisce se c'era un abbinato da revocare.
 pub(crate) fn revoke(conn: &Connection, device_id: &str) -> Result<bool> {
     let n = conn.execute("UPDATE sync_peers SET revoked = 1, search_key = NULL WHERE device_id = ?1 AND revoked = 0", [device_id])?;
+    // Una riga cancellata non deve liberare il suo numero d'ordine: la prossima scrittura
+    // (la revoca stessa) lo riprenderebbe, e chi l'aveva già ricevuto non la vedrebbe mai.
+    crate::store::keep_seq(conn)?;
     conn.execute("DELETE FROM docs WHERE ns = 'app' AND collection = 'devices' AND id = ?1", [device_id])?;
     conn.execute("DELETE FROM sync_held WHERE peer IN (SELECT public FROM sync_peers WHERE device_id = ?1)", [device_id])?;
     conn.execute("DELETE FROM sync_full WHERE peer IN (SELECT public FROM sync_peers WHERE device_id = ?1)", [device_id])?;

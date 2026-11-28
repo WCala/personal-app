@@ -341,8 +341,11 @@ pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String
     }
     // Con i dati se ne vanno anche i backup automatici della sincronizzazione.
     #[cfg(all(target_os = "linux", debug_assertions))]
-    if delete_data {
-        crate::sync::data_deleted(&id)?;
+    {
+        if delete_data {
+            crate::sync::data_deleted(&id)?;
+        }
+        crate::sync::uninstalled();
     }
     notify(&app, NS_LOCAL, "installed", &id);
     Ok(())
@@ -500,9 +503,12 @@ pub async fn skill_import(
     }
     // «Ripristina dal backup» con la sincronizzazione accesa: questo dispositivo diventa la
     // sorgente, e gli altri vengono sostituiti (con il loro backup automatico).
+    // Se non riesce, il ripristino è comunque fatto: si dice solo che la scelta non è partita.
     #[cfg(all(target_os = "linux", debug_assertions))]
     if mode == ImportMode::Restore {
-        crate::sync::restored(&id)?;
+        if let Err(e) = crate::sync::restored(&id) {
+            return Ok(Some(json!({ "imported": outcome.written.len(), "older": outcome.older, "same": outcome.same, "deleted": outcome.deleted, "syncError": e.to_string() })));
+        }
     }
     Ok(Some(json!({ "imported": outcome.written.len(), "older": outcome.older, "same": outcome.same, "deleted": outcome.deleted })))
 }
@@ -649,6 +655,9 @@ pub async fn skill_call(
     state.session.check(&token)?;
     let manifest = approved_manifest(&state, &skill_id)?;
     let ns = skill_ns(&skill_id);
+    // Per app/devices: il giorno in cui la skill è stata aperta l'ultima volta (non l'ora).
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    crate::sync::opened(&skill_id);
 
     match method.as_str() {
         "storage.get" => {

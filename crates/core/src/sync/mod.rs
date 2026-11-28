@@ -288,6 +288,8 @@ struct State {
     attempts: HashMap<IpAddr, Instant>,
     /// Le sessioni in corso per chiave: (in uscita, in entrata).
     active: HashMap<Vec<u8>, (bool, bool)>,
+    /// L'ultima volta che una chiave sconosciuta è finita nel registro.
+    unknown_logged: Option<Instant>,
 }
 
 type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
@@ -488,7 +490,19 @@ impl SyncEngine {
                 let (hs, remote) = within(tokio::time::timeout_at(deadline, noise::read_first(&mut io, Mode::Sync, &private.0, None)).await)?;
                 // Una chiave non abbinata: si chiude senza rispondere.
                 let Some(peer) = identity::peer_by_key(&self.store.conn(), &remote)? else {
-                    self.log_event("sessione_rifiutata", None, None);
+                    // Chiavi sconosciute: al più una riga al minuto, non una scrittura per
+                    // tentativo (sarebbe un modo di consumare il disco dalla rete).
+                    let due = {
+                        let mut st = self.state.lock().unwrap();
+                        let due = st.unknown_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                        if due {
+                            st.unknown_logged = Some(Instant::now());
+                        }
+                        due
+                    };
+                    if due {
+                        self.log_event("sessione_rifiutata", None, None);
+                    }
                     return Err(SyncError::NotPaired);
                 };
                 let done = within(tokio::time::timeout_at(deadline, noise::answer(&mut io, hs)).await)?;
@@ -606,6 +620,10 @@ impl SyncEngine {
     /// Sincronizza con l'abbinato `device_id` sulla connessione `io` (chi chiama).
     pub async fn sync_with<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S, device_id: &str) -> Result<SessionReport, SyncError> {
         let peer = identity::peer_by_device(&self.store.conn(), device_id)?.ok_or(SyncError::NotPaired)?;
+        // Un abbinato rimosso non riceve più nulla da qui, chiunque chiami.
+        if peer.revoked {
+            return Err(SyncError::Removed);
+        }
         let _guard = self.begin(&peer.public, true).ok_or(SyncError::Busy)?;
         let lim = self.opts.limits.clone();
         let private = self.private_key()?;
@@ -745,7 +763,12 @@ impl SyncEngine {
             })
             .collect();
         skills.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-        self.store.put(NS_APP, "devices", self.store.device_id(), &serde_json::json!({ "name": self.opts.name, "platform": platform, "skills": skills }))?;
+        let doc = serde_json::json!({ "name": self.opts.name, "platform": platform, "skills": skills });
+        // Uguale a com'era: non si riscrive (non cambia l'archivio e non viaggia di nuovo).
+        if self.store.get(NS_APP, "devices", self.store.device_id())?.is_some_and(|d| d.data == doc) {
+            return Ok(());
+        }
+        self.store.put(NS_APP, "devices", self.store.device_id(), &doc)?;
         Ok(())
     }
 

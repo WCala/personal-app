@@ -75,7 +75,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn open(data_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
+        create_private_dir(data_dir)?;
         let store = Store::open(&data_dir.join("data.sqlite"))?;
         private_files(data_dir)?;
         // Le versioni precedenti tenevano le skill installate in `app`: ora sono di ogni dispositivo.
@@ -164,6 +164,20 @@ fn private_files(data_dir: &Path) -> Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 fn private_files(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Su un'installazione nuova la cartella nasce già solo dell'utente, prima dell'archivio.
+#[cfg(target_os = "linux")]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
     Ok(())
 }
 

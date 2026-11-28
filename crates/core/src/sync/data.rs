@@ -402,7 +402,7 @@ fn apply_items(conn: &Connection, ctx: &Ctx, peer: &Peer, items: &[Item], full: 
         // diretta (le regole hanno già escluso chi riceve e chi consegna).
         if it.ns == NS_APP && it.collection == "revoked" {
             if super::identity::revoke(conn, &it.id)? {
-                super::identity::log(conn, now_ms, "revoca_ricevuta", Some(&it.id), None)?;
+                super::identity::log_via(conn, now_ms, "revoca_ricevuta", Some(&it.id), None, Some(&peer.device_id))?;
             }
             out.revoked.insert(it.id.clone());
         }
@@ -651,6 +651,16 @@ pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Pa
             store.conn().execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 1)", params![ns, s.generazione])?;
             continue;
         }
+        // Una skill installata qui si svuota solo se la sorgente è un abbinato non revocato con
+        // la stessa skill (id, versione, repository): altrimenti i dati non arriverebbero mai.
+        // Una scelta così diventa un conflitto da mostrare, e nulla si sostituisce.
+        if installed.contains(&id) && !valid_source(store, &id, src)? {
+            store.conn().execute(
+                "INSERT OR IGNORE INTO sync_conflict (skill, other, peer) VALUES (?1, ?2, ?3)",
+                params![id, s.generazione, src],
+            )?;
+            continue;
+        }
         let (has_rows, collections): (bool, Vec<String>) = {
             let conn = store.conn();
             let live: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM docs WHERE ns = ?1 AND deleted = 0)", [&ns], |r| r.get(0))?;
@@ -678,6 +688,20 @@ pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Pa
         out.emptied.extend(collections.into_iter().map(|c| (ns.clone(), c)));
     }
     Ok(out)
+}
+
+/// Se `src` può essere la sorgente di `id` per questo archivio. Se è un abbinato diretto:
+/// non revocato e, nel suo ultimo hello, con la stessa skill installata qui. Se non lo è (la
+/// generazione arriva attraverso un altro, come il tablet attraverso il PC): almeno un
+/// abbinato non revocato con la stessa skill, da cui la generazione possa arrivare.
+fn valid_source(store: &Store, id: &str, src: &str) -> Result<bool> {
+    let conn = store.conn();
+    let Some(mine) = installed_info(&conn)?.remove(id).filter(|m| m.repository.is_some()) else { return Ok(false) };
+    let same = |p: &super::identity::Peer| !p.revoked && p.skills.contains(&mine);
+    Ok(match super::identity::peer_by_device(&conn, src)? {
+        Some(p) => same(&p),
+        None => super::identity::peers(&conn)?.iter().any(same),
+    })
 }
 
 /// Scrive un interruttore (lo fa solo il backend).

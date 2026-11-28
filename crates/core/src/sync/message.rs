@@ -27,7 +27,7 @@ pub enum Msg {
     Error(ErrorMsg),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub proto: u32,
@@ -53,6 +53,19 @@ pub struct Hello {
     /// opzionali (ADR 0004).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chiave_ricerca: Option<String>,
+}
+
+// La chiave di ricerca non si stampa.
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("proto", &self.proto)
+            .field("device_id", &self.device_id)
+            .field("seq", &self.seq)
+            .field("want_from", &self.want_from)
+            .field("skills", &self.skills.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

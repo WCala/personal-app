@@ -3,7 +3,7 @@ import { renderReadme } from "../lib/markdown";
 import { useBack } from "../lib/useBack";
 import { describePermissions, describePlatforms, formatSize } from "../lib/permissions";
 import type { Elsewhere } from "../lib/sync";
-import type { Backend, Catalog, CatalogSkill, Installed } from "../lib/types";
+import { DEFAULT_REGISTRY, type Backend, type Catalog, type CatalogSkill, type Installed } from "../lib/types";
 import Confirm from "./Confirm";
 import Icon from "./Icon";
 import SkillIcon from "./SkillIcon";
@@ -19,6 +19,8 @@ type Props = {
   onOpenSkill: (id: string) => void;
   onOpenSettings: () => void;
   onClose: () => void;
+  /** La sincronizzazione c'è: in cima le skill installate sugli altri dispositivi. */
+  sync?: boolean;
 };
 
 /** L'elenco delle skill del repository. Compare allargandosi dal centro dell'anello. */
@@ -35,8 +37,9 @@ export default function SkillMenu(props: Props) {
   const [elsewhere, setElsewhere] = useState<Elsewhere[]>([]);
   const [adding, setAdding] = useState<Elsewhere | null>(null);
   useEffect(() => {
+    if (!props.sync) return;
     backend.syncCall<Elsewhere[]>("sync_elsewhere").then(setElsewhere, () => setElsewhere([]));
-  }, [backend]);
+  }, [backend, props.sync]);
   const asked = useRef(new Set<string>());
   const panel = useRef<HTMLDivElement>(null);
 
@@ -190,7 +193,11 @@ export default function SkillMenu(props: Props) {
             {elsewhere.filter((e) => !catalog.skills.some((s) => s.id === e.id)).map((e) => (
               <p key={e.id} className="notice elsewhere">
                 «{e.id}» è installata su {e.dispositivo}
-                {e.repository ? `, dal repository ${e.repository}, che qui non c'è.` : ", da un repository che non si può condividere."}{" "}
+                {!e.repository
+                  ? ", da un repository che non si può proporre."
+                  : e.repositoryQui
+                    ? `, dal repository ${e.repository}, che qui c'è ma non la pubblica.`
+                    : `, dal repository ${e.repository}, che qui non c'è.`}{" "}
                 {e.repository && !e.repositoryQui && (
                   <button type="button" className="btn btn-quiet" onClick={() => setAdding(e)}>
                     Aggiungi il repository
@@ -264,7 +271,8 @@ export default function SkillMenu(props: Props) {
             setAdding(null);
             try {
               const s = await backend.settings();
-              const list = s.registries ?? [];
+              // Mai toccato: l'elenco è quello predefinito, che resta.
+              const list = s.registries ?? [DEFAULT_REGISTRY];
               if (!list.includes(repo)) await backend.setSettings({ registries: [...list, repo] });
               load(false);
             } catch (e) {

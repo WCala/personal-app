@@ -35,7 +35,7 @@ export type SkillSync = {
   backup: { file: string; quando: number } | null;
 };
 
-export type LogEntry = { quando: number; tipo: string; dispositivo: string | null; skill: string | null; volte: number };
+export type LogEntry = { quando: number; tipo: string; dispositivo: string | null; skill: string | null; volte: number; via: string | null };
 
 export type SyncStatus =
   | { disponibile: false }

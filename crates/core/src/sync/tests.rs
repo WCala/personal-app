@@ -286,6 +286,7 @@ fn una_revoca_si_applica_solo_contro_un_terzo() {
     assert!(store.get("app", "revoked", "tab000000001").unwrap().is_some());
     let log = identity::log_entries(&store.conn()).unwrap();
     assert_eq!(log[0].tipo, "revoca_ricevuta");
+    assert_eq!((log[0].dispositivo.as_deref(), log[0].via.as_deref()), (Some("tab000000001"), Some("tel000000001")));
 }
 
 #[tokio::test]

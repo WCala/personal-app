@@ -3,8 +3,10 @@
 //!
 //! Domanda, in broadcast sulla sottorete o all'ultimo indirizzo noto:
 //! `PSYNC1 <nonce> <etichetta>,<etichetta>… <porta>`. Il nonce sono 16 byte casuali; per ogni
-//! abbinato un'etichetta = MAC(chiave di ricerca, nonce), troncata a 16 byte; la porta è
-//! quella TCP di chi chiede. Senza orologio: chi ascolta non impara chi è abbinato a chi, e
+//! abbinato un'etichetta = MAC(chiave di ricerca, nonce, indirizzo di chi chiede, porta),
+//! troncata a 16 byte; la porta è quella TCP di chi chiede. L'indirizzo lo controlla chi
+//! risponde (è quello da cui arriva il pacchetto): una domanda ripetuta da un'altra macchina
+//! non vale. Senza orologio: chi ascolta non impara chi è abbinato a chi, e
 //! due domande non si collegano tra loro.
 //!
 //! Risposta, solo a chi ha un'etichetta riconosciuta: `PSYNC1R <porta> <mac>`, con
@@ -35,9 +37,9 @@ fn mac(key: &[u8; 32], parts: &[&[u8]]) -> [u8; TAG] {
     out
 }
 
-/// L'etichetta di un abbinato per questo nonce.
-pub fn label(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; TAG] {
-    mac(key, &[b"personal-sync/1 label", nonce])
+/// L'etichetta di un abbinato per questo nonce, da questo indirizzo e porta.
+pub fn label(key: &[u8; 32], nonce: &[u8; 16], from: Ipv4Addr, port: u16) -> [u8; TAG] {
+    mac(key, &[b"personal-sync/1 label", nonce, &from.octets(), &port.to_be_bytes()])
 }
 
 /// Il MAC della risposta: lega nonce, indirizzo e porta di chi risponde.
@@ -78,9 +80,9 @@ pub struct Query {
 }
 
 impl Query {
-    /// Una domanda per queste chiavi (al massimo 8: le altre alla prossima).
-    pub fn new(keys: &[[u8; 32]], nonce: [u8; 16], port: u16) -> Self {
-        Self { nonce, labels: keys.iter().take(MAX_LABELS).map(|k| label(k, &nonce)).collect(), port }
+    /// Una domanda per queste chiavi (al massimo 8: le altre alla prossima), da `from`.
+    pub fn new(keys: &[[u8; 32]], nonce: [u8; 16], from: Ipv4Addr, port: u16) -> Self {
+        Self { nonce, labels: keys.iter().take(MAX_LABELS).map(|k| label(k, &nonce, from, port)).collect(), port }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -107,9 +109,10 @@ impl Query {
 
     /// La chiave, tra le nostre, che ha prodotto una delle etichette (in tempo costante per
     /// ogni confronto: il MAC lo confronta `verify`).
-    pub fn matching<'k, T>(&self, keys: &'k [(T, [u8; 32])]) -> Option<&'k (T, [u8; 32])> {
+    /// `from`: l'indirizzo da cui è arrivata la domanda.
+    pub fn matching<'k, T>(&self, keys: &'k [(T, [u8; 32])], from: Ipv4Addr) -> Option<&'k (T, [u8; 32])> {
         keys.iter().find(|(_, k)| {
-            let mine = label(k, &self.nonce);
+            let mine = label(k, &self.nonce, from, self.port);
             self.labels.iter().any(|l| ct_eq(l, &mine))
         })
     }
@@ -164,20 +167,24 @@ mod tests {
 
     #[test]
     fn una_domanda_va_e_torna_e_si_riconosce_solo_con_la_chiave_giusta() {
-        let q = Query::new(&[K1], N, 47821);
+        let io = Ipv4Addr::new(192, 168, 1, 30);
+        let q = Query::new(&[K1], N, io, 47821);
         let bytes = q.to_bytes();
         assert!(bytes.len() < MAX_PACKET);
         let back = Query::parse(&bytes).unwrap();
         assert_eq!(back, q);
-        assert_eq!(back.matching(&[("b", K2), ("a", K1)]).map(|(n, _)| *n), Some("a"));
-        assert!(back.matching(&[("b", K2)]).is_none());
+        assert_eq!(back.matching(&[("b", K2), ("a", K1)], io).map(|(n, _)| *n), Some("a"));
+        assert!(back.matching(&[("b", K2)], io).is_none());
+        // Ripetuta da un'altra macchina, o con un'altra porta: non vale.
+        assert!(back.matching(&[("a", K1)], Ipv4Addr::new(192, 168, 1, 66)).is_none());
+        assert!(Query { port: 47822, ..back.clone() }.matching(&[("a", K1)], io).is_none());
         // Un nonce nuovo, un'etichetta nuova: due domande non si collegano.
-        assert_ne!(Query::new(&[K1], [8; 16], 47821).labels, q.labels);
+        assert_ne!(Query::new(&[K1], [8; 16], io, 47821).labels, q.labels);
     }
 
     #[test]
     fn la_risposta_e_piu_corta_della_domanda_e_lega_indirizzo_e_porta() {
-        let q = Query::new(&[K1], N, 47821);
+        let q = Query::new(&[K1], N, Ipv4Addr::new(192, 168, 1, 30), 47821);
         let ip = Ipv4Addr::new(192, 168, 1, 20);
         let r = Reply::new(&K1, &N, ip, 47822);
         assert!(r.to_bytes().len() < q.to_bytes().len());
@@ -192,7 +199,7 @@ mod tests {
 
     #[test]
     fn i_pacchetti_storti_si_scartano() {
-        let buono = String::from_utf8(Query::new(&[K1], N, 47821).to_bytes()).unwrap();
+        let buono = String::from_utf8(Query::new(&[K1], N, Ipv4Addr::new(192, 168, 1, 30), 47821).to_bytes()).unwrap();
         let l = buono.split(' ').nth(2).unwrap().to_string();
         for cattivo in [
             buono.replace("PSYNC1", "PSYNC2"),
