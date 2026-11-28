@@ -1,4 +1,5 @@
 import { inkOn } from "./color";
+import { createInflight, MAX_IN_FLIGHT } from "./inflight";
 import { allowedUrl } from "./permissions";
 import type { AppInfo, Backend, Installed } from "./types";
 
@@ -54,27 +55,34 @@ export function attachBridge(
     return backend.skillCall(skill.id, "app.openExternal", { url: url.href });
   };
 
+  // Le chiamate in corso di questo riquadro, con il tetto (`inflight.ts`). `msg.doc` dice
+  // solo quale caricamento della pagina ha chiesto: la skill resta quella del riquadro.
+  const inflight = createInflight(MAX_IN_FLIGHT);
+
   const onMessage = async (event: MessageEvent) => {
     if (event.source !== iframe.contentWindow) return;
     const msg = event.data;
     if (!msg || msg.gp !== PROTOCOL || typeof msg.id !== "number" || typeof msg.method !== "string") return;
-    try {
-      const result =
-        msg.method === "app.ready"
-          ? {
-              sdk: PROTOCOL,
-              skill: { id: skill.id, name: skill.name, version: skill.version },
-              theme: theme(),
-              platform: info.platform,
-              locale: navigator.language,
-            }
-          : msg.method === "app.openExternal"
-            ? await openExternal(msg.params?.url)
-            : await backend.skillCall(skill.id, msg.method, msg.params ?? {});
+    if (msg.method === "app.ready") {
+      // Risponde il ponte, senza il backend: non occupa posti.
+      inflight.see(msg.doc);
+      const result = {
+        sdk: PROTOCOL,
+        skill: { id: skill.id, name: skill.name, version: skill.version },
+        theme: theme(),
+        platform: info.platform,
+        locale: navigator.language,
+      };
       send({ id: msg.id, ok: true, result });
-    } catch (e) {
-      send({ id: msg.id, ok: false, error: e instanceof Error ? e.message : String(e) });
+      return;
     }
+    const outcome = await inflight.run(msg.doc, () =>
+      msg.method === "app.openExternal"
+        ? openExternal(msg.params?.url)
+        : backend.skillCall(skill.id, msg.method, msg.params ?? {}),
+    );
+    if (!outcome.current) return;
+    send(outcome.ok ? { id: msg.id, ok: true, result: outcome.result } : { id: msg.id, ok: false, error: outcome.error });
   };
   window.addEventListener("message", onMessage);
 

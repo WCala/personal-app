@@ -18,6 +18,10 @@
   if (window.personal) return;
 
   var PROTOCOL = 1;
+  // Un segno diverso a ogni caricamento della pagina: l'app consegna solo le risposte
+  // chieste da questo caricamento (i numeri delle richieste ripartono da 1). Non è un
+  // segreto né una prova d'identità.
+  var DOC = Math.random().toString(36).slice(2) + Date.now().toString(36);
   var nextId = 1;
   var pending = new Map();
   var listeners = { theme: new Set(), storage: new Set() };
@@ -33,7 +37,7 @@
     return new Promise(function (resolve, reject) {
       var id = nextId++;
       pending.set(id, { resolve: resolve, reject: reject });
-      post({ gp: PROTOCOL, id: id, method: method, params: params || {} });
+      post({ gp: PROTOCOL, id: id, doc: DOC, method: method, params: params || {} });
     });
   }
 
