@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod catalog;
+pub mod coalesce;
 pub mod country;
 pub mod error;
 pub mod installer;

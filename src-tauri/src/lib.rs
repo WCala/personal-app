@@ -1,6 +1,7 @@
 mod commands;
 mod files;
 mod limiter;
+mod notices;
 mod protocol;
 mod session;
 mod state;
@@ -38,6 +39,7 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(AppState::open(&dir)?);
+            app.manage(notices::Notices::start(app.handle().clone())?);
             // La versione del webview, da un altro thread: Tauri la chiede al thread
             // principale, che qui è occupato. Finché non è nota le skill restano chiuse.
             #[cfg(target_os = "android")]

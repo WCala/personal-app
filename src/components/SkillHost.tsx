@@ -139,6 +139,10 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         // sandbox senza allow-same-origin: la skill ha un'origine tutta sua, non può
         // toccare la pagina dell'app né leggere i dati delle altre skill.
         <iframe
+          // Se la skill cambia versione, o i suoi file tornano, mentre è aperta, la pagina si
+          // ricarica: il ponte si ricollega, e quello vecchio (chiuso) non consegna più
+          // risposte, che una pagina rimasta la stessa aspetterebbe per sempre.
+          key={`${skill.version}:${skill.present}`}
           ref={frame}
           className="host-frame"
           title={skill.name}

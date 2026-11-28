@@ -16,16 +16,18 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub fn platform() -> &'static str {
     std::env::consts::OS
 }
 
 /// Avvisa l'interfaccia che un documento è cambiato. La sincronizzazione tra
-/// dispositivi userà lo stesso evento per i cambiamenti in arrivo.
+/// dispositivi userà lo stesso evento per i cambiamenti in arrivo. Gli avvisi partono
+/// raggruppati per raccolta (`notices.rs`): una skill che scrive in un ciclo non ne manda
+/// uno per scrittura.
 fn notify(app: &AppHandle, ns: &str, collection: &str, id: &str) {
-    let _ = app.emit("store-changed", json!({ "ns": ns, "collection": collection, "id": id }));
+    app.state::<crate::notices::Notices>().changed(ns, collection, Some(id));
 }
 
 /// Avvisa l'interfaccia che in una raccolta sono cambiati più documenti insieme (dopo
@@ -35,7 +37,7 @@ fn notify(app: &AppHandle, ns: &str, collection: &str, id: &str) {
 /// Un evento dice solo *dove* qualcosa è cambiato, mai che cosa: sui webview Android vecchi
 /// una skill potrebbe ascoltarli.
 fn notify_collection(app: &AppHandle, ns: &str, collection: &str) {
-    let _ = app.emit("store-changed", json!({ "ns": ns, "collection": collection, "id": null }));
+    app.state::<crate::notices::Notices>().changed(ns, collection, None);
 }
 
 /// Le raccolte toccate da un'importazione, ognuna una volta sola.
