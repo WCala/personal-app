@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { exportMessage, importMessage } from "../lib/backup";
+import { exportMessage, importMessage, originWarning } from "../lib/backup";
 import { attachBridge, type BridgeHandle } from "../lib/bridge";
-import type { AppInfo, Backend, ImportMode, Installed } from "../lib/types";
+import type { AppInfo, Backend, ImportMode, Installed, OriginConfirm } from "../lib/types";
 import ActionsMenu from "./ActionsMenu";
 import Confirm from "./Confirm";
 import Icon from "./Icon";
@@ -24,6 +24,8 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // La finestra dell'app aperta, se ce n'è una: una richiesta della skill aspetta che si chiuda.
   const [dialog, setDialog] = useState<"uninstall" | "export" | "import" | null>(null);
   const [deleteData, setDeleteData] = useState(false);
+  // Il backup scelto viene da un altro repository: non è entrato nulla, si aspetta la risposta.
+  const [otherOrigin, setOtherOrigin] = useState<(OriginConfirm & { mode: ImportMode }) | null>(null);
   // Com'è andata l'ultima azione: l'esito di un'esportazione o di un'importazione, o un errore.
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
   // La finestra dei file del sistema è aperta, o il file è in lavorazione. Su Linux quella
@@ -88,11 +90,20 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
       const outcome = await backend.exportSkill(skill.id);
       return outcome && exportMessage(outcome);
     });
-  const importData = (mode: ImportMode) =>
+  const importData = (mode: ImportMode, originTicket?: string) =>
     withFile(async () => {
-      const outcome = await backend.importSkill(skill.id, mode);
-      return outcome && importMessage(mode, outcome);
+      const result = await backend.importSkill(skill.id, mode, originTicket);
+      if (result && "confirm" in result) {
+        setOtherOrigin({ ...result.confirm, mode });
+        return null;
+      }
+      return result && importMessage(mode, result);
     });
+  const importAnyway = () => {
+    if (!otherOrigin) return;
+    setOtherOrigin(null);
+    void importData(otherOrigin.mode, otherOrigin.ticket);
+  };
 
   return (
     <section className="host">
@@ -144,7 +155,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
       )}
 
       {/* Mai sopra un'altra finestra dell'app: la richiesta aspetta che quella si chiuda. */}
-      {opening && !dialog && (
+      {opening && !dialog && !otherOrigin && (
         <Confirm
           title="Aprire questa pagina nel browser?"
           confirmLabel="Apri"
@@ -171,6 +182,16 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
       )}
 
       {dialog === "import" && <ImportDialog skillName={skill.name} onChoose={importData} onCancel={() => setDialog(null)} />}
+
+      {otherOrigin && (
+        <Confirm title="Importare lo stesso?" confirmLabel="Importa lo stesso" onConfirm={importAnyway} onCancel={() => setOtherOrigin(null)}>
+          <p>{originWarning(otherOrigin)}</p>
+          <p>
+            Due repository possono avere skill diverse con lo stesso nome: controlla che il file sia quello giusto. Se annulli non
+            cambia nulla.
+          </p>
+        </Confirm>
+      )}
 
       {dialog === "uninstall" && (
         <Confirm

@@ -24,11 +24,16 @@ fn is_app_page(url: &tauri::Url) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         // Solo per le finestre «Salva» e «Apri», chiamate da `files.rs`: all'interfaccia non
         // va nessun permesso del plugin.
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_dialog::init());
+    // Solo su Android, dove il file scelto è un indirizzo `content://` e serve questo plugin
+    // per aprirlo (`files.rs`). Come per `dialog`: solo dall'API Rust, nessun permesso.
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_fs::init());
+    builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(AppState::open(&dir)?);
@@ -50,7 +55,7 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Started && is_app_page(payload.url()) {
                 if let Some(state) = webview.try_state::<AppState>() {
-                    state.session.reset();
+                    state.page_reloaded();
                 }
             }
         })

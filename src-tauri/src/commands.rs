@@ -384,16 +384,16 @@ pub async fn skill_export(
     let epoch_secs = wall_ms() / 1000;
     // Prima il contenuto, poi la finestra: se i dati sono troppi lo si dice subito.
     let (file_name, _, _) = export_backup(&state.store, &id, device_label(platform()), epoch_secs, utc_offset_minutes)?;
-    let Some(path) = files::ask_save(&app, &state, "Esporta i dati", &file_name)? else {
+    let Some(file) = files::ask_save(&app, &state, "Esporta i dati", &file_name)? else {
         return Ok(None);
     };
     // Mentre la finestra era aperta la skill può aver scritto ancora (su Linux la finestra
     // non blocca l'app): nel file vanno i dati di adesso.
     let (_, bytes, documents) = export_backup(&state.store, &id, device_label(platform()), epoch_secs, utc_offset_minutes)?;
-    backup::write_private(&path, &bytes)?;
-    // All'interfaccia torna solo il nome del file, per il messaggio.
-    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(file_name);
-    Ok(Some(json!({ "file": file, "documents": documents })))
+    files::write(&app, &file, &bytes)?;
+    // All'interfaccia torna solo il nome del file, per il messaggio; su Android il sistema
+    // non lo dice (può anche averlo cambiato), e il messaggio ne fa a meno.
+    Ok(Some(json!({ "file": files::name(&file), "documents": documents })))
 }
 
 fn import_mode(mode: &str) -> Result<ImportMode> {
@@ -404,43 +404,86 @@ fn import_mode(mode: &str) -> Result<ImportMode> {
     }
 }
 
+/// Com'è finita un'importazione.
+enum Imported {
+    Done(ImportOutcome),
+    /// Non è entrato nulla: il backup dice di venire da un repository diverso da quello della
+    /// skill installata (`None`: una cartella di questo dispositivo), e l'utente non ha
+    /// ancora detto di volerlo lo stesso.
+    OtherOrigin { file: String, skill: Option<String> },
+}
+
 /// Importa nei dati di una skill il contenuto di un file scelto dall'utente. Il file è
 /// input esterno: si controlla per intero prima di scrivere, e si scrive in una transazione.
 /// «Importa» conserva le date di modifica del file, quindi non ne accetta nel futuro;
 /// «Ripristina» le riscrive, e non ha bisogno di guardarle.
-fn import_backup(store: &Store, skill_id: &str, bytes: &[u8], mode: ImportMode, now_ms: u64) -> Result<ImportOutcome> {
+///
+/// Se la skill è arrivata da un repository e il file da un altro, i dati sono forse di
+/// un'altra skill con lo stesso nome: senza `origin_confirmed` non si scrive nulla.
+/// `skill_install` chiede la stessa conferma quando i dati sono rimasti e il repository cambia.
+fn import_backup(store: &Store, skill_id: &str, bytes: &[u8], mode: ImportMode, now_ms: u64, origin_confirmed: bool) -> Result<Imported> {
     // Si ricontrolla qui, a file già scelto: la finestra può restare aperta a lungo, e nel
     // frattempo la skill può essere stata disinstallata con i suoi dati.
-    installed_doc(store, skill_id)?;
+    let record = installed_doc(store, skill_id)?;
     let backup = Backup::parse(bytes, skill_id, MAX_BACKUP_BYTES)?;
     if mode == ImportMode::Merge {
         backup.check_clock(now_ms)?;
     }
-    store.import(&skill_ns(skill_id), &backup.docs, mode)
+    if let (Some(file), false) = (&backup.skill.origin, origin_confirmed) {
+        let skill = record.data["source"]["label"].as_str().and_then(portable_origin);
+        if skill.as_ref() != Some(file) {
+            return Ok(Imported::OtherOrigin { file: file.clone(), skill });
+        }
+    }
+    Ok(Imported::Done(store.import(&skill_ns(skill_id), backup.docs(), mode)?))
 }
 
 /// Importa i dati di una skill da un file scelto dall'utente nella finestra del sistema.
 /// Come `skill_export`: solo dalla pagina dell'app, mai dal ponte. `None` se l'utente annulla.
+///
+/// Se il backup viene da un altro repository non entra nulla, e la risposta è
+/// `{ confirm: { ticket, fileOrigin, skillOrigin } }`: l'interfaccia chiede all'utente e,
+/// al sì, richiama il comando con quel biglietto in `origin_ticket`. Allora non si apre
+/// nessuna finestra: si rilegge il file di prima e si rifanno tutti i controlli (se nel
+/// frattempo è cambiato, conta com'è adesso). Le regole del biglietto: `files::PendingImport`.
 #[tauri::command]
-pub async fn skill_import(app: AppHandle, state: State<'_, AppState>, token: String, id: String, mode: String) -> Result<Option<Value>> {
+pub async fn skill_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+    id: String,
+    mode: String,
+    origin_ticket: Option<String>,
+) -> Result<Option<Value>> {
     state.session.check(&token)?;
     approved_manifest(&state, &id)?;
     let mode = import_mode(&mode)?;
-    let Some(path) = files::ask_open(&app, &state, "Importa i dati")? else {
-        return Ok(None);
+    let (file, origin_confirmed) = match origin_ticket {
+        Some(ticket) => (state.imports.redeem(&ticket, &id, mode, std::time::Instant::now())?, true),
+        None => match files::ask_open(&app, &state, "Importa i dati")? {
+            Some(file) => (file, false),
+            None => return Ok(None),
+        },
     };
-    let bytes = backup::read_capped(&path, MAX_BACKUP_BYTES)?;
-    let outcome = {
+    let bytes = files::read(&app, &file, MAX_BACKUP_BYTES)?;
+    let imported = {
         // Nel file ci sono anche le impostazioni: una loro scrittura non deve infilarsi a metà.
         // E nemmeno una disinstallazione, tra il controllo e la scrittura.
         let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
-        import_backup(&state.store, &id, &bytes, mode, wall_ms())?
+        import_backup(&state.store, &id, &bytes, mode, wall_ms(), origin_confirmed)?
+    };
+    let outcome = match imported {
+        Imported::Done(outcome) => outcome,
+        Imported::OtherOrigin { file: file_origin, skill } => {
+            let ticket = state.imports.issue(&id, mode, file, std::time::Instant::now());
+            return Ok(Some(json!({ "confirm": { "ticket": ticket, "fileOrigin": file_origin, "skillOrigin": skill } })));
+        }
     };
     let ns = skill_ns(&id);
     for (collection, doc_id) in &outcome.written {
         notify(&app, &ns, collection, doc_id);
     }
-    Ok(Some(json!({ "imported": outcome.written.len(), "older": outcome.older, "same": outcome.same })))
+    Ok(Some(json!({ "imported": outcome.written.len(), "older": outcome.older, "same": outcome.same, "deleted": outcome.deleted })))
 }
 
 /// Apre un link nel browser di sistema. Il plugin non è esposto all'interfaccia:
@@ -848,13 +891,84 @@ mod tests {
 
     /// Un file di backup della skill `prova` con una nota, modificata all'ora indicata.
     fn file_di_backup(skill: &str, ms: u64) -> Vec<u8> {
+        file_con_provenienza(skill, ms, Value::Null)
+    }
+
+    fn file_con_provenienza(skill: &str, ms: u64, provenienza: Value) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "formato": "personal-backup", "versione": 1,
-            "skill": { "id": skill, "versione": "1.2.0", "provenienza": null },
+            "skill": { "id": skill, "versione": "1.2.0", "provenienza": provenienza },
             "esportato": "2026-11-27T18:42:10+01:00", "dispositivo": "PC Linux",
             "documenti": [{ "collection": "note", "id": "a", "data": { "testo": "dal file" }, "hlc": format!("{ms:012x}-0000-altro") }]
         }))
         .unwrap()
+    }
+
+    /// L'esito di un'importazione che non doveva chiedere conferme.
+    fn done(result: Result<Imported>) -> ImportOutcome {
+        match result.unwrap() {
+            Imported::Done(outcome) => outcome,
+            Imported::OtherOrigin { file, skill } => panic!("chiesta una conferma: file {file}, skill {skill:?}"),
+        }
+    }
+
+    #[test]
+    fn un_backup_di_un_altra_provenienza_non_entra_senza_conferma() {
+        let store = archivio();
+        installata(&store); // da `un_utente/skills`
+        let ns = skill_ns("prova");
+        store.put(&ns, "note", "b", &json!({ "testo": "la mia" })).unwrap();
+        let before = store.changes_since(0, 100).unwrap();
+        let now = wall_ms();
+        let bytes = file_con_provenienza("prova", now, json!("qualcun_altro/skills"));
+
+        for mode in [ImportMode::Merge, ImportMode::Restore] {
+            match import_backup(&store, "prova", &bytes, mode, now, false).unwrap() {
+                Imported::OtherOrigin { file, skill } => {
+                    assert_eq!((file.as_str(), skill.as_deref()), ("qualcun_altro/skills", Some("un_utente/skills")));
+                }
+                Imported::Done(_) => panic!("importato senza conferma"),
+            }
+            // Senza conferma non è cambiato nulla.
+            assert_eq!(store.changes_since(0, 100).unwrap(), before);
+        }
+        // Con la conferma entra.
+        let out = done(import_backup(&store, "prova", &bytes, ImportMode::Merge, now, true));
+        assert_eq!(out.written, [("note".to_string(), "a".to_string())]);
+    }
+
+    #[test]
+    fn la_stessa_provenienza_o_nessuna_non_chiedono_conferma() {
+        let now = wall_ms();
+        for provenienza in [json!("un_utente/skills"), Value::Null] {
+            let store = archivio();
+            installata(&store);
+            let out = done(import_backup(&store, "prova", &file_con_provenienza("prova", now, provenienza), ImportMode::Merge, now, false));
+            assert_eq!(out.written.len(), 1);
+        }
+    }
+
+    #[test]
+    fn una_skill_arrivata_da_una_cartella_chiede_conferma_per_un_backup_con_provenienza() {
+        // Di una cartella nel file non resta nulla (`portable_origin`): se il file una
+        // provenienza ce l'ha, non è la stessa.
+        let store = archivio();
+        let record = json!({ "id": "prova", "version": "1.2.0", "source": { "label": "/home/qualcuno/catalogo", "home": null } });
+        store.put(NS_LOCAL, "installed", "prova", &record).unwrap();
+        let now = wall_ms();
+        let result = import_backup(&store, "prova", &file_con_provenienza("prova", now, json!("un_utente/skills")), ImportMode::Merge, now, false).unwrap();
+        assert!(matches!(result, Imported::OtherOrigin { skill: None, .. }));
+        assert!(store.export_ns(&skill_ns("prova")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn un_file_non_valido_e_rifiutato_prima_di_chiedere_la_conferma() {
+        let store = archivio();
+        installata(&store);
+        let now = wall_ms();
+        let future = file_con_provenienza("prova", now + MAX_FUTURE_MS + 1, json!("qualcun_altro/skills"));
+        let error = import_backup(&store, "prova", &future, ImportMode::Merge, now, false).err().unwrap().to_string();
+        assert!(error.contains("oltre 24 ore nel futuro"), "{error}");
     }
 
     #[test]
@@ -870,8 +984,9 @@ mod tests {
         forget_skill(&store, "prova", true).unwrap();
         assert!(store.export_ns(&ns).unwrap().is_empty());
         installata(&store);
-        let out = import_backup(&store, "prova", &bytes, ImportMode::Merge, wall_ms()).unwrap();
-        assert_eq!((out.written.len(), out.older, out.same), (2, 0, 0));
+        // La provenienza scritta nel file è quella della skill installata: nessuna conferma.
+        let out = done(import_backup(&store, "prova", &bytes, ImportMode::Merge, wall_ms(), false));
+        assert_eq!((out.written.len(), out.older, out.deleted, out.same), (2, 0, 0, 0));
         assert_eq!(store.export_ns(&ns).unwrap(), before);
     }
 
@@ -889,9 +1004,12 @@ mod tests {
             (file_di_backup("prova", now + MAX_FUTURE_MS + 1), ImportMode::Merge, "oltre 24 ore nel futuro"),
             (b"non un backup".to_vec(), ImportMode::Merge, "non è un backup di Personal"),
             (vec![b' '; MAX_BACKUP_BYTES as usize + 1], ImportMode::Merge, "troppo grande"),
+            // Un file rimasto a metà (una scrittura interrotta): mai importato in parte.
+            (file_di_backup("prova", now)[..200].to_vec(), ImportMode::Merge, "non è un backup di Personal"),
+            (file_di_backup("prova", now)[..200].to_vec(), ImportMode::Restore, "non è un backup di Personal"),
         ];
         for (bytes, mode, why) in &rejected {
-            let error = import_backup(&store, "prova", bytes, *mode, now).unwrap_err().to_string();
+            let error = import_backup(&store, "prova", bytes, *mode, now, true).err().unwrap().to_string();
             assert!(error.contains(why), "{error}");
             assert_eq!(store.changes_since(0, 100).unwrap(), before, "{why}");
         }
@@ -906,7 +1024,7 @@ mod tests {
         let store = archivio();
         let bytes = file_di_backup("prova", wall_ms());
         for mode in [ImportMode::Merge, ImportMode::Restore] {
-            assert!(matches!(import_backup(&store, "prova", &bytes, mode, wall_ms()), Err(Error::NotFound(_))));
+            assert!(matches!(import_backup(&store, "prova", &bytes, mode, wall_ms(), true), Err(Error::NotFound(_))));
         }
         assert!(store.export_ns(&skill_ns("prova")).unwrap().is_empty());
     }
@@ -917,7 +1035,7 @@ mod tests {
         installata(&store);
         let now = wall_ms();
         let bytes = file_di_backup("prova", now + 10 * MAX_FUTURE_MS);
-        let out = import_backup(&store, "prova", &bytes, ImportMode::Restore, now).unwrap();
+        let out = done(import_backup(&store, "prova", &bytes, ImportMode::Restore, now, false));
         assert_eq!(out.written, [("note".to_string(), "a".to_string())]);
         // La data scritta è di adesso e di questo dispositivo, non quella del file.
         let doc = store.get(&skill_ns("prova"), "note", "a").unwrap().unwrap();
