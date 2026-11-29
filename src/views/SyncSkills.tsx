@@ -72,9 +72,12 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
       case "versioni_diverse":
         return `Versioni diverse: aggiorna ${nameOf(s.id)} su ${device(s.stato.dispositivo)} (lì c'è la ${s.stato.versione}).`;
       case "ok":
-        return null;
+        return s.altri.length === 0 ? "Nessun dispositivo abbinato l'ha installata dallo stesso repository." : null;
     }
   };
+
+  // Accesa, ma i suoi dati non vanno da nessuna parte: lo si dice prima del motivo.
+  const idle = (s: SkillSync) => s.attiva && s.stato.tipo !== "conflitto" && (s.stato.tipo === "catalogo_locale" || s.stato.tipo === "in_attesa" || s.altri.length === 0);
 
   return (
     <section className="page settings sync-skills" aria-busy={skills === null}>
@@ -101,7 +104,12 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
             <input type="checkbox" id={`sync-${s.id}`} checked={s.attiva && s.stato.tipo !== "conflitto"} onChange={() => (s.stato.tipo === "conflitto" ? setChoosing({ skill: s, scelta: "unisci" }) : toggle(s))} />
             {nameOf(s.id)}
           </label>
-          {note(s) && <p className={"help" + (["ok", "in_attesa", "catalogo_locale"].includes(s.stato.tipo) ? "" : " is-warn")}>{note(s)}</p>}
+          {note(s) && (
+            <p className={"help" + (["ok", "in_attesa", "catalogo_locale"].includes(s.stato.tipo) ? "" : " is-warn")} id={`sync-note-${s.id}`}>
+              {idle(s) && <strong>Accesa, ma nessun dispositivo la scambia. </strong>}
+              {note(s)}
+            </p>
+          )}
           {s.stato.tipo === "conflitto" && (
             <button type="button" className="btn" onClick={() => setChoosing({ skill: s, scelta: "unisci" })}>
               Scegli di nuovo

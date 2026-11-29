@@ -12,6 +12,8 @@ export type SyncCode = (typeof SYNC_CODES)[number];
 export type DeviceState =
   | { tipo: "mai" }
   | { tipo: "sincronizzato"; quando: number }
+  /** Finita, ma non tutto è passato: backup automatici non riusciti, documenti troppo grandi. */
+  | { tipo: "in_parte"; quando: number; backup: string[]; non_mandati: number }
   | { tipo: "in_corso" }
   | { tipo: "non_raggiungibile" }
   | { tipo: "rifiutato" }
@@ -39,6 +41,9 @@ export type SkillSync = {
   backupPieno: boolean;
 };
 
+/** Perché qui non si ascolta. */
+export type Silent = "nessuna_rete" | "non_privato" | "rete_diversa" | "nessun_abbinato" | "ascolto_fallito";
+
 export type LogEntry = { quando: number; tipo: string; dispositivo: string | null; skill: string | null; volte: number; via: string | null };
 
 export type SyncStatus =
@@ -46,6 +51,7 @@ export type SyncStatus =
   | {
       disponibile: true;
       ascolto: { indirizzo: string; porta: number } | null;
+      silenzio: Silent | null;
       dispositivi: Device[];
       richiesta: number | null;
       unione: { impronta: string; esito: "attesa" | "accettato" | { errore: SyncCode } } | null;

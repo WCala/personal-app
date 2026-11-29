@@ -37,6 +37,9 @@ const FIND: Duration = Duration::from_millis(1500);
 pub enum DeviceState {
     Mai,
     Sincronizzato { quando: i64 },
+    /// Finita, ma non tutto è passato: le skill il cui backup automatico non è riuscito (i
+    /// loro dati restano com'erano) e i documenti troppo grandi per essere mandati.
+    InParte { quando: i64, backup: Vec<String>, non_mandati: usize },
     InCorso,
     NonRaggiungibile,
     Rifiutato,
@@ -44,6 +47,22 @@ pub enum DeviceState {
     Rimosso,
     /// Un altro abbinato chiede di rimuoverlo: in attesa della conferma dell'utente.
     Sospeso { da: String },
+}
+
+/// Perché qui non si ascolta: per dirlo all'utente con le parole giuste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Silent {
+    /// Nessuna rete (nessuna rotta predefinita).
+    NessunaRete,
+    /// La rete non dà un indirizzo privato (192.168…, 10…, 172.16–31…).
+    NonPrivato,
+    /// Non è la rete di un abbinamento.
+    ReteDiversa,
+    /// Nessun dispositivo abbinato, e nessun abbinamento in corso: non c'è nulla da dire.
+    NessunAbbinato,
+    /// La rete è quella giusta, ma non si riesce ad aprire la porta.
+    AscoltoFallito,
 }
 
 enum Poke {
@@ -72,7 +91,12 @@ struct HubState {
     devices: HashMap<String, DeviceState>,
     network: Option<Network>,
     listening: Option<(Ipv4Addr, u16)>,
+    /// Con `listening` vuoto: perché.
+    silent: Option<Silent>,
     tasks: Vec<JoinHandle<()>>,
+    /// Chi risponde alla ricerca su questa rete: le chiavi si rileggono dopo un abbinamento
+    /// o una revoca.
+    responder: Option<Arc<net::Responder>>,
     ask: Option<Ask>,
     next_ask: u64,
     join: Option<JoinView>,
@@ -181,9 +205,27 @@ pub fn start(app: &AppHandle, data_dir: &std::path::Path) -> Result<()> {
 
 /// La rete su cui si è: quella della rotta predefinita, o loopback con `--sync-ip`.
 fn current_network() -> Option<Network> {
+    find_network().ok()
+}
+
+fn find_network() -> std::result::Result<Network, Silent> {
     match crate::dev::options().sync_ip {
-        Some(ip) => Some(Network { iface: "lo".into(), ip, prefix: 8, broadcast: None }),
-        None => net::default_network(),
+        Some(ip) => Ok(Network { iface: "lo".into(), ip, prefix: 8, broadcast: None }),
+        None => net::find_network().map_err(|e| match e {
+            net::NoNetwork::NoRoute => Silent::NessunaRete,
+            net::NoNetwork::NotPrivate => Silent::NonPrivato,
+        }),
+    }
+}
+
+/// Perché non si ascolta su `net` (prima di provarci): `None` se si deve ascoltare.
+fn silent_on(net: &std::result::Result<Network, Silent>, peers: &[Peer], pairing: bool) -> Option<Silent> {
+    let any = pairing || peers.iter().any(|p| !p.revoked);
+    match net {
+        _ if !any => Some(Silent::NessunAbbinato),
+        Err(why) => Some(*why),
+        Ok(n) if net::should_listen(n, peers, pairing) => None,
+        Ok(_) => Some(Silent::ReteDiversa),
     }
 }
 
@@ -208,6 +250,13 @@ impl Hub {
         let _ = self.app.emit("sync-status", ());
     }
 
+    /// Dopo un abbinamento o una revoca: chi risponde alla ricerca rilegge le chiavi.
+    fn forget_keys(&self) {
+        if let Some(r) = &self.st.lock().unwrap().responder {
+            r.forget_keys();
+        }
+    }
+
     fn set_device(&self, id: &str, s: DeviceState) {
         self.st.lock().unwrap().devices.insert(id.to_string(), s);
         self.emit();
@@ -220,12 +269,20 @@ impl Hub {
 
     /// Ascolta se la rete lo permette, e solo lì; al cambio di rete si riaggancia.
     async fn check_network(self: &Arc<Self>, events: &mpsc::UnboundedSender<NetEvent>) {
-        let net = current_network();
+        let net = find_network();
         let peers = self.eng.peers().unwrap_or_default();
-        let want = net.as_ref().filter(|n| net::should_listen(n, &peers, self.eng.pairing())).cloned();
+        let silent = silent_on(&net, &peers, self.eng.pairing());
+        let want = net.ok().filter(|_| silent.is_none());
         let same = {
-            let st = self.st.lock().unwrap();
-            st.network == want && (want.is_none() || st.listening.is_some())
+            let mut st = self.st.lock().unwrap();
+            let same = st.network == want && (want.is_none() || st.listening.is_some());
+            if same && want.is_none() && st.silent != silent {
+                st.silent = silent;
+                drop(st);
+                self.emit();
+                return;
+            }
+            same
         };
         if same {
             return;
@@ -233,6 +290,7 @@ impl Hub {
         let old: Vec<JoinHandle<()>> = {
             let mut st = self.st.lock().unwrap();
             st.listening = None;
+            st.silent = silent;
             st.network = want.clone();
             std::mem::take(&mut st.tasks)
         };
@@ -245,6 +303,12 @@ impl Hub {
         };
         let preferred = crate::dev::options().sync_port.or_else(|| self.saved_port());
         let Ok((listener, port)) = net::listen(net.ip, preferred).await else {
+            // Si riprova al prossimo controllo della rete (fra 5 s): `network` torna vuota.
+            {
+                let mut st = self.st.lock().unwrap();
+                st.silent = Some(Silent::AscoltoFallito);
+                st.network = None;
+            }
             self.emit();
             return;
         };
@@ -255,8 +319,11 @@ impl Hub {
         let gate = Gate::new(net::MAX_INCOMING, !net.ip.is_loopback());
         let mut tasks = vec![tauri::async_runtime::spawn(net::serve(self.eng.clone(), listener, gate, net.clone(), events.clone()))];
         // La ricerca: solo sulla rete vera (su loopback non c'è broadcast).
+        let mut responder = None;
         if !net.ip.is_loopback() {
             if let Ok((unicast, broadcast)) = net::udp_sockets(&net, net::PORT) {
+                let r = net::Responder::new();
+                responder = Some(r.clone());
                 let seen: Arc<dyn Fn(&str, SocketAddrV4) + Send + Sync> = {
                     let eng = self.eng.clone();
                     Arc::new(move |device: &str, addr: SocketAddrV4| {
@@ -264,14 +331,16 @@ impl Hub {
                     })
                 };
                 for sock in std::iter::once(unicast).chain(broadcast) {
-                    tasks.push(tauri::async_runtime::spawn(net::answer_queries(self.eng.clone(), Arc::new(sock), net.clone(), port, seen.clone())));
+                    tasks.push(tauri::async_runtime::spawn(net::answer_queries(self.eng.clone(), Arc::new(sock), net.clone(), port, r.clone(), seen.clone())));
                 }
             }
         }
         {
             let mut st = self.st.lock().unwrap();
             st.listening = Some((net.ip, port));
+            st.silent = None;
             st.tasks = tasks;
+            st.responder = responder;
         }
         self.emit();
     }
@@ -325,7 +394,7 @@ impl Hub {
                 match self.eng.sync_with(stream, &peer.device_id).await {
                     Ok(r) => {
                         again |= r.rerun;
-                        state = DeviceState::Sincronizzato { quando: now_ms() as i64 };
+                        state = done(&r);
                         break;
                     }
                     Err(e @ (SyncError::Disconnected | SyncError::Timeout | SyncError::Protocol(_) | SyncError::Identity)) if !skip_last && !net.ip.is_loopback() => {
@@ -363,6 +432,7 @@ impl Hub {
                         st.ask = None;
                     }
                 }
+                self.forget_keys();
                 if let Ok(Some(p)) = result {
                     // La rete di adesso: quella dell'ascolto può essere già stata azzerata
                     // (l'offerta si chiude con il sì, e il controllo della rete può passare prima).
@@ -375,7 +445,7 @@ impl Hub {
             NetEvent::Synced { result, .. } => {
                 if let Ok(r) = &result {
                     if !r.peer.is_empty() {
-                        self.set_device(&r.peer, DeviceState::Sincronizzato { quando: now_ms() as i64 });
+                        self.set_device(&r.peer, done(r));
                     }
                     if r.rerun {
                         let _ = self.poke.send(Poke::Now);
@@ -384,6 +454,16 @@ impl Hub {
                 self.emit();
             }
         }
+    }
+}
+
+/// Lo stato dopo una sessione finita: «Sincronizzato», o «in parte» con i motivi.
+fn done(r: &core::SessionReport) -> DeviceState {
+    let quando = now_ms() as i64;
+    if r.backup_failed.is_empty() && r.skipped == 0 {
+        DeviceState::Sincronizzato { quando }
+    } else {
+        DeviceState::InParte { quando, backup: r.backup_failed.clone(), non_mandati: r.skipped }
     }
 }
 
@@ -456,7 +536,7 @@ fn device_json(p: &Peer, st: Option<&DeviceState>, store: &Store, names: &HashMa
         .and_then(|d| d.data.get("platform").and_then(Value::as_str).filter(|x| matches!(*x, "linux" | "windows" | "android")).map(String::from));
     let stato = match (&p.suspended_via, p.revoked) {
         (_, true) => DeviceState::Rimosso,
-        (Some(via), false) => DeviceState::Sospeso { da: names.get(via).cloned().unwrap_or_else(|| "un altro dispositivo".into()) },
+        (Some(via), false) => DeviceState::Sospeso { da: names.get(via).cloned().unwrap_or_else(|| "Un altro dispositivo".into()) },
         (None, false) => st.cloned().unwrap_or(DeviceState::Mai),
     };
     json!({ "id": p.device_id, "nome": p.name, "piattaforma": platform, "stato": stato })
@@ -474,6 +554,7 @@ pub fn sync_status(state: State<'_, AppState>, token: String) -> Result<Value> {
     Ok(json!({
         "disponibile": true,
         "ascolto": st.listening.map(|(ip, port)| json!({ "indirizzo": ip.to_string(), "porta": port })),
+        "silenzio": st.silent,
         "dispositivi": devices,
         "richiesta": st.ask.as_ref().map(|a| a.id),
         "unione": st.join,
@@ -496,7 +577,10 @@ pub async fn sync_pair_start(state: State<'_, AppState>, token: String) -> Resul
     let code = h.eng.pair_offer(&[net.ip], port).map_err(err)?;
     let _ = h.poke.send(Poke::Net);
     for _ in 0..30 {
-        if let Some((_, p)) = h.st.lock().unwrap().listening {
+        // Solo l'ascolto sull'indirizzo scritto nel codice: uno rimasto sulla rete di prima
+        // (il controllo della rete non è ancora passato) non vale.
+        let listening = port_on(h.st.lock().unwrap().listening, net.ip);
+        if let Some(p) = listening {
             if p != port {
                 // La porta è cambiata: un codice nuovo con quella vera.
                 return finish_code(h.eng.pair_offer(&[net.ip], p).map_err(err)?);
@@ -507,6 +591,11 @@ pub async fn sync_pair_start(state: State<'_, AppState>, token: String) -> Resul
     }
     h.eng.cancel_pair();
     Err(Error::invalid("non_raggiungibile: non riesco ad ascoltare su questa rete"))
+}
+
+/// La porta su cui si ascolta, solo se l'ascolto è su `ip` (quello scritto nel codice).
+fn port_on(listening: Option<(Ipv4Addr, u16)>, ip: Ipv4Addr) -> Option<u16> {
+    listening.filter(|(at, _)| *at == ip).map(|(_, p)| p)
 }
 
 fn finish_code(code: String) -> Result<Value> {
@@ -581,6 +670,7 @@ pub async fn sync_pair_join(state: State<'_, AppState>, token: String, codice: S
                 let cidr = current_network().map(|n| n.cidr());
                 let _ = hub2.eng.set_peer_network(&p.device_id, cidr.as_deref(), Some(&addr.to_string()));
                 hub2.st.lock().unwrap().devices.insert(p.device_id.clone(), DeviceState::Mai);
+                hub2.forget_keys();
                 let _ = hub2.poke.send(Poke::Net);
                 let _ = hub2.poke.send(Poke::Now);
                 json!("accettato")
@@ -625,6 +715,7 @@ pub fn sync_revocation_answer(state: State<'_, AppState>, token: String, id: Str
     state.session.check(&token)?;
     let h = hub()?;
     h.eng.answer_revocation(&id, si).map_err(err)?;
+    h.forget_keys();
     h.set_device(&id, if si { DeviceState::Rimosso } else { DeviceState::Mai });
     if !si {
         let _ = h.poke.send(Poke::One(id));
@@ -637,6 +728,7 @@ pub fn sync_peer_remove(state: State<'_, AppState>, token: String, id: String) -
     state.session.check(&token)?;
     let h = hub()?;
     h.eng.remove_peer(&id).map_err(err)?;
+    h.forget_keys();
     h.set_device(&id, DeviceState::Rimosso);
     // La revoca va agli altri abbinati alla prossima sessione: subito.
     let _ = h.poke.send(Poke::Now);
@@ -707,10 +799,7 @@ pub fn sync_elsewhere(state: State<'_, AppState>, token: String) -> Result<Vec<V
 fn local_or_ip(repo: &str) -> bool {
     let Ok(url) = tauri::Url::parse(repo) else { return false };
     let Some(host) = url.host_str() else { return false };
-    host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().is_ok()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
+    host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().is_ok() || personal_core::registry::is_local_domain(host)
 }
 
 #[derive(Deserialize)]
@@ -742,12 +831,51 @@ mod tests {
 
     #[test]
     fn un_repository_che_punta_a_questa_macchina_o_a_un_ip_non_si_propone() {
-        for r in ["http://127.0.0.1:8000/", "https://192.168.1.5/skills/", "https://[::1]/x/", "http://localhost/", "https://nas.local/s/", "https://a.localhost/"] {
+        for r in ["http://127.0.0.1:8000/", "https://192.168.1.5/skills/", "https://[::1]/x/", "http://localhost/", "https://nas.local/s/", "https://a.localhost/", "https://nas.lan./s/", "https://[::ffff:127.0.0.1]/s/"] {
             assert!(local_or_ip(r), "{r}");
         }
         for r in ["WCala/personal-skills", "https://esempio.it/skills/"] {
             assert!(!local_or_ip(r), "{r}");
         }
+    }
+
+    #[test]
+    fn il_codice_aspetta_l_ascolto_sull_indirizzo_che_contiene() {
+        let (casa, prima) = (Ipv4Addr::new(192, 168, 1, 20), Ipv4Addr::new(10, 0, 0, 7));
+        assert_eq!(port_on(Some((prima, 47821)), casa), None, "ancora sulla rete di prima");
+        assert_eq!(port_on(None, casa), None);
+        assert_eq!(port_on(Some((casa, 47822)), casa), Some(47822));
+    }
+
+    #[test]
+    fn una_sessione_finita_in_parte_lo_dice_con_i_motivi() {
+        let r = core::SessionReport { complete: true, ..Default::default() };
+        assert!(matches!(done(&r), DeviceState::Sincronizzato { .. }));
+        let r = core::SessionReport { complete: true, backup_failed: vec!["note".into()], skipped: 2, ..Default::default() };
+        match done(&r) {
+            DeviceState::InParte { backup, non_mandati, .. } => assert_eq!((backup, non_mandati), (vec!["note".to_string()], 2)),
+            s => panic!("{s:?}"),
+        }
+        let j = serde_json::to_value(done(&r)).unwrap();
+        assert_eq!(j["tipo"], "in_parte");
+        assert_eq!(j["non_mandati"], 2);
+    }
+
+    #[test]
+    fn perche_non_si_ascolta() {
+        let casa = Network { iface: "wlp1s0".into(), ip: Ipv4Addr::new(192, 168, 1, 20), prefix: 24, broadcast: None };
+        let mut tel = Peer {
+            public: vec![1; 32], device_id: "tel".into(), name: "Telefono".into(), epoch: String::new(), recv_cursor: 0, noskip_until: 0,
+            last_sync: None, skills: vec![], revoked: false, network: Some("192.168.1.0/24".into()), addr: None, suspended_via: None,
+        };
+        assert_eq!(silent_on(&Ok(casa.clone()), &[tel.clone()], false), None);
+        assert_eq!(silent_on(&Err(Silent::NonPrivato), &[tel.clone()], false), Some(Silent::NonPrivato));
+        assert_eq!(silent_on(&Err(Silent::NessunaRete), &[tel.clone()], true), Some(Silent::NessunaRete));
+        tel.network = Some("10.0.0.0/24".into());
+        assert_eq!(silent_on(&Ok(casa.clone()), &[tel.clone()], false), Some(Silent::ReteDiversa));
+        assert_eq!(silent_on(&Ok(casa.clone()), &[tel.clone()], true), None, "un abbinamento in corso ascolta anche qui");
+        assert_eq!(silent_on(&Err(Silent::NonPrivato), &[], false), Some(Silent::NessunAbbinato), "senza abbinati non c'è nulla da dire");
+        assert_eq!(serde_json::to_value(Silent::AscoltoFallito).unwrap(), "ascolto_fallito");
     }
 
     #[test]

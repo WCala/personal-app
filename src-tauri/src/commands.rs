@@ -14,7 +14,6 @@ use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, Impor
 use personal_core::{Error, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -179,18 +178,15 @@ async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>,
         sources.push(status);
     }
 
-    let origins: HashMap<String, String> = state
-        .store
-        .list(NS_APP, "origins", None, None)?
-        .into_iter()
-        .filter_map(|d| Some((d.id, d.data.get("source")?.as_str()?.to_string())))
-        .collect();
+    // Solo le provenienze scritte qui legano una skill al suo repository; quelle arrivate da
+    // un altro dispositivo non scelgono il repository né chiedono conferme: si mostrano.
+    let (origins, suggested) = state.store.origins()?;
     let merged = catalog::merge(&indices, &origins);
     let labels: Vec<String> = indices.iter().map(|(l, _)| l.clone()).collect();
 
     let mut slot = state.view.lock().unwrap();
     changed |= slot.as_ref().is_none_or(|v| v.labels != labels);
-    let view = Arc::new(CatalogView { repos: ready, merged, labels, maintainers });
+    let view = Arc::new(CatalogView { repos: ready, merged, labels, maintainers, suggested });
     *slot = Some(view.clone());
     Ok((view, sources, changed))
 }
@@ -227,6 +223,7 @@ pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<V
             v["source"] = source_json(registry);
             v["creator"] = json!(creator(&s.entry, view.maintainers[s.source].as_deref(), registry));
             v["originChanged"] = json!(s.origin_changed);
+            v["originElsewhere"] = json!(view.suggested.get(&s.entry.manifest.id).filter(|o| **o != registry.source().label()));
             v
         })
         .collect();
@@ -339,16 +336,28 @@ pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String
         let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         forget_skill(&state.store, &id, delete_data)?;
     }
-    // Con i dati se ne vanno anche i backup automatici della sincronizzazione.
-    #[cfg(all(target_os = "linux", debug_assertions))]
-    {
-        if delete_data {
-            crate::sync::data_deleted(&id)?;
-        }
-        crate::sync::uninstalled();
-    }
-    notify(&app, NS_LOCAL, "installed", &id);
-    Ok(())
+    finish_uninstall(
+        || {
+            // Con i dati se ne vanno anche i backup automatici della sincronizzazione.
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            {
+                crate::sync::uninstalled();
+                if delete_data {
+                    crate::sync::data_deleted(&id)?;
+                }
+            }
+            Ok(())
+        },
+        || notify(&app, NS_LOCAL, "installed", &id),
+    )
+}
+
+/// Dopo aver tolto la skill: l'avviso parte sempre, anche se ciò che resta da pulire non
+/// riesce (la skill è già tolta, e l'interfaccia non deve mostrarla ancora installata).
+fn finish_uninstall(cleanup: impl FnOnce() -> Result<()>, notify: impl FnOnce()) -> Result<()> {
+    let r = cleanup();
+    notify();
+    r
 }
 
 /// Come si chiama questo dispositivo in un file di backup, finché l'utente non gli dà un nome.
@@ -727,6 +736,14 @@ mod tests {
             "permissions": permissions, "net": { "allow": allow },
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn tolta_la_skill_l_avviso_parte_anche_se_la_pulizia_non_riesce() {
+        let mut avvisato = false;
+        let r = finish_uninstall(|| Err(Error::invalid("backup: cartella non leggibile")), || avvisato = true);
+        assert!(r.is_err());
+        assert!(avvisato);
     }
 
     #[test]

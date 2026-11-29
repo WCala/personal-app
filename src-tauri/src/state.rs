@@ -45,6 +45,8 @@ pub struct CatalogView {
     pub labels: Vec<String>,
     /// Chi cura ciascun repository, se lo dichiara.
     pub maintainers: Vec<Option<String>>,
+    /// Le provenienze arrivate da un altro dispositivo: solo un suggerimento da mostrare.
+    pub suggested: HashMap<String, String>,
 }
 
 pub struct AppState {

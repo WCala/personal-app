@@ -418,6 +418,11 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
               skill.source.label
             )}
           </p>
+          {skill.originElsewhere && (
+            <p className="help" id="origin-elsewhere">
+              Su un altro dispositivo arriva da {skill.originElsewhere}: è solo un'indicazione, qui si installa da {skill.source.label}. I dati passano tra i due solo se il repository è lo stesso.
+            </p>
+          )}
         </aside>
       </div>
 

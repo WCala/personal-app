@@ -187,13 +187,17 @@ pub(crate) fn log(conn: &Connection, now_ms: u64, kind: &str, device: Option<&st
     log_via(conn, now_ms, kind, device, skill, None)
 }
 
+/// Le voci che si ripetono a ogni sessione: dello stesso dispositivo (e della stessa skill)
+/// nell'ultima ora stanno su una riga sola, contate.
+const NOISY: [&str; 3] = ["sessione_rifiutata", "backup_non_riuscito", "non_mandati"];
+
 pub(crate) fn log_via(conn: &Connection, now_ms: u64, kind: &str, device: Option<&str>, skill: Option<&str>, via: Option<&str>) -> Result<()> {
     // Le sessioni rifiutate dallo stesso dispositivo nell'ultima ora stanno su una riga sola,
     // anche se in mezzo ce ne sono altre.
-    let same: Option<i64> = if kind == "sessione_rifiutata" {
+    let same: Option<i64> = if NOISY.contains(&kind) {
         conn.query_row(
-            "SELECT n FROM sync_log WHERE kind = ?1 AND device IS ?2 AND at >= ?3 ORDER BY n DESC LIMIT 1",
-            params![kind, device, now_ms as i64 - 3_600_000],
+            "SELECT n FROM sync_log WHERE kind = ?1 AND device IS ?2 AND skill IS ?3 AND at >= ?4 ORDER BY n DESC LIMIT 1",
+            params![kind, device, skill, now_ms as i64 - 3_600_000],
             |r| r.get(0),
         )
         .optional()?
@@ -208,9 +212,10 @@ pub(crate) fn log_via(conn: &Connection, now_ms: u64, kind: &str, device: Option
             conn.execute("INSERT INTO sync_log (at, kind, device, skill, via) VALUES (?1, ?2, ?3, ?4, ?5)", params![now_ms as i64, kind, device, skill, via])?;
         }
     }
-    // Le sessioni rifiutate non fanno uscire dal registro revoche, abbinamenti e conflitti:
-    // ognuno dei due gruppi tiene le sue ultime 100 righe.
-    for cond in ["kind = 'sessione_rifiutata'", "kind != 'sessione_rifiutata'"] {
+    // Le sessioni rifiutate o finite in parte non fanno uscire dal registro revoche,
+    // abbinamenti e conflitti: ognuno dei due gruppi tiene le sue ultime 100 righe.
+    let noisy = NOISY.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
+    for cond in [format!("kind IN ({noisy})"), format!("kind NOT IN ({noisy})")] {
         conn.execute(&format!("DELETE FROM sync_log WHERE {cond} AND n NOT IN (SELECT n FROM sync_log WHERE {cond} ORDER BY n DESC LIMIT 100)"), [])?;
     }
     Ok(())

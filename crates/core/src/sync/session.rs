@@ -178,7 +178,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
             self.report.events += 1;
         }
         for id in r.failed {
-            self.report.problems.push(format!("Backup automatico di «{id}» non riuscito: i suoi dati restano com'erano"));
+            if !self.report.backup_failed.contains(&id) {
+                self.report.backup_failed.push(id);
+            }
         }
         Ok(())
     }
@@ -338,6 +340,13 @@ pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch:
     }
     let conn = eng.store.conn();
     conn.execute("UPDATE sync_peers SET last_sync = ?1 WHERE public = ?2", rusqlite::params![eng.now() as i64, turn.peer.public])?;
+    // Una sessione finita in parte resta nel registro (una riga per ora e per motivo).
+    for id in &turn.report.backup_failed {
+        identity::log(&conn, eng.now(), "backup_non_riuscito", Some(&turn.peer.device_id), Some(id))?;
+    }
+    if turn.report.skipped > 0 {
+        identity::log(&conn, eng.now(), "non_mandati", Some(&turn.peer.device_id), None)?;
+    }
     turn.report.complete = true;
     Ok(turn.report)
 }

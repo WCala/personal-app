@@ -1,22 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Confirm from "../components/Confirm";
 import Icon from "../components/Icon";
-import { minutes, syncMessage, type Device, type DeviceState, type PairOffer, type PairRequest, type SyncStatus } from "../lib/sync";
-import type { Backend } from "../lib/types";
+import { minutes, syncMessage, type Device, type DeviceState, type PairOffer, type PairRequest, type Silent, type SyncStatus } from "../lib/sync";
+import type { Backend, Installed } from "../lib/types";
 
-type Props = { backend: Backend; dev: boolean; onBack: () => void };
+type Props = { backend: Backend; dev: boolean; installed: Installed[]; onBack: () => void };
 
 const PLATFORM: Record<string, string> = { linux: "Linux", windows: "Windows", android: "Android" };
 
 const when = (ms: number) => new Date(ms).toLocaleString("it-IT", { dateStyle: "short", timeStyle: "short" });
 
 /** Lo stato di un dispositivo, con parole che dicono che cosa fare. */
-function describe(s: DeviceState, nome: string): string {
+function describe(s: DeviceState, nome: string, skillName: (id: string) => string): string {
   switch (s.tipo) {
     case "mai":
       return "Mai sincronizzato.";
     case "sincronizzato":
       return `Sincronizzato il ${when(s.quando)}.`;
+    case "in_parte": {
+      const why = [
+        ...s.backup.map((id) => `il backup automatico di ${skillName(id)} non è riuscito, e i suoi dati qui restano com'erano (controlla lo spazio libero e la cartella dei backup automatici)`),
+        ...(s.non_mandati > 0 ? [s.non_mandati === 1 ? "un documento troppo grande non è partito" : `${s.non_mandati} documenti troppo grandi non sono partiti`] : []),
+      ];
+      return `Sincronizzato in parte il ${when(s.quando)}: ${why.join("; ")}.`;
+    }
     case "in_corso":
       return "Sincronizzazione in corso…";
     case "non_raggiungibile":
@@ -28,7 +35,7 @@ function describe(s: DeviceState, nome: string): string {
     case "rimosso":
       return "Sei stato rimosso da questo dispositivo.";
     case "sospeso":
-      return `${s.da} chiede di rimuoverlo. Finché non scegli, la sincronizzazione con lui è sospesa.`;
+      return `${s.da} chiede di rimuoverlo. Finché non scegli, la sincronizzazione con questo dispositivo è sospesa.`;
   }
 }
 
@@ -41,6 +48,17 @@ const LOG: Record<string, string> = {
   revoca_rifiutata: "Rimozione rifiutata",
   sessione_rifiutata: "Sessione rifiutata",
   conflitto: "Scelte in conflitto",
+  backup_non_riuscito: "Backup automatico non riuscito: dati non sostituiti",
+  non_mandati: "Documenti troppo grandi, non mandati",
+};
+
+/** Perché qui non si ascolta, con che cosa fare. */
+const SILENT: Record<Silent, string | null> = {
+  nessun_abbinato: null,
+  nessuna_rete: "Nessuna rete: collegati alla Wi-Fi di casa.",
+  non_privato: "Questa rete non dà a Personal un indirizzo privato (come 192.168…): qui non ascolta. Succede con alcune reti pubbliche e con i collegamenti del telefono.",
+  rete_diversa: "Su questa rete non sei in ascolto: non è quella in cui hai abbinato i dispositivi.",
+  ascolto_fallito: "Su questa rete non riesco ad ascoltare: forse un altro programma usa la porta. Riprovo da solo fra poco.",
 };
 
 /** Il QR, disegnato dalla matrice dei moduli su un canvas (mai come HTML). */
@@ -76,7 +94,7 @@ function Fingerprint({ value }: { value: string }) {
   );
 }
 
-export default function Devices({ backend, dev, onBack }: Props) {
+export default function Devices({ backend, dev, installed, onBack }: Props) {
   const [status, setStatus] = useState<SyncStatus | null>(null);
   const [error, setError] = useState("");
   const [offer, setOffer] = useState<PairOffer | null>(null);
@@ -172,14 +190,19 @@ export default function Devices({ backend, dev, onBack }: Props) {
 
   const devices = status?.dispositivi ?? [];
   const names = Object.fromEntries(devices.map((d) => [d.id, d.nome]));
+  const skillName = (id: string) => `«${installed.find((i) => i.id === id)?.name ?? id}»`;
 
   return (
     <section className="page settings devices" aria-busy={status === null}>
       {head}
       <p className="help">
         I dispositivi abbinati si scambiano i dati sulla stessa rete Wi-Fi, cifrati, senza passare da un server.
-        {status?.disponibile && !status.ascolto && " Su questa rete non sei in ascolto: non è quella dell'abbinamento."}
       </p>
+      {status?.disponibile && !status.ascolto && status.silenzio && SILENT[status.silenzio] && (
+        <p className="help is-warn" id="sync-silent">
+          {SILENT[status.silenzio]}
+        </p>
+      )}
       {error && (
         <p className="notice is-error" role="alert">
           {error}
@@ -197,7 +220,7 @@ export default function Devices({ backend, dev, onBack }: Props) {
                 <div className="device-main">
                   <strong>{d.nome}</strong>
                   {d.piattaforma && <span className="help">{PLATFORM[d.piattaforma] ?? d.piattaforma}</span>}
-                  <span className={"help device-state" + (["non_raggiungibile", "orologio", "rimosso", "rifiutato", "sospeso"].includes(d.stato.tipo) ? " is-warn" : "")}>{describe(d.stato, d.nome)}</span>
+                  <span className={"help device-state" + (["non_raggiungibile", "orologio", "rimosso", "rifiutato", "sospeso", "in_parte"].includes(d.stato.tipo) ? " is-warn" : "")}>{describe(d.stato, d.nome, skillName)}</span>
                   {d.stato.tipo === "non_raggiungibile" && (
                     <span className="help">Controlla che tutti e due siano sulla stessa Wi-Fi, che il firewall lasci passare Personal e che non sia una rete per ospiti.</span>
                   )}

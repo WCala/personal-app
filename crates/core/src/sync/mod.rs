@@ -283,8 +283,9 @@ pub struct SessionReport {
     pub complete: bool,
     /// È cambiata una scelta per skill: una sessione subito dopo la completa.
     pub rerun: bool,
-    /// Ciò che non è andato e va detto all'utente (senza contenuti né segreti).
-    pub problems: Vec<String>,
+    /// Le skill la cui sostituzione dei dati non è partita (il backup automatico non è
+    /// riuscito): i loro dati restano com'erano. Una volta ciascuna.
+    pub backup_failed: Vec<String>,
 }
 
 struct Offer {
@@ -453,10 +454,11 @@ impl SyncEngine {
     pub fn set_peer_network(&self, device_id: &str, network: Option<&str>, addr: Option<&str>) -> Result<(), SyncError> {
         let conn = self.store.conn();
         if let Some(n) = network {
-            conn.execute("UPDATE sync_peers SET network = ?1 WHERE device_id = ?2", rusqlite::params![n, device_id])?;
+            conn.execute("UPDATE sync_peers SET network = ?1 WHERE device_id = ?2 AND network IS NOT ?1", rusqlite::params![n, device_id])?;
         }
+        // Solo se cambia: una domanda di ricerca ripetuta non scrive nell'archivio.
         if let Some(a) = addr {
-            conn.execute("UPDATE sync_peers SET addr = ?1 WHERE device_id = ?2", rusqlite::params![a, device_id])?;
+            conn.execute("UPDATE sync_peers SET addr = ?1 WHERE device_id = ?2 AND addr IS NOT ?1", rusqlite::params![a, device_id])?;
         }
         Ok(())
     }
@@ -719,12 +721,27 @@ impl SyncEngine {
         let current = data::switches(&self.store.conn())?.remove(id);
         let in_conflict = data::conflicts(&self.store.conn())?.contains(id);
         let in_force = current.as_ref().map_or(data::GENESIS.to_string(), |s| s.generazione.clone());
+        let mut catena = current.as_ref().map_or_else(Vec::new, |s| s.catena.clone());
         let (generazione, base) = if sorgente.is_some() || in_conflict {
-            (identity::random_token()?, Some(in_force))
+            let g = identity::random_token()?;
+            // Una scelta che chiude un conflitto discende da tutte e due le generazioni: nella
+            // catena anche l'altra, così chi la aveva vede una scelta fatta dopo la sua.
+            if in_conflict {
+                for other in data::conflict_heads(&self.store.conn(), id)? {
+                    if other != in_force && !catena.iter().any(|(x, _)| *x == other) {
+                        catena.push((other, None));
+                    }
+                }
+            }
+            catena.push((g.clone(), Some(in_force)));
+            (g, catena.last().and_then(|l| l.1.clone()))
         } else {
+            if catena.is_empty() {
+                catena.push((in_force.clone(), None));
+            }
             (in_force, current.and_then(|s| s.base))
         };
-        data::write_switch(&self.store, id, &policy::Switch { attiva, sorgente, generazione, base })?;
+        data::write_switch(&self.store, id, &policy::Switch { attiva, sorgente, generazione, base, catena })?;
         let r = self.reconcile()?;
         for (ns, coll) in &r.emptied {
             (self.notify)(ns, coll);

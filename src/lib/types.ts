@@ -42,6 +42,8 @@ export type CatalogSkill = Manifest & {
   creator: string | null;
   /** La skill ha già dei dati, salvati quando arrivava da quest'altro repository. */
   originChanged: string | null;
+  /** Il repository da cui arriva su un altro dispositivo, se è diverso: solo un'indicazione. */
+  originElsewhere?: string | null;
 };
 
 export type SourceStatus = SourceRef & { ok: boolean; error?: string; name?: string | null; count: number };

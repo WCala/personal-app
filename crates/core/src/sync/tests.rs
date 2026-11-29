@@ -335,7 +335,7 @@ async fn un_abbinato_revocato_sa_di_essere_stato_rimosso_dentro_la_sessione() {
 }
 
 fn sw(attiva: bool, sorgente: Option<&str>, g: char, base: Option<char>) -> policy::Switch {
-    policy::Switch { attiva, sorgente: sorgente.map(String::from), generazione: g.to_string().repeat(32), base: base.map(|b| b.to_string().repeat(32)) }
+    policy::Switch::new(attiva, sorgente.map(String::from), g.to_string().repeat(32), base.map(|b| b.to_string().repeat(32)))
 }
 
 #[test]
@@ -364,10 +364,10 @@ fn il_destino_di_un_interruttore_arrivato() {
 #[test]
 fn due_scelte_in_conflitto_non_le_decide_l_orologio() {
     let store = store_with_peer("pc0000000001", &["tel000000001"]);
-    let mine = sw(true, Some("pc0000000001"), '1', None);
+    let mine = sw(true, Some("pc0000000001"), '1', Some('0'));
     data::write_switch(&store, "note", &mine).unwrap();
-    let theirs = sw(true, Some("tel000000001"), '2', None);
-    let v = json!({ "attiva": true, "sorgente": theirs.sorgente, "generazione": theirs.generazione, "base": null });
+    let theirs = sw(true, Some("tel000000001"), '2', Some('0'));
+    let v = json!({ "attiva": true, "sorgente": theirs.sorgente, "generazione": theirs.generazione, "base": theirs.base });
     // Anche con un HLC più recente del nostro, non vince.
     let out = apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", v, "tel000000001")]);
     assert_eq!(out.conflict_docs, [("note".to_string(), "1".repeat(32), "2".repeat(32))]);
@@ -400,10 +400,10 @@ fn i_backup_automatici_restano_nella_loro_cartella() {
     let store = Store::open_in_memory("pc0000000001").unwrap();
     store.put("skill:note", "note", "a", &json!({ "t": 1 })).unwrap();
     for id in ["../x", "/etc/passwd", "note\u{200b}", "no te", "", "..", "a/b"] {
-        assert!(data::auto_backup(&store, id, "PC", &dir, 3, 1).is_err(), "{id}");
+        assert!(data::auto_backup(&store.conn(), id, "PC", &dir, 3, 1).is_err(), "{id}");
         assert!(data::auto_backups(&dir, id).is_err(), "{id}");
     }
-    data::auto_backup(&store, "note", "PC", &dir, 3, 1).unwrap();
+    data::auto_backup(&store.conn(), "note", "PC", &dir, 3, 1).unwrap();
     // Un collegamento con il nome giusto non si conta e non si cancella.
     std::fs::write(root.join("fuori.json"), b"x").unwrap();
     #[cfg(unix)]
@@ -411,7 +411,7 @@ fn i_backup_automatici_restano_nella_loro_cartella() {
     // Uno ogni 8 giorni: oltre gli ultimi 3, quelli più vecchi di 7 giorni se ne vanno.
     let giorni = |d: u64| 1 + d * 8 * 24 * 60 * 60 * 1000;
     for d in 1..5 {
-        data::auto_backup(&store, "note", "PC", &dir, 3, giorni(d)).unwrap();
+        data::auto_backup(&store.conn(), "note", "PC", &dir, 3, giorni(d)).unwrap();
     }
     let left = data::auto_backups(&dir, "note").unwrap();
     assert_eq!(left.iter().map(|(_, t)| *t).collect::<Vec<_>>(), [giorni(2), giorni(3), giorni(4)]);
@@ -430,11 +430,11 @@ fn i_backup_di_meno_di_7_giorni_restano_fino_a_10_poi_la_sostituzione_non_parte(
     let ora = 100 * 24 * 60 * 60 * 1000;
     // Un'ora uno dall'altro: tutti recenti, nessuno si cancella, anche oltre gli ultimi 3.
     for i in 0..10 {
-        data::auto_backup(&store, "note", "PC", &dir, 3, ora + i * 3_600_000).unwrap();
+        data::auto_backup(&store.conn(), "note", "PC", &dir, 3, ora + i * 3_600_000).unwrap();
     }
     assert_eq!(data::auto_backups(&dir, "note").unwrap().len(), 10);
     // L'undicesimo non si fa: la sostituzione non parte.
-    assert!(data::auto_backup(&store, "note", "PC", &dir, 3, ora + 11 * 3_600_000).is_err());
+    assert!(data::auto_backup(&store.conn(), "note", "PC", &dir, 3, ora + 11 * 3_600_000).is_err());
     assert!(!data::auto_backup_room(&dir, "note", 3, ora + 11 * 3_600_000).unwrap());
     assert_eq!(data::auto_backups(&dir, "note").unwrap().len(), 10);
     // Passati 7 giorni dal primo, c'è di nuovo posto.
@@ -461,7 +461,7 @@ async fn identita_e_abbinati_non_finiscono_mai_in_un_backup() {
     pair(&pc, &tel).await;
     pc.store.put("skill:note", "note", "a", &json!({ "t": 1 })).unwrap();
     let dir = std::env::temp_dir().join(format!("personal-sync-{}", uuid::Uuid::new_v4().simple()));
-    data::auto_backup(&pc.store, "note", "PC", &dir, 3, 1).unwrap();
+    data::auto_backup(&pc.store.conn(), "note", "PC", &dir, 3, 1).unwrap();
     let (file, _) = data::auto_backups(&dir, "note").unwrap().remove(0);
     let text = std::fs::read_to_string(file).unwrap();
     let conn = pc.store.conn();
@@ -495,4 +495,130 @@ fn una_revoca_vale_solo_per_l_abbinamento_che_conosceva_chi_l_ha_scritta() {
     // Senza chiave: rifiutata.
     let out = apply(&store, "tel000000001", vec![doc("app", "revoked", "altro0000001", json!({ "quando": paired + 1 }), "tel000000001")]);
     assert_eq!(out.rejected, 1);
+}
+
+#[test]
+fn cio_che_una_skill_scrive_durante_il_backup_automatico_non_va_perso() {
+    // Una scelta con il telefono come sorgente: qui backup, poi svuotamento. Intanto la skill
+    // scrive: ogni documento scritto deve stare nel backup o nell'archivio dopo.
+    let store = Arc::new(store_with_peer("pc0000000001", &["tel000000001"]));
+    let pezzo = "x".repeat(1000);
+    for i in 0..3000 {
+        store.put("skill:note", "note", &format!("v{i:05}"), &json!({ "t": pezzo })).unwrap();
+    }
+    let g = "1".repeat(32);
+    store.put("app", "sync_skill", "note", &json!({ "attiva": true, "sorgente": "tel000000001", "generazione": g, "base": data::GENESIS })).unwrap();
+    let dir = std::env::temp_dir().join(format!("personal-backup-{}", uuid::Uuid::new_v4().simple()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (store, stop) = (store.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) || n < 50 {
+                store.put("skill:note", "note", &format!("w{n:05}"), &json!({ "t": 1 })).unwrap();
+                n += 1;
+            }
+            n
+        })
+    };
+    std::thread::sleep(Duration::from_millis(5));
+    let out = data::reconcile(&store, "pc0000000001", "PC", &dir, 3, crate::store::wall_ms()).unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let written = writer.join().unwrap();
+    assert!(out.failed.is_empty());
+    let (file, _) = data::auto_backups(&dir, "note").unwrap().remove(0);
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("\"v02999\""));
+    for n in 0..written {
+        let id = format!("w{n:05}");
+        let kept = text.contains(&format!("\"{id}\"")) || store.get("skill:note", "note", &id).unwrap().is_some();
+        assert!(kept, "{id} di {written} perso");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Un interruttore con una catena: `catena` dalla più vecchia, l'ultima è la testa.
+fn chain(attiva: bool, sorgente: Option<&str>, catena: &[(char, Option<char>)]) -> policy::Switch {
+    let rep = |c: char| c.to_string().repeat(32);
+    let catena: Vec<(String, Option<String>)> = catena.iter().map(|(g, b)| (rep(*g), b.map(rep))).collect();
+    let (g, b) = catena.last().unwrap().clone();
+    policy::Switch { attiva, sorgente: sorgente.map(String::from), generazione: g, base: b, catena }
+}
+
+#[test]
+fn due_scelte_di_fila_offline_contro_una_sono_un_conflitto() {
+    use data::{switch_fate, SwitchFate::*};
+    // Il PC, offline, sceglie due volte con una sorgente (1 poi 2, da 0); il telefono una (3, da 0).
+    let pc = chain(true, Some("pc"), &[('1', Some('0')), ('2', Some('1'))]);
+    let tel = chain(true, Some("tel"), &[('3', Some('0'))]);
+    assert_eq!(switch_fate(Some(&pc), &tel), Conflict);
+    assert_eq!(switch_fate(Some(&tel), &pc), Conflict);
+    // Chi ha ancora la 0 vede due scelte fatte dopo la sua.
+    let vecchio = chain(true, None, &[('0', None)]);
+    assert_eq!(switch_fate(Some(&vecchio), &pc), Descendant);
+    // La 1 il PC l'ha già sostituita.
+    assert_eq!(switch_fate(Some(&pc), &chain(true, Some("pc"), &[('1', Some('0'))])), Known);
+    // Otto passi offline si vedono ancora; oltre, nulla in comune: decide l'orologio.
+    let otto: Vec<(char, Option<char>)> = "abcdefgh".chars().zip("0abcdefg".chars().map(Some)).collect();
+    assert_eq!(switch_fate(Some(&tel), &chain(true, Some("pc"), &otto)), Conflict);
+    let nove: Vec<(char, Option<char>)> = "bcdefghi".chars().zip("abcdefgh".chars().map(Some)).collect();
+    assert_eq!(switch_fate(Some(&tel), &chain(true, Some("pc"), &nove)), Newer);
+}
+
+#[test]
+fn la_catena_viaggia_ed_e_controllata() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    let ok = |catena: serde_json::Value, g: &str, b: Option<&str>| data::parse_switch(&json!({ "attiva": true, "sorgente": null, "generazione": g, "base": b, "catena": catena }));
+    let (g1, g2) = ("1".repeat(32), "2".repeat(32));
+    assert!(ok(json!([{ "generazione": g1, "base": null }, { "generazione": g2, "base": g1 }]), &g2, Some(&g1)).is_some());
+    // L'ultimo anello non è la testa, troppi anelli, un anello storto, vuota: non vale.
+    assert!(ok(json!([{ "generazione": g2, "base": g1 }, { "generazione": g1, "base": null }]), &g2, Some(&g1)).is_none());
+    let lunga: Vec<_> = (0..9).map(|_| json!({ "generazione": g2, "base": g1 })).collect();
+    assert!(ok(json!(lunga), &g2, Some(&g1)).is_none());
+    assert!(ok(json!([{ "generazione": "x", "base": null }, { "generazione": g2, "base": g1 }]), &g2, Some(&g1)).is_none());
+    assert!(ok(json!([]), &g2, Some(&g1)).is_none());
+    // Scritta, tiene solo le ultime 8.
+    let tante: Vec<(char, Option<char>)> = "123456789a".chars().zip(std::iter::once(None).chain("123456789".chars().map(Some))).collect();
+    data::write_switch(&store, "note", &chain(true, None, &tante)).unwrap();
+    let letta = &data::switches(&store.conn()).unwrap()["note"];
+    assert_eq!(letta.catena.len(), data::CHAIN);
+    assert_eq!(letta.generazione, "a".repeat(32));
+}
+
+#[test]
+fn uno_spegnimento_piu_recente_non_lo_annulla_una_scelta_che_discende() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    let g0 = "0".repeat(32);
+    // Il telefono riaccende con una sorgente (generazione 1 dalla 0), prima; qui, dopo, si spegne.
+    let mut theirs = doc("app", "sync_skill", "note", json!({ "attiva": true, "sorgente": "tel000000001", "generazione": "1".repeat(32), "base": g0 }), "tel000000001");
+    theirs.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() - 60_000);
+    data::write_switch(&store, "note", &policy::Switch::new(false, None, g0.clone(), None)).unwrap();
+    let out = apply(&store, "tel000000001", vec![theirs.clone()]);
+    assert_eq!(out.conflict_docs.len(), 1, "è un conflitto");
+    assert!(!data::switches(&store.conn()).unwrap()["note"].attiva, "lo spegnimento resta");
+    // Spenta prima della scelta del telefono: la scelta entra.
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    data::write_switch(&store, "note", &policy::Switch::new(false, None, g0, None)).unwrap();
+    theirs.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() + 1000);
+    let out = apply(&store, "tel000000001", vec![theirs]);
+    assert!(out.conflict_docs.is_empty());
+    assert!(data::switches(&store.conn()).unwrap()["note"].attiva);
+}
+
+#[test]
+fn la_provenienza_di_un_altro_dispositivo_e_solo_un_suggerimento() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    // Installata qui da A e poi tolta tenendo i dati: la provenienza scritta qui resta.
+    store.put("app", "origins", "lista", &json!({ "source": "a/skills" })).unwrap();
+    let mut d = doc("app", "origins", "lista", json!({ "source": "b/skills" }), "tel000000001");
+    d.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() + 1000);
+    apply(&store, "tel000000001", vec![d]);
+    let (here, elsewhere) = store.origins().unwrap();
+    assert_eq!(here.get("lista").map(String::as_str), Some("a/skills"), "non la sostituisce");
+    assert!(elsewhere.is_empty());
+    // Mai vista qui: entra, ma tra i suggerimenti, non tra le provenienze che legano.
+    apply(&store, "tel000000001", vec![doc("app", "origins", "note", json!({ "source": "b/skills" }), "tel000000001")]);
+    let (here, elsewhere) = store.origins().unwrap();
+    assert!(!here.contains_key("note"));
+    assert_eq!(elsewhere.get("note").map(String::as_str), Some("b/skills"));
 }

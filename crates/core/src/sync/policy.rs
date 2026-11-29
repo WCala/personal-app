@@ -14,9 +14,26 @@ pub struct Switch {
     pub attiva: bool,
     pub sorgente: Option<String>,
     pub generazione: String,
-    /// La generazione che questa scelta ha sostituito: due scelte con la stessa base e
-    /// generazioni diverse sono in conflitto.
+    /// La generazione che questa scelta ha sostituito.
     pub base: Option<String>,
+    /// Le ultime generazioni (al più `data::CHAIN`), ciascuna con la sua base, dalla più
+    /// vecchia; l'ultima è questa. Due scelte sono in conflitto se nessuna delle due catene
+    /// contiene la testa dell'altra ma hanno una generazione in comune.
+    pub catena: Vec<(String, Option<String>)>,
+}
+
+impl Switch {
+    /// Un interruttore con la catena fatta solo di sé (come quelli scritti prima della catena).
+    #[cfg(test)]
+    pub fn new(attiva: bool, sorgente: Option<String>, generazione: String, base: Option<String>) -> Self {
+        let catena = vec![(generazione.clone(), base.clone())];
+        Self { attiva, sorgente, generazione, base, catena }
+    }
+
+    /// Se `g` è in questa catena, come generazione o come base.
+    pub fn knows(&self, g: &str) -> bool {
+        self.catena.iter().any(|(x, b)| x == g || b.as_deref() == Some(g))
+    }
 }
 
 /// Ciò che serve per decidere, fotografato all'inizio della sessione (e dopo una pagina che
@@ -247,7 +264,7 @@ mod tests {
     #[test]
     fn con_la_sincronizzazione_spenta_o_in_conflitto_la_skill_non_viaggia() {
         let mut c = ctx();
-        c.switches.insert("note".into(), Switch { attiva: false, sorgente: None, generazione: "0".repeat(32), base: None });
+        c.switches.insert("note".into(), Switch::new(false, None, "0".repeat(32), None));
         assert!(!c.may_send("pc", "skill:note", "note", "a", false));
         assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Reject);
         assert!(!c.may_send_full("skill:note", None));
@@ -273,7 +290,7 @@ mod tests {
     fn con_una_sorgente_entra_solo_da_chi_ha_la_generazione() {
         let mut c = ctx();
         let g = "1".repeat(32);
-        c.switches.insert("note".into(), Switch { attiva: true, sorgente: Some("pc".into()), generazione: g.clone(), base: None });
+        c.switches.insert("note".into(), Switch::new(true, Some("pc".into()), g.clone(), None));
         assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Ignore);
         c.peer_holds.insert(("skill:note".into(), g));
         assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Accept);

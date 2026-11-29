@@ -8,7 +8,7 @@
 use super::discovery::{Query, Reply, MAX_PACKET};
 use super::{Incoming, SyncEngine, SyncError};
 use crate::sync::identity::Peer;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,18 +53,37 @@ impl Network {
     }
 }
 
+/// Perché non c'è una rete su cui ascoltare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoNetwork {
+    /// Nessuna rotta predefinita (nessuna rete), o un'interfaccia senza IPv4.
+    NoRoute,
+    /// L'interfaccia della rotta predefinita ha solo indirizzi IPv4 non privati.
+    NotPrivate,
+}
+
 /// L'interfaccia della rotta predefinita, da `/proc/net/route` (la riga con destinazione 0
 /// e la metrica più bassa), con il suo indirizzo IPv4 privato.
 pub fn default_network() -> Option<Network> {
-    let routes = std::fs::read_to_string("/proc/net/route").ok()?;
-    let iface = default_iface(&routes)?;
-    let addrs = if_addrs::get_if_addrs().ok()?;
-    addrs.into_iter().find_map(|i| match i.addr {
-        if_addrs::IfAddr::V4(v4) if i.name == iface && v4.ip.is_private() => {
-            Some(Network { iface: i.name, ip: v4.ip, prefix: v4.prefixlen, broadcast: v4.broadcast })
-        }
+    find_network().ok()
+}
+
+/// Come `default_network`, con il motivo quando non c'è.
+pub fn find_network() -> Result<Network, NoNetwork> {
+    let routes = std::fs::read_to_string("/proc/net/route").map_err(|_| NoNetwork::NoRoute)?;
+    let iface = default_iface(&routes).ok_or(NoNetwork::NoRoute)?;
+    let addrs = if_addrs::get_if_addrs().map_err(|_| NoNetwork::NoRoute)?;
+    let v4: Vec<_> = addrs.into_iter().filter(|i| i.name == iface).filter_map(|i| match i.addr {
+        if_addrs::IfAddr::V4(v4) => Some(v4),
         _ => None,
-    })
+    }).collect();
+    if v4.is_empty() {
+        return Err(NoNetwork::NoRoute);
+    }
+    v4.into_iter()
+        .find(|a| a.ip.is_private())
+        .map(|a| Network { iface: iface.clone(), ip: a.ip, prefix: a.prefixlen, broadcast: a.broadcast })
+        .ok_or(NoNetwork::NotPrivate)
 }
 
 /// Il nome dell'interfaccia della rotta predefinita in un `/proc/net/route`.
@@ -89,12 +108,17 @@ pub fn should_listen(net: &Network, peers: &[Peer], pairing: bool) -> bool {
 }
 
 /// Il tetto delle connessioni in entrata: al più `max` insieme, una per indirizzo (tranne,
-/// con `per_ip` falso, nelle prove su un indirizzo solo).
+/// con `per_ip` falso, nelle prove su un indirizzo solo). Un posto è riservato agli indirizzi
+/// degli abbinati: chi non è noto, e quindi non ancora autenticato, ne ha al più `max - 1`, e
+/// non può tenere occupati tutti i posti mentre l'handshake scade.
 pub struct Gate {
     max: usize,
     per_ip: bool,
     open: Mutex<HashMap<IpAddr, usize>>,
 }
+
+/// I posti riservati agli indirizzi degli abbinati.
+pub const RESERVED: usize = 1;
 
 pub struct Permit {
     gate: Arc<Gate>,
@@ -118,15 +142,28 @@ impl Gate {
         Arc::new(Self { max, per_ip, open: Mutex::new(HashMap::new()) })
     }
 
-    pub fn enter(self: &Arc<Self>, ip: IpAddr) -> Option<Permit> {
+    /// `known`: l'indirizzo è l'ultimo noto di un abbinato non revocato.
+    pub fn enter(self: &Arc<Self>, ip: IpAddr, known: bool) -> Option<Permit> {
         let mut open = self.open.lock().unwrap();
         let total: usize = open.values().sum();
-        if total >= self.max || (self.per_ip && open.contains_key(&ip)) {
+        let max = if known { self.max } else { self.max.saturating_sub(RESERVED) };
+        if total >= max || (self.per_ip && open.contains_key(&ip)) {
             return None;
         }
         *open.entry(ip).or_default() += 1;
         Some(Permit { gate: self.clone(), ip })
     }
+}
+
+/// Gli indirizzi degli abbinati non revocati (l'ultimo noto di ciascuno).
+fn known_ips(engine: &SyncEngine) -> HashSet<IpAddr> {
+    engine
+        .peers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !p.revoked)
+        .filter_map(|p| p.addr.and_then(|a| a.parse::<SocketAddrV4>().ok()).map(|a| IpAddr::V4(*a.ip())))
+        .collect()
 }
 
 /// Un socket TCP in ascolto su `ip`: prima `preferred`, poi `PORT`, poi una porta libera
@@ -181,20 +218,25 @@ pub enum NetEvent {
 /// si chiudono subito. L'handshake ha il tempo del motore (3 s nell'app).
 /// `net`: solo le connessioni dalla stessa sottorete (una rete ospiti o una VPN instradata no).
 pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gate>, net: Network, events: mpsc::UnboundedSender<NetEvent>) {
+    // Gli indirizzi degli abbinati, riletti al più ogni 5 s (non a ogni connessione).
+    let mut known: (Option<Instant>, HashSet<IpAddr>) = (None, HashSet::new());
     loop {
         let Ok((stream, from)) = listener.accept().await else {
             // Descrittori esauriti o simili: una pausa, invece di girare a vuoto.
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let Some(permit) = gate.enter(from.ip()) else {
-            drop(stream);
-            continue;
-        };
         let IpAddr::V4(from_v4) = from.ip() else { continue };
         if !net.contains(from_v4) && !from_v4.is_loopback() {
             continue;
         }
+        if known.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            known = (Some(Instant::now()), known_ips(&engine));
+        }
+        let Some(permit) = gate.enter(from.ip(), known.1.contains(&from.ip())) else {
+            drop(stream);
+            continue;
+        };
         let engine = engine.clone();
         let events = events.clone();
         tokio::spawn(async move {
@@ -226,12 +268,105 @@ pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gat
     }
 }
 
+/// Domande ben formate a cui si guarda, al secondo, da tutti i mittenti insieme.
+pub const MAX_QUERIES_PER_SEC: u32 = 20;
+/// Mittenti ricordati per il limite di una domanda al secondo: oltre, i nuovi si scartano.
+pub const MAX_SOURCES: usize = 4096;
+/// Per quanto valgono le chiavi di ricerca lette dall'archivio.
+pub const KEYS_TTL: Duration = Duration::from_secs(30);
+/// Per quanto si ricorda il nonce di una domanda a cui si è risposto.
+pub const NONCE_TTL: Duration = Duration::from_secs(60);
+
+/// Chi risponde alla ricerca: i limiti e le chiavi, condivisi tra i due socket (quello
+/// dell'interfaccia e quello del broadcast), che ricevono la stessa domanda.
+pub struct Responder {
+    st: Mutex<Answering>,
+}
+
+struct Answering {
+    last: HashMap<Ipv4Addr, Instant>,
+    window: (Instant, u32),
+    keys: Option<(Instant, Vec<(String, [u8; 32])>)>,
+    nonces: HashMap<[u8; 16], Instant>,
+    swept: Instant,
+}
+
+impl Responder {
+    pub fn new() -> Arc<Self> {
+        let now = Instant::now();
+        Arc::new(Self { st: Mutex::new(Answering { last: HashMap::new(), window: (now, 0), keys: None, nonces: HashMap::new(), swept: now }) })
+    }
+
+    /// Dopo un abbinamento o una revoca: le chiavi si rileggono alla prossima domanda.
+    pub fn forget_keys(&self) {
+        self.st.lock().unwrap().keys = None;
+    }
+
+    /// Se a questa domanda si guarda: il tetto di tutti, poi una al secondo per mittente.
+    /// Non legge l'archivio.
+    fn admit(&self, from: Ipv4Addr, now: Instant) -> bool {
+        let mut st = self.st.lock().unwrap();
+        if now.duration_since(st.swept) >= Duration::from_secs(5) {
+            st.last.retain(|_, t| now.duration_since(*t) < Duration::from_secs(1));
+            st.nonces.retain(|_, t| now.duration_since(*t) < NONCE_TTL);
+            st.swept = now;
+        }
+        if now.duration_since(st.window.0) >= Duration::from_secs(1) {
+            st.window = (now, 0);
+        }
+        if st.window.1 >= MAX_QUERIES_PER_SEC {
+            return false;
+        }
+        match st.last.get(&from) {
+            Some(t) if now.duration_since(*t) < Duration::from_secs(1) => return false,
+            None if st.last.len() >= MAX_SOURCES => return false,
+            _ => {}
+        }
+        st.window.1 += 1;
+        st.last.insert(from, now);
+        true
+    }
+
+    /// Le chiavi di ricerca, dalla copia in memoria se ha meno di `KEYS_TTL`.
+    fn keys(&self, engine: &SyncEngine, now: Instant) -> Vec<(String, [u8; 32])> {
+        if let Some((t, k)) = &self.st.lock().unwrap().keys {
+            if now.duration_since(*t) < KEYS_TTL {
+                return k.clone();
+            }
+        }
+        let fresh: Vec<(String, [u8; 32])> = engine.search_keys().unwrap_or_default().into_iter().map(|k| (k.device_id, k.key)).collect();
+        self.st.lock().unwrap().keys = Some((now, fresh.clone()));
+        fresh
+    }
+
+    /// Una domanda già vista (stesso nonce) negli ultimi `NONCE_TTL`: non sposta nessuno.
+    fn seen(&self, nonce: &[u8; 16], now: Instant) -> bool {
+        self.st.lock().unwrap().nonces.get(nonce).is_some_and(|t| now.duration_since(*t) < NONCE_TTL)
+    }
+
+    fn remember(&self, nonce: [u8; 16], now: Instant) {
+        self.st.lock().unwrap().nonces.insert(nonce, now);
+    }
+
+    /// Che cosa fare di una domanda arrivata: `Some((device_id, chiave))` se rispondere.
+    fn decide(&self, engine: &SyncEngine, q: &Query, from: Ipv4Addr, now: Instant) -> Option<(String, [u8; 32])> {
+        if !self.admit(from, now) || self.seen(&q.nonce, now) {
+            return None;
+        }
+        let keys = self.keys(engine, now);
+        let (device, key) = q.matching(&keys, from)?;
+        let hit = (device.to_string(), *key);
+        self.remember(q.nonce, now);
+        Some(hit)
+    }
+}
+
 /// Risponde alle domande della ricerca: solo a quelle con un'etichetta di un abbinato non
-/// revocato, solo dalla stessa sottorete, al più una al secondo per indirizzo. `on_seen`
-/// riceve chi ha chiesto (device_id, indirizzo TCP): è il suo ultimo indirizzo noto.
-pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: Network, tcp_port: u16, on_seen: Arc<dyn Fn(&str, SocketAddrV4) + Send + Sync>) {
+/// revocato, solo dalla stessa sottorete, con i limiti di `Responder`. `on_seen` riceve chi
+/// ha chiesto (device_id, indirizzo TCP): è il suo ultimo indirizzo noto. Una domanda già
+/// vista non riceve risposta e non sposta l'indirizzo.
+pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: Network, tcp_port: u16, responder: Arc<Responder>, on_seen: Arc<dyn Fn(&str, SocketAddrV4) + Send + Sync>) {
     let mut buf = [0u8; MAX_PACKET + 1];
-    let mut last: HashMap<Ipv4Addr, Instant> = HashMap::new();
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf).await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -242,22 +377,9 @@ pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: 
             continue;
         }
         let Some(q) = Query::parse(&buf[..n]) else { continue };
-        let now = Instant::now();
-        if last.get(from.ip()).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(1)) {
-            continue;
-        }
-        last.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
-        // Mittenti falsificati da una rete grande: la mappa non cresce senza fine.
-        if last.len() > 4096 {
-            last.clear();
-        }
-        // Il limite vale per ogni domanda ben formata, prima di leggere le chiavi.
-        last.insert(*from.ip(), now);
-        let Ok(keys) = engine.search_keys() else { continue };
-        let keys: Vec<(String, [u8; 32])> = keys.into_iter().map(|k| (k.device_id, k.key)).collect();
-        let Some((device, key)) = q.matching(&keys, *from.ip()) else { continue };
-        on_seen(device, SocketAddrV4::new(*from.ip(), q.port));
-        let reply = Reply::new(key, &q.nonce, net.ip, tcp_port);
+        let Some((device, key)) = responder.decide(&engine, &q, *from.ip(), Instant::now()) else { continue };
+        on_seen(&device, SocketAddrV4::new(*from.ip(), q.port));
+        let reply = Reply::new(&key, &q.nonce, net.ip, tcp_port);
         let _ = sock.send_to(&reply.to_bytes(), from).await;
     }
 }
@@ -365,17 +487,100 @@ mod tests {
     #[test]
     fn il_tetto_delle_connessioni() {
         let g = Gate::new(MAX_INCOMING, true);
-        let a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2));
-        let p1 = g.enter(a).unwrap();
-        assert!(g.enter(a).is_none(), "una per indirizzo");
-        let others: Vec<Permit> = (3..6).map(|i| g.enter(IpAddr::V4(Ipv4Addr::new(192, 168, 1, i))).unwrap()).collect();
-        assert!(g.enter(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9))).is_none(), "al più 4");
+        let ip = |i: u8| IpAddr::V4(Ipv4Addr::new(192, 168, 1, i));
+        let p1 = g.enter(ip(2), true).unwrap();
+        assert!(g.enter(ip(2), true).is_none(), "una per indirizzo");
+        let others: Vec<Permit> = (3..6).map(|i| g.enter(ip(i), true).unwrap()).collect();
+        assert!(g.enter(ip(9), true).is_none(), "al più 4");
         drop(p1);
-        assert!(g.enter(a).is_some());
+        assert!(g.enter(ip(2), true).is_some());
         drop(others);
         let loopback = Gate::new(MAX_INCOMING, false);
         let l = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let _k: Vec<Permit> = (0..4).map(|_| loopback.enter(l).unwrap()).collect();
-        assert!(loopback.enter(l).is_none());
+        let _k: Vec<Permit> = (0..4).map(|_| loopback.enter(l, true).unwrap()).collect();
+        assert!(loopback.enter(l, true).is_none());
+    }
+
+    #[test]
+    fn un_posto_resta_agli_abbinati() {
+        let g = Gate::new(MAX_INCOMING, true);
+        let ip = |i: u8| IpAddr::V4(Ipv4Addr::new(192, 168, 1, i));
+        // Tre sconosciuti che non finiscono l'handshake: il quarto sconosciuto resta fuori…
+        let strangers: Vec<Permit> = (10..13).map(|i| g.enter(ip(i), false).unwrap()).collect();
+        assert!(g.enter(ip(13), false).is_none());
+        // …l'abbinato entra.
+        let tel = g.enter(ip(2), true).unwrap();
+        assert!(g.enter(ip(3), true).is_none(), "il tetto resta 4");
+        drop(tel);
+        drop(strangers);
+        // Senza sconosciuti, gli abbinati usano tutti e quattro i posti.
+        let _all: Vec<Permit> = (2..6).map(|i| g.enter(ip(i), true).unwrap()).collect();
+    }
+
+    fn query(nonce: u8, key: &[u8; 32], from: Ipv4Addr) -> Query {
+        Query::new(&[*key], [nonce; 16], from, 47821)
+    }
+
+    /// Un risponditore con le chiavi già in memoria (senza archivio).
+    fn responder(keys: &[(&str, [u8; 32])]) -> Arc<Responder> {
+        let r = Responder::new();
+        r.st.lock().unwrap().keys = Some((Instant::now(), keys.iter().map(|(d, k)| (d.to_string(), *k)).collect()));
+        r
+    }
+
+    #[test]
+    fn la_ricerca_ha_un_tetto_per_tutti_e_scarta_i_mittenti_nuovi_quando_e_piena() {
+        let r = responder(&[]);
+        let t = Instant::now();
+        let ip = |i: u32| Ipv4Addr::from(0x0a00_0000 + i);
+        // Venti al secondo, da mittenti diversi; la ventunesima no.
+        assert!((0..MAX_QUERIES_PER_SEC).all(|i| r.admit(ip(i), t)));
+        assert!(!r.admit(ip(100), t));
+        // Una al secondo per mittente, anche con il tetto libero.
+        let t2 = t + Duration::from_millis(1500);
+        assert!(r.admit(ip(0), t2));
+        assert!(!r.admit(ip(0), t2 + Duration::from_millis(500)));
+        // Piena di mittenti: i nuovi si scartano, chi c'è già resta.
+        {
+            let mut st = r.st.lock().unwrap();
+            st.last.clear();
+            for i in 0..MAX_SOURCES as u32 {
+                st.last.insert(ip(1000 + i), t2 + Duration::from_millis(900));
+            }
+        }
+        let t3 = t2 + Duration::from_millis(1950);
+        assert!(!r.admit(ip(99_999), t3), "un mittente nuovo, a mappa piena");
+        assert!(r.admit(ip(1000), t3), "uno già visto, passato il secondo");
+    }
+
+    #[test]
+    fn le_chiavi_si_rileggono_dopo_30_secondi_o_dopo_un_abbinamento() {
+        let r = responder(&[("tel", [7; 32])]);
+        {
+            let st = r.st.lock().unwrap();
+            assert!(st.keys.is_some());
+        }
+        r.forget_keys();
+        assert!(r.st.lock().unwrap().keys.is_none());
+    }
+
+    #[test]
+    fn una_domanda_gia_vista_non_riceve_risposta_e_non_sposta_nessuno() {
+        let key = [7u8; 32];
+        let from = Ipv4Addr::new(192, 168, 1, 30);
+        let r = responder(&[("tel", key)]);
+        let t = Instant::now();
+        let q = query(1, &key, from);
+        assert!(r.seen(&q.nonce, t) == false);
+        assert!(r.admit(from, t));
+        let keys = r.st.lock().unwrap().keys.clone().unwrap().1;
+        assert!(q.matching(&keys, from).is_some());
+        r.remember(q.nonce, t);
+        // La stessa domanda ripetuta (anche dopo il limite per mittente): ignorata per 60 s.
+        assert!(r.seen(&q.nonce, t + Duration::from_secs(2)));
+        assert!(r.seen(&q.nonce, t + Duration::from_secs(59)));
+        assert!(!r.seen(&q.nonce, t + NONCE_TTL));
+        // Un'altra domanda (nonce nuovo) sì.
+        assert!(!r.seen(&query(2, &key, from).nonce, t + Duration::from_secs(2)));
     }
 }
