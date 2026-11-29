@@ -88,6 +88,7 @@ export const backend: Backend = {
     deviceCountry: deviceCountry(),
     skillBase: `${REGISTRY}/skills/`,
     registryLocked: true,
+    openSkillOnly: true,
   }),
   getDoc: async <T,>(scope: string, collection: string, id: string) => read<T>(scope, collection, id),
   putDoc: async (scope, collection, id, data) => void write(scope, collection, id, data),
@@ -161,6 +162,12 @@ export const backend: Backend = {
   async importSkill() {
     throw new Error("Disponibile solo nell'app");
   },
+
+  // In the browser preview Vite serves the skills' files: there is nothing to restrict.
+  async skillOpen() {
+    return 1;
+  },
+  async skillClose() {},
 
   async skillCall(skillId, method, params) {
     const ns = `skill:${skillId}`;

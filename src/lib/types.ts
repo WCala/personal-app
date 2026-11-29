@@ -80,6 +80,8 @@ export type AppInfo = {
   skillBase: string;
   /** Il repository è fissato dalla variabile PERSONAL_REGISTRY. */
   registryLocked: boolean;
+  /** skill:// serves only the skill the app opened (`skillOpen`): Linux and Android. */
+  openSkillOnly: boolean;
   /** Le pagine «Dispositivi» e «Sincronizzazioni» ci sono (fino alla fase 4: solo in sviluppo). */
   syncPages?: boolean;
   /** La sincronizzazione funziona qui (fino alla fase 4: sviluppo su Linux). */
@@ -152,6 +154,10 @@ export interface Backend {
   exportSkill(id: string): Promise<ExportOutcome | null>;
   importSkill(id: string, mode: ImportMode, originTicket?: string): Promise<ImportResult | null>;
   skillCall(skillId: string, method: string, params: unknown): Promise<unknown>;
+  /** The skill about to be shown in the frame: only its files are served. Returns its ticket. */
+  skillOpen(id: string): Promise<number>;
+  /** The frame of that opening is gone (its bridge already closed). */
+  skillClose(ticket: number): Promise<void>;
   skillUrl(skill: Installed, info: AppInfo): string;
   openExternal(url: string): Promise<void>;
   onStoreChanged(cb: (change: StoreChange) => void): () => void;

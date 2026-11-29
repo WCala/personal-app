@@ -1,5 +1,6 @@
 use crate::files::PendingImport;
 use crate::limiter::OpenLimiter;
+use crate::open_skill::OpenSkill;
 use crate::session::Session;
 use crate::webview::WebviewCheck;
 use personal_core::catalog::Merged;
@@ -86,6 +87,8 @@ pub struct AppState {
     pub installer: Installer,
     pub net: reqwest::Client,
     pub session: Session,
+    /// The skill shown in the app's frame: the only one whose files `skill://` serves.
+    pub open_skill: OpenSkill,
     /// Freno ai link che le skill chiedono di aprire nel browser.
     pub opens: OpenLimiter,
     /// Il paese ricavato all'avvio dalla lingua del sistema. Resta in memoria: nell'archivio
@@ -126,6 +129,7 @@ impl AppState {
             installer: Installer::new(data_dir.join("skills"))?,
             net: personal_core::net::client()?,
             session: Session::default(),
+            open_skill: OpenSkill::default(),
             opens: OpenLimiter::default(),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
             settings_lock: Mutex::new(()),
@@ -142,6 +146,7 @@ impl AppState {
     pub fn page_reloaded(&self) {
         self.session.reset();
         self.imports.clear();
+        self.open_skill.clear();
     }
 
     pub fn env_registries() -> Option<Vec<String>> {

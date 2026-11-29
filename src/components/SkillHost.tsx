@@ -77,6 +77,8 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
     };
   }, [backend, info.sync, skill.id]);
   const frame = useRef<HTMLIFrameElement>(null);
+  // The backend knows this skill is the one shown (`skillOpen` below): only then the frame.
+  const [shown, setShown] = useState(() => !info.openSkillOnly);
   const bridge = useRef<BridgeHandle | null>(null);
   // «Indietro» di Android chiude la skill, come la freccia nella barra.
   useBack(true, onBack);
@@ -121,7 +123,32 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
     };
     // Il colore si aggiorna con setAccent, senza ricollegare il riquadro.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [skill.id, skill.version, skill.present, info, backend]);
+  }, [skill.id, skill.version, skill.present, info, backend, shown]);
+
+  // The backend serves skill:// files only for the skill shown here (`protocol.rs`): it
+  // hears before the frame exists, and hears again after the bridge above is closed (on
+  // unmount, effects are cleaned up in the order they are declared).
+  useEffect(() => {
+    // Only where skill:// serves just the open skill (Linux, Android; `app_info`). Elsewhere
+    // (Windows, untested) the frame appears at once, as before (known issue 14).
+    if (!info.openSkillOnly) return;
+    let alive = true;
+    let ticket: number | null = null;
+    backend.skillOpen(skill.id).then(
+      (t) => {
+        ticket = t;
+        if (alive) setShown(true);
+        else backend.skillClose(t).catch(() => {});
+      },
+      (e) => alive && failed(e),
+    );
+    return () => {
+      alive = false;
+      setShown(false);
+      if (ticket !== null) backend.skillClose(ticket).catch(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backend, info.openSkillOnly, skill.id]);
 
   useEffect(() => bridge.current?.setAccent(accent), [accent]);
 
@@ -205,7 +232,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         </p>
       )}
 
-      {skill.present ? (
+      {skill.present && !shown ? null : skill.present ? (
         // sandbox senza allow-same-origin: la skill ha un'origine tutta sua, non può
         // toccare la pagina dell'app né leggere i dati delle altre skill.
         <iframe

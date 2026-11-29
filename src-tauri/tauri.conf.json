@@ -36,7 +36,7 @@
       "devCsp": {
         "default-src": "'self' 'unsafe-inline' 'unsafe-eval' data: blob: ws: http: https:",
         "connect-src": "'self' ipc: http://ipc.localhost ws: http:",
-        "frame-src": "skill: http://skill.localhost http://localhost:1420"
+        "frame-src": "skill: http://skill.localhost"
       }
     }
   },

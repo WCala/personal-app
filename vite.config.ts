@@ -75,8 +75,15 @@ function demoRegistry(): Plugin {
   };
 }
 
+// Only for the browser preview, `npm run dev` or `npm run preview` on their own: not when the
+// Tauri CLI runs `dev` for `tauri dev` (it sets TAURI_ENV_PLATFORM), nor when the e2e scripts
+// start Vite directly. There the real app is running, and a skill could bring the catalog's
+// other skills into its frame from here.
+const browserPreview =
+  ["dev", "preview"].includes(process.env.npm_lifecycle_event ?? "") && !process.env.TAURI_ENV_PLATFORM;
+
 export default defineConfig({
-  plugins: [react(), demoRegistry()],
+  plugins: [react(), ...(browserPreview ? [demoRegistry()] : [])],
   clearScreen: false,
   server: {
     port: 1420,

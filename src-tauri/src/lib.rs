@@ -3,7 +3,10 @@ mod commands;
 mod dev;
 mod files;
 mod limiter;
+#[cfg(target_os = "linux")]
+mod navigation;
 mod notices;
+mod open_skill;
 mod protocol;
 mod session;
 mod settings;
@@ -44,6 +47,9 @@ pub fn run() {
     // per aprirlo (`files.rs`). Come per `dialog`: solo dall'API Rust, nessun permesso.
     #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_fs::init());
+    // Linux only: where the webview may navigate, frames included (`navigation.rs`).
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(navigation::plugin());
     builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
@@ -120,6 +126,7 @@ pub fn run() {
             commands::skill_export,
             commands::skill_import,
             commands::skill_call,
+            commands::skill_open,
             commands::open_external,
             commands::settings_read,
             commands::settings_write,

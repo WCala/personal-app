@@ -6,7 +6,7 @@ use crate::state::{AppState, CatalogView, Repo};
 use personal_core::backup::{self, Backup, MAX_BACKUP_BYTES};
 use personal_core::catalog;
 use personal_core::country::effective_country;
-use personal_core::manifest::Manifest;
+use personal_core::manifest::{is_valid_id, Manifest};
 use personal_core::registry::{IndexEntry, Registry};
 use personal_core::net::NetRequest;
 use personal_core::settings;
@@ -72,6 +72,8 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         "deviceId": state.store.device_id(),
         "deviceCountry": state.device_country,
         "skillBase": skill_base,
+        // Whether skill:// serves only the open skill (`skill_open`): Linux and Android.
+        "openSkillOnly": cfg!(any(target_os = "linux", target_os = "android")),
         "registryLocked": AppState::env_registries().is_some(),
         // Fino alla fase 4: pagine della sincronizzazione solo nella build di sviluppo, e
         // funzionanti solo su Linux (altrove dicono «Non ancora disponibile»).
@@ -646,6 +648,24 @@ fn skill_settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, 
 fn approved_manifest(state: &AppState, skill_id: &str) -> Result<Manifest> {
     installed_doc(&state.store, skill_id)?;
     state.installer.manifest(skill_id)
+}
+
+/// Tells the backend which skill the app is about to show in its frame (`id`, answered
+/// with a ticket), or that the frame of an earlier opening is gone (`ticket`). The
+/// `skill://` protocol serves only the open skill's files (`protocol.rs`, known issue 14).
+/// It stays synchronous: it then runs on the main thread, one call after the other, and the
+/// order of the openings is what makes the tickets work.
+#[tauri::command]
+pub fn skill_open(state: State<'_, AppState>, token: String, id: Option<String>, ticket: Option<u32>) -> Result<Option<u32>> {
+    state.session.check(&token)?;
+    match (id, ticket) {
+        (Some(id), None) if is_valid_id(&id) => Ok(Some(state.open_skill.open(&id))),
+        (None, Some(ticket)) => {
+            state.open_skill.close(ticket);
+            Ok(None)
+        }
+        _ => Err(Error::invalid("Richiesta non valida")),
+    }
 }
 
 /// L'unica porta d'ingresso per le skill. L'interfaccia inoltra qui ogni richiesta
