@@ -47,16 +47,30 @@ fn mime(path: &str) -> &'static str {
     }
 }
 
-/// Where a skill may load from: only its own folder, in both forms of the address
-/// (skill://localhost on Linux, http://skill.localhost on Android), plus the exact path
-/// of the SDK. Neither `'self'` nor `skill:`: in a frame without allow-same-origin
-/// `'self'` stands for the whole skill://localhost, that is every installed skill.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// The address of the skills' files on each platform: `skill://localhost` on Linux,
+/// `http://skill.localhost` on Android (and Windows). The same as `skillBase` in `app_info`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const LINUX_BASE: &str = "skill://localhost/";
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const ANDROID_BASE: &str = "http://skill.localhost/";
+
+/// Where a skill may load from: only its own folder, plus the exact path of the SDK, at the
+/// address of this platform. Neither `'self'` nor a bare scheme: in a frame without
+/// allow-same-origin `'self'` stands for the whole host, that is every installed skill; nor
+/// the other platform's form, which on Linux would be a real server on this machine.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+fn folder_sources(base: &str, id: &str) -> String {
+    format!("{base}{id}/ {base}__sdk__/sdk.js")
+}
+
+#[cfg(target_os = "linux")]
 fn own_sources(id: &str) -> String {
-    format!(
-        "skill://localhost/{id}/ http://skill.localhost/{id}/ \
-         skill://localhost/__sdk__/sdk.js http://skill.localhost/__sdk__/sdk.js"
-    )
+    folder_sources(LINUX_BASE, id)
+}
+
+#[cfg(target_os = "android")]
+fn own_sources(id: &str) -> String {
+    folder_sources(ANDROID_BASE, id)
 }
 
 /// Elsewhere (Windows) the policy stays as it was: it cannot be tested there yet
@@ -169,8 +183,8 @@ mod tests {
         assert!(!connect.contains("https://"), "{connect}");
     }
 
-    // Every directive that loads something reaches only the skill's own folder and the SDK:
-    // no 'self', no bare scheme, no other skill (known issue 14).
+    // Every directive that loads something reaches only the skill's own folder and the SDK,
+    // at this platform's address: no 'self', no bare scheme, no other skill (known issue 14).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn csp_own_folder_only() {
@@ -178,24 +192,34 @@ mod tests {
             "id": "lista", "name": "Lista", "version": "1",
             "permissions": ["net"], "net": {"allow": ["www.allkeyshop.com"]}
         })));
-        let allowed = [
-            "skill://localhost/lista/",
-            "http://skill.localhost/lista/",
-            "skill://localhost/__sdk__/sdk.js",
-            "http://skill.localhost/__sdk__/sdk.js",
-        ];
+        let base = if cfg!(target_os = "linux") { LINUX_BASE } else { ANDROID_BASE };
+        let other = if cfg!(target_os = "linux") { ANDROID_BASE } else { LINUX_BASE };
+        let allowed = [format!("{base}lista/"), format!("{base}__sdk__/sdk.js")];
+        assert!(!csp.contains(other), "the other platform's address: {csp}");
         for name in ["script-src", "style-src", "img-src", "media-src", "font-src", "connect-src", "worker-src"] {
             let directive = csp.split("; ").find(|d| d.starts_with(name)).unwrap_or_else(|| panic!("{name} missing"));
             let sources: Vec<&str> = directive.split_whitespace().skip(1).collect();
-            for want in allowed {
-                assert!(sources.contains(&want), "{name}: {want} missing in {directive}");
+            for want in &allowed {
+                assert!(sources.contains(&want.as_str()), "{name}: {want} missing in {directive}");
             }
             for source in sources {
-                let ok = allowed.contains(&source)
+                let ok = allowed.iter().any(|a| a == source)
                     || ["'unsafe-inline'", "'wasm-unsafe-eval'", "data:", "blob:", "https://www.allkeyshop.com"].contains(&source);
                 assert!(ok, "{name}: unexpected source {source}");
             }
         }
+    }
+
+    // The Linux and Android forms differ only by their address, which is the one the app
+    // gives the frame (`skillBase` in `app_info`).
+    #[test]
+    fn csp_forms_aligned() {
+        let linux = folder_sources(LINUX_BASE, "lista");
+        let android = folder_sources(ANDROID_BASE, "lista");
+        assert_eq!(linux.replace(LINUX_BASE, ANDROID_BASE), android);
+        assert_eq!(linux, "skill://localhost/lista/ skill://localhost/__sdk__/sdk.js");
+        let app_info = include_str!("commands.rs");
+        assert!(app_info.contains(&format!("\"{ANDROID_BASE}\"")) && app_info.contains(&format!("\"{LINUX_BASE}\"")), "skillBase in app_info");
     }
 
     // An id that is not valid never reaches the policy.
