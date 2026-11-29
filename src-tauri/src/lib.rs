@@ -24,14 +24,19 @@ use tauri::Manager;
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 /// La pagina principale dell'app (non un riquadro di una skill).
-fn is_app_page(url: &tauri::Url) -> bool {
+fn is_app_page(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
     let skill = url.scheme() == protocol::SCHEME || url.host_str() == Some("skill.localhost");
     if skill {
         return false;
     }
     if cfg!(debug_assertions) {
-        // In sviluppo la pagina arriva dal server di Vite (anche da un altro host, su Android).
-        return matches!(url.scheme(), "tauri" | "http" | "https");
+        // In development only the dev server from the configuration, or the two addresses
+        // Tauri gives the app's own files (tauri://localhost on Linux, http://tauri.localhost
+        // on Android, also when it forwards the dev server there): a load of anything else
+        // never resets the session key.
+        let bundled = (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+            || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"));
+        return bundled || dev_url.is_some_and(|dev| dev.origin() == url.origin());
     }
     url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
 }
@@ -106,7 +111,8 @@ pub fn run() {
         })
         .register_uri_scheme_protocol(protocol::SCHEME, protocol::handle)
         .on_page_load(|webview, payload| {
-            if payload.event() == PageLoadEvent::Started && is_app_page(payload.url()) {
+            let dev_url = webview.config().build.dev_url.clone();
+            if payload.event() == PageLoadEvent::Started && is_app_page(payload.url(), dev_url.as_ref()) {
                 if let Some(state) = webview.try_state::<AppState>() {
                     state.page_reloaded();
                 }
@@ -178,6 +184,22 @@ fn webview_dir(app: &tauri::App) -> tauri::Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+
+    // In the development build only the dev server from the configuration, tauri://localhost
+    // and http://tauri.localhost are the app page: a load of anything else does not reset the
+    // session key (known issue 14, threat model defence 3).
+    #[test]
+    fn app_page_dev_build() {
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let dev = tauri::Url::parse(conf["build"]["devUrl"].as_str().unwrap()).unwrap();
+        let page = |s: &str| super::is_app_page(&tauri::Url::parse(s).unwrap(), Some(&dev));
+        for yes in [dev.as_str(), "tauri://localhost", "http://tauri.localhost/"] {
+            assert!(page(yes), "{yes}");
+        }
+        for no in ["http://127.0.0.1:8765/", "https://example.com/", "http://localhost:1421/", "tauri://evil/", "skill://localhost/note/index.html", "http://skill.localhost/note/index.html"] {
+            assert!(!page(no), "{no}");
+        }
+    }
 
     /// I comandi dei plugin non chiedono la chiave di sessione: li ferma solo la capability, e
     /// su Linux e Android un riquadro di skill potrebbe chiamarli come la pagina principale.
