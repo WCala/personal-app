@@ -33,6 +33,9 @@ const NET_CHECK: Duration = Duration::from_secs(5);
 const TAP_WAIT: Duration = Duration::from_secs(30);
 /// Dopo una scelta cambiata, la sessione si rifà con chi l'ha mandata (non con tutti).
 const RERUN_AFTER: Duration = Duration::from_secs(2);
+/// Dopo una sessione fallita (non perché ce n'era già una), un nuovo tentativo fra tanto:
+/// uno solo, invece di aspettare il giro dei 2 minuti.
+const RIPROVA_DOPO: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "tipo", rename_all = "snake_case")]
@@ -82,6 +85,14 @@ enum Motivo {
     Modifica,
     Tocco,
     Rerun,
+    /// Il nuovo tentativo dopo una sessione fallita.
+    Riprova,
+}
+
+/// Se dopo questo esito parte un nuovo tentativo (fra `RIPROVA_DOPO`): dopo un fallimento che
+/// non sia «occupato», e mai dopo un nuovo tentativo.
+fn da_riprovare(motivo: Motivo, r: &std::result::Result<(), SyncError>) -> bool {
+    motivo != Motivo::Riprova && matches!(r, Err(e) if *e != SyncError::Busy)
 }
 
 type Reply = oneshot::Sender<std::result::Result<(), SyncError>>;
@@ -375,7 +386,7 @@ impl Hub {
                     })
                 };
                 for sock in std::iter::once(unicast).chain(broadcast) {
-                    tasks.push(tauri::async_runtime::spawn(net::answer_queries(self.eng.clone(), Arc::new(sock), net.clone(), port, r.clone(), seen.clone())));
+                    tasks.push(tauri::async_runtime::spawn(net::answer_queries(self.eng.clone(), Arc::new(sock), net.clone(), port, r.clone(), seen.clone(), Some(diario()))));
                 }
             }
         }
@@ -414,9 +425,9 @@ impl Hub {
             };
             self.set_device(&peer.device_id, DeviceState::InCorso);
             let start = Instant::now();
-            let reach = net::Reach { net: &net, port, candidate, search: !net.ip.is_loopback(), targets: vec![] };
+            let reach = net::Reach { net: &net, port, candidate, search: !net.ip.is_loopback(), targets: vec![], diario: Some(diario()) };
             let a = net::sync_peer(&self.eng, &peer, reach).await;
-            log_line("uscita", Some(motivo), &peer.device_id, a.via, a.addr, start.elapsed(), &a.result);
+            log_line("uscita", Some(motivo), &peer.device_id, &net::strade_testo(&a.strade), a.addr, start.elapsed(), &a.result);
             {
                 let mut st = self.st.lock().unwrap();
                 if a.result.is_ok() {
@@ -439,6 +450,15 @@ impl Hub {
             results.insert(peer.device_id.clone(), a.result.map(|_| ()));
         }
         (reruns, results)
+    }
+
+    /// Fra `RIPROVA_DOPO`, un nuovo tentativo solo con `id`.
+    fn retry_later(&self, id: String) {
+        let poke = self.poke.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(RIPROVA_DOPO).await;
+            let _ = poke.send(Poke::One(id, Motivo::Riprova, None));
+        });
     }
 
     /// Fra `RERUN_AFTER`, una sessione solo con `id`.
@@ -481,7 +501,7 @@ impl Hub {
             }
             NetEvent::Synced { from, took, result } => {
                 let peer = result.as_ref().map(|r| r.peer.clone()).unwrap_or_default();
-                log_line("entrata", None, &peer, None, Some(SocketAddrV4::new(from, 0)), took, &result);
+                log_line("entrata", None, &peer, "-", Some(SocketAddrV4::new(from, 0)), took, &result);
                 if let Ok(r) = &result {
                     if !r.peer.is_empty() {
                         self.st.lock().unwrap().last_ok.insert(r.peer.clone(), now_ms() as i64);
@@ -502,18 +522,27 @@ impl Hub {
 /// Una riga su stderr per ogni sessione (solo nella build di sviluppo, come tutto questo
 /// modulo): chi l'ha aperta e perché, per quale strada, l'indirizzo, la durata, l'esito.
 /// Niente dati, chiavi o nomi scritti dall'altro: il dispositivo è il suo `device_id`.
-fn log_line(dir: &str, motivo: Option<Motivo>, device: &str, via: Option<net::Via>, addr: Option<SocketAddrV4>, took: Duration, result: &std::result::Result<core::SessionReport, SyncError>) {
-    let ms = now_ms();
-    // «AAAA-MM-GGTHH:MM:SS» in UTC, poi i millesimi.
-    let ora = personal_core::backup::local_time(ms / 1000, 0).map(|(t, _)| t.chars().take(19).collect::<String>()).unwrap_or_default();
+fn log_line(dir: &str, motivo: Option<Motivo>, device: &str, strade: &str, addr: Option<SocketAddrV4>, took: Duration, result: &std::result::Result<core::SessionReport, SyncError>) {
     let esito = match result {
         Ok(r) => format!("ok mandati={} ricevuti={} applicati={}{}", r.sent, r.received, r.applied, if r.rerun { " rerun" } else { "" }),
         Err(e) => format!("errore={}", core::code(e)),
     };
     let motivo = motivo.map_or("-".to_string(), |m| format!("{m:?}").to_lowercase());
-    let via = via.map_or("-".to_string(), |v| format!("{v:?}").to_lowercase());
     let addr = addr.map_or("-".to_string(), |a| if a.port() == 0 { a.ip().to_string() } else { a.to_string() });
-    eprintln!("[sync] {ora}.{:03}Z {dir} dispositivo={} motivo={motivo} via={via} indirizzo={addr} durata={}ms {esito}", ms % 1000, if device.is_empty() { "-" } else { device }, took.as_millis());
+    eprintln!("[sync] {} {dir} dispositivo={} motivo={motivo} via={strade} indirizzo={addr} durata={}ms {esito}", ora_registro(), if device.is_empty() { "-" } else { device }, took.as_millis());
+}
+
+/// «AAAA-MM-GGTHH:MM:SS.mmmZ», in UTC.
+fn ora_registro() -> String {
+    let ms = now_ms();
+    let ora = personal_core::backup::local_time(ms / 1000, 0).map(|(t, _)| t.chars().take(19).collect::<String>()).unwrap_or_default();
+    format!("{ora}.{:03}Z", ms % 1000)
+}
+
+/// Le righe della ricerca (domande ricevute e mandate, risposte), con l'ora, sullo stesso
+/// stderr delle sessioni. Niente chiavi né nomi: le scrive `net` con indirizzi e `device_id`.
+fn diario() -> net::Diario {
+    Arc::new(|riga: String| eprintln!("[sync] {} {riga}", ora_registro()))
 }
 
 /// Lo stato dopo una sessione finita: «Sincronizzato», o «in parte» con i motivi.
@@ -592,9 +621,14 @@ async fn run(hub: Arc<Hub>, mut pokes: mpsc::UnboundedReceiver<Poke>) {
                 let motivo = if !started { Motivo::Avvio } else if first_change.is_some() && due < next_sync { Motivo::Modifica } else { Motivo::Calendario };
                 started = true;
                 first_change = None;
-                let (reruns, _) = hub.sync_all(None, motivo).await;
+                let (reruns, results) = hub.sync_all(None, motivo).await;
                 for id in reruns {
                     hub.rerun_later(id);
+                }
+                for (id, r) in &results {
+                    if da_riprovare(motivo, r) {
+                        hub.retry_later(id.clone());
+                    }
                 }
                 next_sync = Instant::now() + EVERY;
             }
@@ -617,6 +651,11 @@ async fn run(hub: Arc<Hub>, mut pokes: mpsc::UnboundedReceiver<Poke>) {
                 for (id, motivo, replies) in batch.ones {
                     let (reruns, mut results) = hub.sync_all(Some(&id), motivo).await;
                     let result = results.remove(&id).unwrap_or(Err(SyncError::Disconnected));
+                    // L'errore si mostra subito (a chi ha toccato); il nuovo tentativo parte lo
+                    // stesso, in sottofondo.
+                    if da_riprovare(motivo, &result) {
+                        hub.retry_later(id.clone());
+                    }
                     // Un tocco riuscito con l'unico abbinato attivo ha già portato le modifiche
                     // in attesa: non serve un'altra sessione fra 5 s.
                     let active = hub.eng.peers().unwrap_or_default().iter().filter(|p| !p.revoked && p.suspended_via.is_none()).count();
@@ -1078,5 +1117,19 @@ mod tests {
         assert_eq!(state_of(&SyncError::Removed), DeviceState::Rimosso);
         assert_eq!(state_of(&SyncError::Clock { peer: "x".into(), minuti: 10, avanti: true }), DeviceState::Orologio { minuti: 10, avanti: true });
         assert_eq!(state_of(&SyncError::Timeout), DeviceState::NonRaggiungibile);
+    }
+
+    #[test]
+    fn dopo_una_sessione_fallita_un_solo_nuovo_tentativo() {
+        for m in [Motivo::Avvio, Motivo::Calendario, Motivo::Modifica, Motivo::Tocco, Motivo::Rerun] {
+            assert!(da_riprovare(m, &Err(SyncError::Timeout)), "{m:?}");
+            assert!(da_riprovare(m, &Err(SyncError::Disconnected)), "{m:?}");
+            // «Occupato»: una sessione con lui c'è già.
+            assert!(!da_riprovare(m, &Err(SyncError::Busy)), "{m:?}");
+            assert!(!da_riprovare(m, &Ok(())), "{m:?}");
+        }
+        // Il nuovo tentativo non ne chiede un altro.
+        assert!(!da_riprovare(Motivo::Riprova, &Err(SyncError::Timeout)));
+        assert_eq!(RIPROVA_DOPO, Duration::from_secs(10));
     }
 }

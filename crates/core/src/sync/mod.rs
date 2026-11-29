@@ -346,7 +346,7 @@ fn within<T>(r: Result<Result<T, HsError>, tokio::time::error::Elapsed>) -> Resu
 }
 
 /// Una sessione in corso con un abbinato: si toglie dal registro quando finisce.
-struct Active<'e> {
+pub(crate) struct Active<'e> {
     eng: &'e SyncEngine,
     key: Vec<u8>,
     outgoing: bool,
@@ -698,6 +698,14 @@ impl SyncEngine {
     }
 
     async fn sync_with_inner<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S, device_id: &str, hello: &std::sync::atomic::AtomicBool) -> Result<SessionReport, SyncError> {
+        let (peer, guard) = self.uscita(device_id)?;
+        let transport = self.stretta(&mut io, &peer).await?;
+        self.sessione_uscita(io, transport, peer, guard, hello).await
+    }
+
+    /// Il posto di una sessione in uscita con `device_id`: prima della connessione, così due
+    /// strade verso lo stesso abbinato (`net::sync_peer`) non aprono due sessioni.
+    pub(crate) fn uscita(&self, device_id: &str) -> Result<(Peer, Active<'_>), SyncError> {
         let peer = identity::peer_by_device(&self.store.conn(), device_id)?.ok_or(SyncError::NotPaired)?;
         // Un abbinato rimosso non riceve più nulla da qui, chiunque chiami; uno sospeso nemmeno,
         // finché l'utente non decide.
@@ -707,15 +715,27 @@ impl SyncEngine {
         if peer.suspended_via.is_some() {
             return Err(SyncError::Suspended);
         }
-        let _guard = self.begin(&peer.public, true).ok_or(SyncError::Busy)?;
-        let lim = self.opts.limits.clone();
+        let guard = self.begin(&peer.public, true).ok_or(SyncError::Busy)?;
+        Ok((peer, guard))
+    }
+
+    /// L'handshake Noise verso `peer` su una connessione aperta: riesce solo con la sua chiave.
+    pub(crate) async fn stretta<S: AsyncRead + AsyncWrite + Unpin>(&self, io: &mut S, peer: &Peer) -> Result<snow::TransportState, SyncError> {
         let private = self.private_key()?;
-        let done = timeout(lim.handshake, noise::initiate(&mut io, Mode::Sync, &private.0, &peer.public, None)).await.map_err(|_| SyncError::Timeout)??;
+        let done = timeout(self.opts.limits.handshake, noise::initiate(io, Mode::Sync, &private.0, &peer.public, None)).await.map_err(|_| SyncError::Timeout)??;
         if done.remote != peer.public {
             return Err(SyncError::Identity);
         }
-        let mut ch = Channel::new(io, done.transport, lim.idle, lim.message_bytes);
-        timeout(lim.session, session::run(self, &mut ch, peer, None, hello)).await.map_err(|_| SyncError::Timeout)?
+        Ok(done.transport)
+    }
+
+    /// La sessione, dopo l'handshake, con il posto preso da `uscita`.
+    pub(crate) async fn sessione_uscita<S: AsyncRead + AsyncWrite + Unpin>(&self, io: S, transport: snow::TransportState, peer: Peer, guard: Active<'_>, hello: &std::sync::atomic::AtomicBool) -> Result<SessionReport, SyncError> {
+        let lim = self.opts.limits.clone();
+        let mut ch = Channel::new(io, transport, lim.idle, lim.message_bytes);
+        let r = timeout(lim.session, session::run(self, &mut ch, peer, None, hello)).await.map_err(|_| SyncError::Timeout)?;
+        drop(guard);
+        r
     }
 
     // ---- Skill ----------------------------------------------------------------

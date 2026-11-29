@@ -28,6 +28,38 @@ pub const MAX_REPLIES: usize = 8;
 /// alla ricerca.
 pub const CONNECT: Duration = Duration::from_millis(1500);
 pub const FIND: Duration = Duration::from_millis(1500);
+/// Ogni quanto la ricerca rimanda la stessa domanda dentro `FIND` (a 0, 0,5 e 1 s): una
+/// domanda persa (broadcast sul Wi-Fi) o arrivata a chi si stava accendendo non basta a
+/// mancare l'abbinato. Lo stesso nonce: chi risponde risponde una volta sola.
+pub const QUERY_EVERY: Duration = Duration::from_millis(500);
+/// Dopo quanto, senza un handshake riuscito sull'ultimo indirizzo noto (o sul candidato),
+/// parte anche la ricerca: vince la prima strada che arriva a una sessione Noise.
+pub const AVVIO_RICERCA: Duration = Duration::from_millis(300);
+
+/// Dove vanno le righe di registro della rete (nella build di sviluppo: stderr). Mai chiavi
+/// né nomi: indirizzi, `device_id`, esiti.
+pub type Diario = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Perché a una domanda della ricerca non si risponde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// Nessuna etichetta è di un abbinato (o la domanda non è di un abbinato).
+    Etichetta,
+    /// Lo stesso nonce già visto: una domanda ripetuta, o rimandata da un altro.
+    Nonce,
+    /// Una al secondo per mittente, 20 al secondo in tutto, 4096 mittenti ricordati.
+    Limite,
+}
+
+impl NoAnswer {
+    pub fn nome(self) -> &'static str {
+        match self {
+            NoAnswer::Etichetta => "etichetta",
+            NoAnswer::Nonce => "nonce_visto",
+            NoAnswer::Limite => "limite",
+        }
+    }
+}
 
 /// La rete su cui si è: interfaccia, indirizzo, prefisso, broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,15 +395,20 @@ impl Responder {
     /// così le domande false, quante che siano, non consumano i limiti di quelle vere. Poi,
     /// solo per le domande autenticate, una al secondo per mittente, 20 al secondo in tutto
     /// e mai due volte lo stesso nonce.
-    pub(crate) fn decide(&self, load: impl FnOnce() -> Vec<(String, [u8; 32])>, q: &Query, from: Ipv4Addr, now: Instant) -> Option<(String, [u8; 32])> {
+    pub(crate) fn decide(&self, load: impl FnOnce() -> Vec<(String, [u8; 32])>, q: &Query, from: Ipv4Addr, now: Instant) -> Result<(String, [u8; 32]), NoAnswer> {
         let keys = self.keys(load, now);
-        let (device, key) = q.matching(&keys, from)?;
+        let (device, key) = q.matching(&keys, from).ok_or(NoAnswer::Etichetta)?;
         let hit = (device.to_string(), *key);
-        if self.seen(&q.nonce, now) || !self.admit(from, now) {
-            return None;
+        // Prima il nonce: una domanda ripetuta (anche quelle rimandate dalla ricerca) non
+        // consuma i limiti.
+        if self.seen(&q.nonce, now) {
+            return Err(NoAnswer::Nonce);
+        }
+        if !self.admit(from, now) {
+            return Err(NoAnswer::Limite);
         }
         self.remember(q.nonce, now);
-        Some(hit)
+        Ok(hit)
     }
 }
 
@@ -379,7 +416,7 @@ impl Responder {
 /// revocato, solo dalla stessa sottorete, con i limiti di `Responder`. `on_seen` riceve chi
 /// ha chiesto (device_id, indirizzo TCP): è il suo ultimo indirizzo noto. Una domanda già
 /// vista non riceve risposta e non sposta l'indirizzo.
-pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: Network, tcp_port: u16, responder: Arc<Responder>, on_seen: Arc<dyn Fn(&str, SocketAddrV4) + Send + Sync>) {
+pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: Network, tcp_port: u16, responder: Arc<Responder>, on_seen: Arc<dyn Fn(&str, SocketAddrV4) + Send + Sync>, diario: Option<Diario>) {
     let mut buf = [0u8; MAX_PACKET + 1];
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf).await else {
@@ -392,10 +429,21 @@ pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: 
         }
         let Some(q) = Query::parse(&buf[..n]) else { continue };
         let load = || engine.search_keys().unwrap_or_default().into_iter().map(|k| (k.device_id, k.key)).collect();
-        let Some((device, key)) = responder.decide(load, &q, *from.ip(), Instant::now()) else { continue };
+        let (device, key) = match responder.decide(load, &q, *from.ip(), Instant::now()) {
+            Ok(hit) => hit,
+            Err(motivo) => {
+                if let Some(d) = &diario {
+                    d(format!("ricerca: domanda da {}: nessuna risposta ({})", from.ip(), motivo.nome()));
+                }
+                continue;
+            }
+        };
         on_seen(&device, SocketAddrV4::new(*from.ip(), q.port));
         let reply = Reply::new(&key, &q.nonce, net.ip, tcp_port);
-        let _ = sock.send_to(&reply.to_bytes(), from).await;
+        let mandata = sock.send_to(&reply.to_bytes(), from).await.is_ok();
+        if let Some(d) = &diario {
+            d(format!("ricerca: domanda da {}: risposta {} dispositivo={device}", from.ip(), if mandata { "mandata" } else { "non mandata (errore di rete)" }));
+        }
     }
 }
 
@@ -404,7 +452,8 @@ pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: 
 /// risposte autenticate e dalla stessa sottorete, al più `MAX_REPLIES`.
 /// `want`: il dispositivo cercato; appena risponde lui la ricerca finisce (gli altri trovati
 /// fin lì tornano anche loro, come candidati).
-pub async fn find(engine: &SyncEngine, sock: &UdpSocket, net: &Network, tcp_port: u16, targets: &[SocketAddrV4], wait: Duration, want: Option<&str>) -> Result<HashMap<String, SocketAddrV4>, SyncError> {
+#[allow(clippy::too_many_arguments)]
+pub async fn find(engine: &SyncEngine, sock: &UdpSocket, net: &Network, tcp_port: u16, targets: &[SocketAddrV4], wait: Duration, want: Option<&str>, diario: Option<&Diario>) -> Result<HashMap<String, SocketAddrV4>, SyncError> {
     let keys: Vec<(String, [u8; 32])> = engine.search_keys()?.into_iter().map(|k| (k.device_id, k.key)).collect();
     let mut found = HashMap::new();
     if keys.is_empty() {
@@ -413,27 +462,63 @@ pub async fn find(engine: &SyncEngine, sock: &UdpSocket, net: &Network, tcp_port
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| SyncError::Protocol("generatore casuale"))?;
     let raw: Vec<[u8; 32]> = keys.iter().map(|(_, k)| *k).collect();
-    for chunk in raw.chunks(super::discovery::MAX_LABELS) {
-        let q = Query::new(chunk, nonce, net.ip, tcp_port).to_bytes();
-        for t in targets {
-            let _ = sock.send_to(&q, *t).await;
-        }
-    }
-    let deadline = tokio::time::Instant::now() + wait;
+    let domande: Vec<Vec<u8>> = raw.chunks(super::discovery::MAX_LABELS).map(|chunk| Query::new(chunk, nonce, net.ip, tcp_port).to_bytes()).collect();
+    let start = tokio::time::Instant::now();
+    let deadline = start + wait;
+    let mut prossima = start;
+    let mut giro = 0;
     let mut buf = [0u8; MAX_PACKET + 1];
     // Si contano solo le risposte autenticate: quelle false non esauriscono il tetto (la
     // scadenza basta a fermare la raffica).
     while found.len() < MAX_REPLIES.min(keys.len()) {
-        let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await else { break };
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if now >= prossima {
+            for q in &domande {
+                for t in targets {
+                    let _ = sock.send_to(q, *t).await;
+                }
+            }
+            giro += 1;
+            if let Some(d) = diario {
+                d(format!("ricerca: domanda mandata a {} indirizzi (giro {giro})", targets.len()));
+            }
+            prossima += QUERY_EVERY;
+            continue;
+        }
+        let fino = if prossima < deadline { prossima } else { deadline };
+        let (n, from) = match tokio::time::timeout_at(fino, sock.recv_from(&mut buf)).await {
+            Ok(Ok(r)) => r,
+            // Il momento di rimandare la domanda, o la fine; un errore del socket non ferma.
+            Ok(Err(_)) | Err(_) => continue,
+        };
         let SocketAddr::V4(from) = from else { continue };
-        if n > MAX_PACKET || !net.contains(*from.ip()) || *from.ip() == net.ip {
+        if n > MAX_PACKET || *from.ip() == net.ip {
+            continue;
+        }
+        if !net.contains(*from.ip()) {
+            if let Some(d) = diario {
+                d(format!("ricerca: risposta da {} scartata (altra sottorete)", from.ip()));
+            }
             continue;
         }
         let Some(r) = Reply::parse(&buf[..n]) else { continue };
-        if let Some((device, _)) = keys.iter().find(|(_, k)| r.verify(k, &nonce, *from.ip())) {
-            found.insert(device.clone(), SocketAddrV4::new(*from.ip(), r.port));
-            if want.is_some_and(|w| w == device) {
-                break;
+        match keys.iter().find(|(_, k)| r.verify(k, &nonce, *from.ip())) {
+            Some((device, _)) => {
+                if let Some(d) = diario {
+                    d(format!("ricerca: risposta da {} valida dispositivo={device}", from.ip()));
+                }
+                found.insert(device.clone(), SocketAddrV4::new(*from.ip(), r.port));
+                if want.is_some_and(|w| w == device) {
+                    break;
+                }
+            }
+            None => {
+                if let Some(d) = diario {
+                    d(format!("ricerca: risposta da {} scartata (non autenticata)", from.ip()));
+                }
             }
         }
     }
@@ -462,74 +547,249 @@ pub struct Reach<'a> {
     pub search: bool,
     /// Altri indirizzi a cui mandare la domanda, oltre al broadcast e all'ultimo noto.
     pub targets: Vec<SocketAddrV4>,
+    /// Le righe della ricerca (domande mandate, risposte ricevute).
+    pub diario: Option<Diario>,
+}
+
+/// Una strada provata verso un abbinato: dove, com'è finita, quanto ci ha messo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strada {
+    pub via: Via,
+    pub addr: Option<SocketAddrV4>,
+    /// `ok`, `non_risponde` (connessione oltre il tempo), `rifiutata`, `annullata` (un'altra
+    /// strada è arrivata prima), `nessuna_risposta` (ricerca), `stesso_indirizzo` (la ricerca
+    /// ha trovato un indirizzo già provato), o il codice d'errore (`sync::code`).
+    pub esito: String,
+    pub ms: u128,
+}
+
+/// Le strade in una riga: `ultimo(non_risponde,1500ms)+ricerca(192.168.1.52:47821,ok,950ms)`.
+/// L'indirizzo dell'ultimo noto non si ripete (è nel campo `indirizzo` della riga).
+pub fn strade_testo(strade: &[Strada]) -> String {
+    if strade.is_empty() {
+        return "-".into();
+    }
+    strade
+        .iter()
+        .map(|s| match (s.via, s.addr) {
+            (Via::Ultimo, _) | (_, None) => format!("{}({},{}ms)", s.via.nome(), s.esito, s.ms),
+            (_, Some(a)) => format!("{}({a},{},{}ms)", s.via.nome(), s.esito, s.ms),
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+impl Via {
+    pub fn nome(self) -> &'static str {
+        match self {
+            Via::Ultimo => "ultimo",
+            Via::Candidato => "candidato",
+            Via::Ricerca => "ricerca",
+        }
+    }
 }
 
 /// Com'è andato un tentativo di sessione con un abbinato.
 pub struct Attempt {
-    /// La strada dell'ultima connessione provata, e il suo indirizzo.
+    /// La strada che ha portato alla sessione (o l'ultima provata), e il suo indirizzo.
     pub via: Option<Via>,
     pub addr: Option<SocketAddrV4>,
     pub result: Result<super::SessionReport, SyncError>,
     /// Gli altri abbinati che hanno risposto alla ricerca: candidati, non salvati.
     pub found: HashMap<String, SocketAddrV4>,
+    /// Tutte le strade provate, nell'ordine in cui sono partite.
+    pub strade: Vec<Strada>,
 }
 
-/// Una sessione con un abbinato: l'ultimo indirizzo noto, poi il candidato, poi la ricerca.
-/// Un indirizzo nuovo (candidato o ricerca) si salva **solo dopo una sessione riuscita**:
-/// se fallisce resta quello di prima. Si passa alla strada dopo solo se l'errore è arrivato
-/// prima degli hello (nessuno, o qualcun altro, a quell'indirizzo); dopo, no. Chi chiama tiene
-/// gli altri trovati (`Attempt::found`) come candidati.
-pub async fn sync_peer(engine: &SyncEngine, peer: &Peer, r: Reach<'_>) -> Attempt {
-    let saved: Option<SocketAddrV4> = peer.addr.as_deref().and_then(|a| a.parse().ok()).filter(|a: &SocketAddrV4| r.net.contains(*a.ip()) || a.ip().is_loopback());
-    let mut out = Attempt { via: None, addr: None, result: Err(SyncError::Disconnected), found: HashMap::new() };
-    let mut tried: Vec<SocketAddrV4> = Vec::new();
-    let routes = [(Via::Ultimo, saved), (Via::Candidato, r.candidate.filter(|c| r.net.contains(*c.ip()) || c.ip().is_loopback()))];
-    for (via, addr) in routes {
-        let Some(addr) = addr.filter(|a| !tried.contains(a)) else { continue };
-        tried.push(addr);
-        if try_at(engine, peer, via, addr, saved, &mut out).await {
-            return out;
+/// Una strada arrivata all'handshake: la connessione, lo stato Noise, dove.
+struct Vinta {
+    via: Via,
+    addr: SocketAddrV4,
+    stream: TcpStream,
+    transport: snow::TransportState,
+    indice: usize,
+}
+
+/// Le strade provate, condivise tra quelle che corrono insieme.
+struct Registro {
+    start: Instant,
+    strade: Mutex<Vec<Strada>>,
+    /// L'errore dell'ultima strada fallita: l'esito, se nessuna arriva a una sessione.
+    errore: Mutex<Option<SyncError>>,
+}
+
+impl Registro {
+    fn apri(&self, via: Via, addr: Option<SocketAddrV4>) -> usize {
+        let mut v = self.strade.lock().unwrap();
+        v.push(Strada { via, addr, esito: "annullata".into(), ms: 0 });
+        v.len() - 1
+    }
+
+    fn chiudi(&self, i: usize, esito: &str, inizio: Instant) {
+        let mut v = self.strade.lock().unwrap();
+        v[i].esito = esito.into();
+        v[i].ms = inizio.elapsed().as_millis();
+    }
+
+    fn indirizzo(&self, i: usize, addr: SocketAddrV4) {
+        self.strade.lock().unwrap()[i].addr = Some(addr);
+    }
+}
+
+/// Connessione e handshake a `addr`, segnati nel registro.
+async fn prova(engine: &SyncEngine, peer: &Peer, via: Via, addr: SocketAddrV4, reg: &Registro, i: usize) -> Option<Vinta> {
+    let inizio = Instant::now();
+    let mut stream = match connect(addr, CONNECT).await {
+        Ok(s) => s,
+        Err(e) => {
+            reg.chiudi(i, if e == SyncError::Timeout { "non_risponde" } else { "rifiutata" }, inizio);
+            *reg.errore.lock().unwrap() = Some(e);
+            return None;
+        }
+    };
+    match engine.stretta(&mut stream, peer).await {
+        Ok(transport) => {
+            reg.chiudi(i, "ok", inizio);
+            Some(Vinta { via, addr, stream, transport, indice: i })
+        }
+        Err(e) => {
+            reg.chiudi(i, super::code(&e), inizio);
+            *reg.errore.lock().unwrap() = Some(e);
+            None
         }
     }
-    if r.search {
-        if let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(r.net.ip, 0)).await {
-            let _ = sock.set_broadcast(true);
-            let mut targets: Vec<SocketAddrV4> = r.net.broadcast.map(|b| SocketAddrV4::new(b, PORT)).into_iter().collect();
-            targets.extend(saved.map(|a| SocketAddrV4::new(*a.ip(), PORT)));
-            targets.extend(r.targets.iter().copied());
-            if let Ok(mut found) = find(engine, &sock, r.net, r.port, &targets, FIND, Some(&peer.device_id)).await {
-                let mine = found.remove(&peer.device_id);
-                out.found = found;
-                if let Some(addr) = mine.filter(|a| !tried.contains(a)) {
-                    try_at(engine, peer, Via::Ricerca, addr, saved, &mut out).await;
+}
+
+/// Una sessione con un abbinato. Prima l'ultimo indirizzo noto (poi il candidato); se in
+/// `AVVIO_RICERCA` nessuno dei due ha finito l'handshake, parte **anche** la ricerca, e vince
+/// la prima strada che arriva a un handshake Noise riuscito: l'altra si chiude. La sessione
+/// parte una volta sola, sulla strada che ha vinto (il posto con l'abbinato si prende prima).
+/// Un indirizzo nuovo (candidato o ricerca) si salva **solo dopo una sessione riuscita**: se
+/// fallisce resta quello di prima. Chi chiama tiene gli altri trovati (`Attempt::found`) come
+/// candidati.
+pub async fn sync_peer(engine: &SyncEngine, peer: &Peer, r: Reach<'_>) -> Attempt {
+    let saved: Option<SocketAddrV4> = peer.addr.as_deref().and_then(|a| a.parse().ok()).filter(|a: &SocketAddrV4| r.net.contains(*a.ip()) || a.ip().is_loopback());
+    let mut out = Attempt { via: None, addr: None, result: Err(SyncError::Disconnected), found: HashMap::new(), strade: vec![] };
+    let (peer, guard) = match engine.uscita(&peer.device_id) {
+        Ok(x) => x,
+        Err(e) => {
+            out.result = Err(e);
+            return out;
+        }
+    };
+    let reg = Registro { start: Instant::now(), strade: Mutex::new(Vec::new()), errore: Mutex::new(None) };
+    let mut indirizzi: Vec<(Via, SocketAddrV4)> = Vec::new();
+    for (via, addr) in [(Via::Ultimo, saved), (Via::Candidato, r.candidate.filter(|c| r.net.contains(*c.ip()) || c.ip().is_loopback()))] {
+        if let Some(a) = addr.filter(|a| !indirizzi.iter().any(|(_, x)| x == a)) {
+            indirizzi.push((via, a));
+        }
+    }
+    let trovati: Mutex<HashMap<String, SocketAddrV4>> = Mutex::new(HashMap::new());
+    let (peer_ref, reg_ref, indirizzi_ref, trovati_ref) = (&peer, &reg, &indirizzi, &trovati);
+    let mut diretta = Box::pin(async move {
+        for (via, addr) in indirizzi_ref {
+            let i = reg_ref.apri(*via, Some(*addr));
+            if let Some(v) = prova(engine, peer_ref, *via, *addr, reg_ref, i).await {
+                return Some(v);
+            }
+        }
+        None
+    });
+    let ricerca = || async move {
+        if !r.search {
+            return None;
+        }
+        let i = reg_ref.apri(Via::Ricerca, None);
+        let inizio = Instant::now();
+        let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(r.net.ip, 0)).await else {
+            reg_ref.chiudi(i, "nessuna_risposta", inizio);
+            return None;
+        };
+        let _ = sock.set_broadcast(true);
+        let mut targets: Vec<SocketAddrV4> = r.net.broadcast.map(|b| SocketAddrV4::new(b, PORT)).into_iter().collect();
+        targets.extend(saved.map(|a| SocketAddrV4::new(*a.ip(), PORT)));
+        targets.extend(r.targets.iter().copied());
+        let mut found = find(engine, &sock, r.net, r.port, &targets, FIND, Some(&peer_ref.device_id), r.diario.as_ref()).await.unwrap_or_default();
+        let mine = found.remove(&peer_ref.device_id);
+        trovati_ref.lock().unwrap().extend(found);
+        match mine {
+            None => {
+                reg_ref.chiudi(i, "nessuna_risposta", inizio);
+                None
+            }
+            Some(addr) => {
+                reg_ref.indirizzo(i, addr);
+                // Lo stesso indirizzo di una strada diretta: ci pensa quella.
+                if indirizzi_ref.iter().any(|(_, a)| *a == addr) {
+                    reg_ref.chiudi(i, "stesso_indirizzo", inizio);
+                    return None;
+                }
+                let v = prova(engine, peer_ref, Via::Ricerca, addr, reg_ref, i).await;
+                // Il tempo della ricerca comprende la sua attesa.
+                reg_ref.strade.lock().unwrap()[i].ms = inizio.elapsed().as_millis();
+                v
+            }
+        }
+    };
+    let mut vinta = None;
+    let mut diretta_finita = false;
+    tokio::select! {
+        v = &mut diretta => {
+            diretta_finita = true;
+            vinta = v;
+        }
+        _ = tokio::time::sleep(AVVIO_RICERCA) => {}
+    }
+    if vinta.is_none() {
+        let mut cerca = Box::pin(ricerca());
+        if diretta_finita {
+            vinta = (&mut cerca).await;
+        } else {
+            tokio::select! {
+                v = &mut diretta => {
+                    vinta = match v {
+                        Some(v) => Some(v),
+                        None => (&mut cerca).await,
+                    };
+                }
+                v = &mut cerca => {
+                    vinta = match v {
+                        Some(v) => Some(v),
+                        None => (&mut diretta).await,
+                    };
                 }
             }
         }
+        // La strada che ha perso si chiude qui (la sua connessione con lei).
+        drop(cerca);
     }
-    out
-}
-
-/// Una sessione a `addr`. `true` se il tentativo è finito (riuscito, o fallito dopo gli
-/// hello); `false` se conviene provare la strada dopo.
-async fn try_at(engine: &SyncEngine, peer: &Peer, via: Via, addr: SocketAddrV4, saved: Option<SocketAddrV4>, out: &mut Attempt) -> bool {
-    out.via = Some(via);
-    out.addr = Some(addr);
-    let stream = match connect(addr, CONNECT).await {
-        Ok(s) => s,
-        Err(e) => {
-            out.result = Err(e);
-            return false;
+    drop(diretta);
+    out.found = std::mem::take(&mut *trovati.lock().unwrap());
+    match vinta {
+        None => {
+            out.result = Err(reg.errore.lock().unwrap().take().unwrap_or(SyncError::Timeout));
+            if let Some(ultima) = reg.strade.lock().unwrap().last() {
+                out.via = Some(ultima.via);
+                out.addr = ultima.addr;
+            }
         }
-    };
-    let (result, hello) = engine.sync_with_attempt(stream, &peer.device_id).await;
-    if result.is_ok() && saved != Some(addr) {
-        let _ = engine.set_peer_network(&peer.device_id, None, Some(&addr.to_string()));
+        Some(v) => {
+            out.via = Some(v.via);
+            out.addr = Some(v.addr);
+            let hello = std::sync::atomic::AtomicBool::new(false);
+            out.result = engine.sessione_uscita(v.stream, v.transport, peer.clone(), guard, &hello).await;
+            if let Err(e) = &out.result {
+                let mut strade = reg.strade.lock().unwrap();
+                strade[v.indice].esito = super::code(e).to_string();
+                strade[v.indice].ms = reg.start.elapsed().as_millis();
+            }
+            if out.result.is_ok() && saved != Some(v.addr) {
+                let _ = engine.set_peer_network(&peer.device_id, None, Some(&v.addr.to_string()));
+            }
+        }
     }
-    // Si cambia strada solo se a quell'indirizzo non c'era nessuno, o qualcun altro: la
-    // connessione cade, l'handshake non riesce o la chiave non è la sua, prima degli hello.
-    let elsewhere = !hello && matches!(result, Err(SyncError::Timeout | SyncError::Disconnected | SyncError::Protocol(_) | SyncError::Identity));
-    out.result = result;
-    !elsewhere
+    out.strade = reg.strade.into_inner().unwrap();
+    out
 }
 
 /// Apre la connessione verso un abbinato, entro `wait`.
@@ -677,12 +937,46 @@ mod tests {
         // suo indirizzo): nessuna risposta, e nessun limite consumato.
         for i in 0..200u32 {
             let falsa = Query::new(&[[9; 32]], [i as u8; 16], Ipv4Addr::from(0x0a00_0000 + i), 47821);
-            assert!(r.decide(mai, &falsa, Ipv4Addr::from(0x0a00_0000 + i), t).is_none());
-            assert!(r.decide(mai, &query(200, &[9; 32], vero), vero, t).is_none());
+            assert_eq!(r.decide(mai, &falsa, Ipv4Addr::from(0x0a00_0000 + i), t).unwrap_err(), NoAnswer::Etichetta);
+            assert_eq!(r.decide(mai, &query(200, &[9; 32], vero), vero, t).unwrap_err(), NoAnswer::Etichetta);
         }
-        assert!(r.decide(mai, &query(1, &key, vero), vero, t).is_some(), "la domanda vera passa");
+        assert!(r.decide(mai, &query(1, &key, vero), vero, t).is_ok(), "la domanda vera passa");
         // La stessa, ripetuta: no.
-        assert!(r.decide(mai, &query(1, &key, vero), vero, t + Duration::from_secs(2)).is_none());
+        assert_eq!(r.decide(mai, &query(1, &key, vero), vero, t + Duration::from_secs(2)).unwrap_err(), NoAnswer::Nonce);
+    }
+
+    #[test]
+    fn tre_domande_con_lo_stesso_nonce_una_risposta_e_i_limiti_restano_quelli_di_una() {
+        // La ricerca rimanda la domanda a 0, 0,5 e 1 s con lo stesso nonce: chi risponde
+        // risponde alla prima, le altre due non consumano né il limite per mittente né quello
+        // di tutti.
+        let key = [7u8; 32];
+        let tel = Ipv4Addr::new(192, 168, 1, 53);
+        let r = responder(&[("tel", key)]);
+        let t = Instant::now();
+        let mai = || -> Vec<(String, [u8; 32])> { unreachable!() };
+        assert!(r.decide(mai, &query(1, &key, tel), tel, t).is_ok());
+        for ms in [500, 1000] {
+            assert_eq!(r.decide(mai, &query(1, &key, tel), tel, t + Duration::from_millis(ms)).unwrap_err(), NoAnswer::Nonce);
+        }
+        assert_eq!(r.st.lock().unwrap().window.1, 1, "una sola nel tetto di tutti");
+        // Una ricerca nuova dallo stesso mittente entro il secondo: il limite.
+        assert_eq!(r.decide(mai, &query(2, &key, tel), tel, t + Duration::from_millis(600)).unwrap_err(), NoAnswer::Limite);
+        // Dopo il secondo passa: le tre domande non l'hanno spostato.
+        assert!(r.decide(mai, &query(3, &key, tel), tel, t + Duration::from_millis(1100)).is_ok());
+    }
+
+    #[test]
+    fn le_strade_in_una_riga() {
+        let a: SocketAddrV4 = "192.168.1.52:47821".parse().unwrap();
+        let strade = [
+            Strada { via: Via::Ultimo, addr: Some("192.168.1.7:47821".parse().unwrap()), esito: "non_risponde".into(), ms: 1500 },
+            Strada { via: Via::Ricerca, addr: Some(a), esito: "ok".into(), ms: 950 },
+        ];
+        assert_eq!(strade_testo(&strade), "ultimo(non_risponde,1500ms)+ricerca(192.168.1.52:47821,ok,950ms)");
+        let nessuna = [Strada { via: Via::Ricerca, addr: None, esito: "nessuna_risposta".into(), ms: 1500 }];
+        assert_eq!(strade_testo(&nessuna), "ricerca(nessuna_risposta,1500ms)");
+        assert_eq!(strade_testo(&[]), "-");
     }
 
     #[test]
