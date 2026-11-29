@@ -44,7 +44,18 @@ fn is_app_page(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
             || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"));
         return bundled || dev_url.is_some_and(|dev| dev.origin() == url.origin());
     }
-    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
+    release_app_page(url)
+}
+
+/// The app page in a release build: Tauri's own address for the app's files.
+fn release_app_page(url: &tauri::Url) -> bool {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        // tauri:// only with host localhost (Linux); tauri.localhost with any scheme, as before.
+        (url.scheme() == "tauri" && url.host_str() == Some("localhost")) || url.host_str() == Some("tauri.localhost")
+    } else {
+        // Elsewhere (Windows, untested) as before.
+        url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -191,6 +202,19 @@ fn webview_dir(app: &tauri::App) -> tauri::Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+
+    // In a release build tauri:// is the app page only with host localhost. Linux and Android.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn app_page_release_build() {
+        let page = |s: &str| super::release_app_page(&tauri::Url::parse(s).unwrap());
+        for yes in ["tauri://localhost", "tauri://localhost/index.html", "http://tauri.localhost/"] {
+            assert!(page(yes), "{yes}");
+        }
+        for no in ["tauri://evil/", "tauri://localhost.evil/", "http://localhost:1420/", "https://example.com/"] {
+            assert!(!page(no), "{no}");
+        }
+    }
 
     // In the development build only the dev server from the configuration, tauri://localhost
     // and http://tauri.localhost are the app page: a load of anything else does not reset the
