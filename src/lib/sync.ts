@@ -5,7 +5,7 @@
 export const SYNC_CODES = [
   "non_disponibile", "non_raggiungibile", "rifiutato", "orologio", "rimosso", "versione", "occupato",
   "codice_scaduto", "codice_usato", "codice_non_valido", "troppi_tentativi", "troppi_dispositivi",
-  "gia_abbinato", "identita", "non_trovato", "conflitto", "skill_non_condivisa", "backup", "in_attesa", "sospeso", "protocollo", "archivio",
+  "gia_abbinato", "identita", "non_trovato", "conflitto", "skill_non_condivisa", "backup", "in_attesa", "sospeso", "protocollo", "archivio", "conferma",
 ] as const;
 export type SyncCode = (typeof SYNC_CODES)[number];
 
@@ -25,7 +25,8 @@ export type DeviceState =
 
 /** `ultimoOk`: l'ultima sessione riuscita, anche se l'ultimo tentativo è fallito. */
 export type Device = { id: string; nome: string; piattaforma: string | null; stato: DeviceState; ultimoOk: number | null };
-export type Sorgente = { tipo: "qui" } | { tipo: "peer"; id: string } | { tipo: "unisci" };
+/** «Tieni i dati di un altro dispositivo» non c'è più: si sceglie «Qui» su quello (ADR 0005). */
+export type Sorgente = { tipo: "qui" } | { tipo: "unisci" };
 
 export type SkillSync = {
   id: string;
@@ -35,13 +36,18 @@ export type SkillSync = {
     | { tipo: "catalogo_locale" }
     | { tipo: "conflitto" }
     | { tipo: "sorgente_persa" }
-    | { tipo: "in_attesa" }
+    /** Si ricevono i dati scelti altrove, in un'area a parte: alla fine sostituiscono quelli di qui. */
+    | { tipo: "ricezione"; dispositivo: string | null; ricevuti: number }
+    /** Si uniscono i dati di tutti: mancano ancora questi dispositivi. */
+    | { tipo: "unione"; manca: string[] }
     | { tipo: "repository_diverso"; dispositivo: string }
     | { tipo: "versioni_diverse"; dispositivo: string; versione: string };
-  /** Gli abbinati che hanno la stessa skill (per le scelte). */
+  /** Gli abbinati che hanno la stessa skill. */
   altri: string[];
-  /** Tra gli `altri`, quelli che non hanno ancora per intero i dati in vigore: non si possono scegliere. */
-  nonPronti: string[];
+  /** `annullata` (la sorgente ha eliminato i dati), `scartate:n` (modifiche fatte durante una ricezione che non sono entrate). */
+  nota: string | null;
+  /** `backup` (il backup automatico non è riuscito: nulla sostituito), `spazio` (area di ricezione piena). */
+  errore: string | null;
   backup: { file: string; quando: number } | null;
   /** Già 10 backup automatici recenti: una sostituzione non partirebbe. */
   backupPieno: boolean;

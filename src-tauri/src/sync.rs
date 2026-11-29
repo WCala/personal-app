@@ -159,9 +159,10 @@ pub fn installed(id: &str) {
     }
 }
 
-/// Dopo una disinstallazione: `app/devices` non la elenca più.
-pub fn uninstalled() {
+/// Dopo una disinstallazione: lo stato della skill si ferma, e `app/devices` non la elenca più.
+pub fn uninstalled(id: &str) {
     if let Some(h) = HUB.get() {
+        let _ = h.eng.skill_uninstalled(id);
         h.refresh_device();
     }
 }
@@ -179,7 +180,13 @@ pub fn opened(id: &str) {
 /// Dopo «Elimina anche i dati»: via anche i backup automatici di quella skill.
 pub fn data_deleted(id: &str) -> Result<usize> {
     match HUB.get() {
-        Some(h) => h.eng.delete_auto_backups(id).map_err(err),
+        Some(h) => {
+            // Se questo dispositivo era la sorgente della scelta in vigore e nessun altro ha i
+            // suoi dati, la scelta si annulla (ADR 0005, cella C×15): gli altri tengono i loro.
+            h.eng.skill_data_deleted(id).map_err(err)?;
+            let _ = h.poke.send(Poke::Now);
+            h.eng.delete_auto_backups(id).map_err(err)
+        }
         None => Ok(0),
     }
 }
@@ -899,18 +906,31 @@ pub fn sync_skills(state: State<'_, AppState>, token: String) -> Result<Vec<Valu
             json!({ "tipo": "conflitto" })
         } else if s.sorgente_persa {
             json!({ "tipo": "sorgente_persa" })
+        } else if s.fase == "ricezione" {
+            json!({ "tipo": "ricezione", "dispositivo": s.ricevo_da, "ricevuti": s.ricevuti })
+        } else if s.fase == "unione" {
+            json!({ "tipo": "unione", "manca": s.manca })
         } else if let Some(d) = diverso {
             d
-        } else if s.in_attesa {
-            json!({ "tipo": "in_attesa" })
         } else {
             json!({ "tipo": "ok" })
         };
         let backup = h.eng.auto_backups(&s.id).map_err(err)?.pop().map(|(f, t)| json!({ "file": f.to_string_lossy(), "quando": t }));
         let altri: Vec<&String> = s.altri.iter().filter(|(_, p)| *p == PeerSkill::Uguale).map(|(d, _)| d).collect();
-        out.push(json!({ "id": s.id, "attiva": s.attiva, "stato": stato, "altri": altri, "nonPronti": s.non_pronti, "backup": backup, "backupPieno": s.backup_pieno }));
+        out.push(json!({
+            "id": s.id, "attiva": s.attiva, "stato": stato, "altri": altri, "backup": backup, "backupPieno": s.backup_pieno,
+            "nota": s.nota, "errore": s.errore,
+        }));
     }
     Ok(out)
+}
+
+/// Prima di «Elimina anche i dati»: se questo dispositivo è quello da cui gli altri prendono i
+/// dati di questa skill (la conferma lo dice).
+#[tauri::command]
+pub fn sync_skill_source(state: State<'_, AppState>, token: String, skill: String) -> Result<bool> {
+    state.session.check(&token)?;
+    hub()?.eng.is_only_source(&skill).map_err(err)
 }
 
 /// Per il catalogo: le skill installate su un altro dispositivo e non qui, da `app/devices`.
@@ -954,20 +974,29 @@ fn local_or_ip(repo: &str) -> bool {
 #[serde(tag = "tipo", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SorgenteArg {
     Qui,
-    Peer { id: String },
+    /// Tolto dalla V1 (ADR 0005): si sceglie «Qui» sull'altro dispositivo. Resta nella
+    /// forma per rispondere con un errore chiaro invece di un JSON non valido.
+    Peer {
+        #[allow(dead_code)]
+        id: String,
+    },
     Unisci,
 }
 
 #[tauri::command]
-pub fn sync_skill_set(state: State<'_, AppState>, token: String, skill: String, attiva: bool, sorgente: SorgenteArg) -> Result<()> {
+pub fn sync_skill_set(state: State<'_, AppState>, token: String, skill: String, attiva: bool, sorgente: SorgenteArg, conferma: Option<bool>) -> Result<()> {
     state.session.check(&token)?;
     let h = hub()?;
     let s = match sorgente {
         SorgenteArg::Qui => Sorgente::Qui,
-        SorgenteArg::Peer { id } => Sorgente::Peer(id),
+        SorgenteArg::Peer { .. } => return Err(Error::invalid("non_trovato: «tieni i dati di un altro dispositivo» si sceglie su quel dispositivo")),
         SorgenteArg::Unisci => Sorgente::Unisci,
     };
-    h.eng.set_skill_sync(&skill, attiva, s).map_err(err)?;
+    if conferma == Some(true) {
+        h.eng.set_skill_sync_confirmed(&skill, attiva, s).map_err(err)?;
+    } else {
+        h.eng.set_skill_sync(&skill, attiva, s).map_err(err)?;
+    }
     let _ = h.poke.send(Poke::Now);
     h.emit();
     Ok(())
@@ -1014,7 +1043,7 @@ mod tests {
         let casa = Network { iface: "wlp1s0".into(), ip: Ipv4Addr::new(192, 168, 1, 20), prefix: 24, broadcast: None };
         let mut tel = Peer {
             public: vec![1; 32], device_id: "tel".into(), name: "Telefono".into(), epoch: String::new(), recv_cursor: 0, noskip_until: 0,
-            last_sync: None, skills: vec![], revoked: false, network: Some("192.168.1.0/24".into()), addr: None, suspended_via: None, holds: vec![],
+            last_sync: None, skills: vec![], revoked: false, network: Some("192.168.1.0/24".into()), addr: None, suspended_via: None, stati: vec![],
         };
         assert_eq!(silent_on(&Ok(casa.clone()), &[tel.clone()], false), None);
         assert_eq!(silent_on(&Err(Silent::NonPrivato), &[tel.clone()], false), Some(Silent::NonPrivato));

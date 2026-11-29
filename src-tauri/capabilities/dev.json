@@ -18,6 +18,7 @@
     "allow-sync-skills",
     "allow-sync-skill-set",
     "allow-sync-elsewhere",
+    "allow-sync-skill-source",
     "allow-sync-revocation-answer"
   ]
 }

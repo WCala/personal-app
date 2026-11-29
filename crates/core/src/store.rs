@@ -521,13 +521,6 @@ impl Store {
         let live: i64 = tx.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
         keep_seq(&tx)?;
         tx.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
-        // Senza dati, la generazione di questa skill non c'è più per intero: non si annuncia
-        // e non si manda (si riceve di nuovo da chi la ha). La tabella c'è solo con la
-        // sincronizzazione.
-        let sync: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_generation')", [], |r| r.get(0))?;
-        if sync {
-            tx.execute("UPDATE sync_generation SET complete = 0 WHERE ns = ?1", [ns])?;
-        }
         tx.commit()?;
         Ok(live as usize)
     }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Confirm from "../components/Confirm";
 import Icon from "../components/Icon";
-import { syncMessage, type SkillSync, type Sorgente, type SyncStatus } from "../lib/sync";
+import { syncCode, syncMessage, type SkillSync, type Sorgente, type SyncStatus } from "../lib/sync";
 import type { Backend, Installed } from "../lib/types";
 
 type Props = { backend: Backend; installed: Installed[]; onBack: () => void };
@@ -13,7 +13,9 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
   const [names, setNames] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   // Riaccendendo una skill che ha dati su più dispositivi: da chi tenerli.
-  const [choosing, setChoosing] = useState<{ skill: SkillSync; scelta: string } | null>(null);
+  const [choosing, setChoosing] = useState<{ skill: SkillSync; scelta: "qui" | "unisci" } | null>(null);
+  // «Qui» su una skill che qui non ha dati: serve una conferma in più.
+  const [empty, setEmpty] = useState<SkillSync | null>(null);
   const title = useRef<HTMLHeadingElement>(null);
 
   const refresh = useCallback(async () => {
@@ -39,21 +41,22 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
     };
   }, [backend, refresh]);
 
-  const set = async (skill: string, attiva: boolean, sorgente: Sorgente) => {
+  const set = async (skill: SkillSync, attiva: boolean, sorgente: Sorgente, conferma = false) => {
     setError("");
     try {
-      await backend.syncCall("sync_skill_set", { skill, attiva, sorgente });
+      await backend.syncCall("sync_skill_set", { skill: skill.id, attiva, sorgente, conferma });
     } catch (e) {
-      setError(syncMessage(e));
+      if (syncCode(e) === "conferma") setEmpty(skill);
+      else setError(syncMessage(e));
     }
     refresh();
   };
 
   const toggle = (s: SkillSync) => {
-    if (s.attiva) return set(s.id, false, { tipo: "unisci" });
+    if (s.attiva) return set(s, false, { tipo: "unisci" });
     // Con i dati anche altrove si sceglie che cosa tenere; da soli, si riaccende e basta.
-    if (s.altri.length > 0) setChoosing({ skill: s, scelta: partial(s) ? "unisci" : "qui" });
-    else set(s.id, true, { tipo: "unisci" });
+    if (s.altri.length > 0) setChoosing({ skill: s, scelta: "qui" });
+    else set(s, true, { tipo: "unisci" });
   };
 
   const nameOf = (id: string) => installed.find((i) => i.id === id)?.name ?? id;
@@ -65,10 +68,12 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
         return "Catalogo locale: i dati restano su questo dispositivo.";
       case "conflitto":
         return "Scelte diverse fatte su due dispositivi: nulla passa finché non scegli di nuovo qui.";
-      case "in_attesa":
-        return "In attesa dei dati dal dispositivo scelto.";
       case "sorgente_persa":
-        return "Il dispositivo scelto per i dati è stato rimosso, e nessun altro li ha per intero: qui sono a metà. Scegli di nuovo da dove prenderli.";
+        return "Il dispositivo scelto per i dati è stato rimosso, e nessun altro li ha per intero. Qui ci sono ancora i dati di prima: scegli di nuovo.";
+      case "ricezione":
+        return `Ricevo i dati da ${s.stato.dispositivo ? device(s.stato.dispositivo) : "un altro dispositivo"}${s.stato.ricevuti ? ` (${s.stato.ricevuti} finora)` : ""}: alla fine sostituiranno quelli di questo dispositivo.`;
+      case "unione":
+        return `Unisco i dati di tutti: mancano ancora quelli di ${s.stato.manca.map(device).join(", ")}.`;
       case "repository_diverso":
         return `Repository diverso su ${device(s.stato.dispositivo)}: i dati non passano.`;
       case "versioni_diverse":
@@ -78,10 +83,20 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
     }
   };
 
+  /** Ciò che è successo e va detto anche dopo: una scelta annullata, modifiche scartate, un errore. */
+  const extra = (s: SkillSync): string[] => {
+    const out: string[] = [];
+    if (s.nota === "annullata") out.push("Il dispositivo scelto ha eliminato i dati che aveva deciso di tenere: la scelta è annullata, e si uniscono i dati di tutti.");
+    const scartate = s.nota?.startsWith("scartate:") ? Number(s.nota.slice(9)) : 0;
+    if (scartate > 0) out.push(`${scartate === 1 ? "Una modifica fatta" : `${scartate} modifiche fatte`} durante la ricezione non ${scartate === 1 ? "è entrata" : "sono entrate"}: riguardava${scartate === 1 ? "" : "no"} elementi che l'altro dispositivo aveva tolto.`);
+    if (s.errore === "backup") out.push("Il backup automatico non è riuscito: i dati di questo dispositivo non sono stati sostituiti. Si riprova alla prossima sincronizzazione.");
+    if (s.errore === "spazio") out.push("Lo spazio per ricevere i dati è finito (50 MB per skill, 100 MB in tutto): la ricezione è ferma.");
+    return out;
+  };
+
   // Accesa, ma i suoi dati non vanno da nessuna parte: lo si dice prima del motivo.
-  const idle = (s: SkillSync) => s.attiva && s.stato.tipo !== "conflitto" && (s.stato.tipo === "catalogo_locale" || s.stato.tipo === "in_attesa" || s.stato.tipo === "sorgente_persa" || s.altri.length === 0);
-  // Qui i dati sono a metà: «quelli di questo dispositivo» non si può scegliere.
-  const partial = (s: SkillSync) => s.stato.tipo === "in_attesa" || s.stato.tipo === "sorgente_persa";
+  const idle = (s: SkillSync) => s.attiva && s.stato.tipo !== "conflitto" && (s.stato.tipo === "catalogo_locale" || s.altri.length === 0);
+  const quiet = ["ok", "catalogo_locale", "ricezione", "unione"];
 
   return (
     <section className="page settings sync-skills" aria-busy={skills === null}>
@@ -105,15 +120,20 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
       {skills?.map((s) => (
         <div key={s.id} className="field sync-skill">
           <label className="check">
-            <input type="checkbox" id={`sync-${s.id}`} checked={s.attiva && s.stato.tipo !== "conflitto"} onChange={() => (s.stato.tipo === "conflitto" ? setChoosing({ skill: s, scelta: "unisci" }) : toggle(s))} />
+            <input type="checkbox" id={`sync-${s.id}`} checked={s.attiva && s.stato.tipo !== "conflitto"} onChange={() => (s.stato.tipo === "conflitto" || s.stato.tipo === "sorgente_persa" ? setChoosing({ skill: s, scelta: "unisci" }) : toggle(s))} />
             {nameOf(s.id)}
           </label>
           {note(s) && (
-            <p className={"help" + (["ok", "in_attesa", "catalogo_locale"].includes(s.stato.tipo) ? "" : " is-warn")} id={`sync-note-${s.id}`}>
+            <p className={"help" + (quiet.includes(s.stato.tipo) ? "" : " is-warn")} id={`sync-note-${s.id}`}>
               {idle(s) && <strong>Accesa, ma nessun dispositivo la scambia. </strong>}
               {note(s)}
             </p>
           )}
+          {extra(s).map((t) => (
+            <p key={t} className={"help" + (s.errore ? " is-warn" : "")}>
+              {t}
+            </p>
+          ))}
           {(s.stato.tipo === "conflitto" || s.stato.tipo === "sorgente_persa") && (
             <button type="button" className="btn" onClick={() => setChoosing({ skill: s, scelta: "unisci" })}>
               Scegli di nuovo
@@ -139,30 +159,44 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
           onConfirm={() => {
             const c = choosing;
             setChoosing(null);
-            const sorgente: Sorgente = c.scelta === "qui" ? { tipo: "qui" } : c.scelta === "unisci" ? { tipo: "unisci" } : { tipo: "peer", id: c.scelta };
-            set(c.skill.id, true, sorgente);
+            set(c.skill, true, { tipo: c.scelta });
           }}
           onCancel={() => setChoosing(null)}
         >
           <p>I suoi dati ci sono anche su altri dispositivi. Quali tenere?</p>
           <fieldset className="choices-sync">
-            {[
-              ["qui", "Quelli di questo dispositivo"],
-              ...choosing.skill.altri.map((d) => [d, `Quelli di ${device(d)}`]),
-              ["unisci", "Unisci: per ogni elemento vince l'ultima modifica"],
-            ].map(([value, label]) => {
-              // Chi sta ancora ricevendo i dati in vigore non può fare da sorgente (qui compreso).
-              const busy = choosing.skill.nonPronti.includes(value) || (value === "qui" && partial(choosing.skill));
-              return (
-                <label key={value} className="check">
-                  <input type="radio" name="sorgente" value={value} disabled={busy} checked={choosing.scelta === value} onChange={() => setChoosing({ ...choosing, scelta: value })} />
-                  {label}
-                  {busy && <span className="help"> (sta ancora ricevendo i dati)</span>}
-                </label>
-              );
-            })}
+            {(
+              [
+                ["qui", "Quelli di questo dispositivo: gli altri li ricevono"],
+                ["unisci", "Unisci: per ogni elemento vince l'ultima modifica"],
+              ] as const
+            ).map(([value, label]) => (
+              <label key={value} className="check">
+                <input type="radio" name="sorgente" value={value} checked={choosing.scelta === value} onChange={() => setChoosing({ ...choosing, scelta: value })} />
+                {label}
+              </label>
+            ))}
           </fieldset>
-          {choosing.scelta !== "unisci" && <p className="help">Chi viene sostituito fa prima un backup automatico dei suoi dati, che si può reimportare.</p>}
+          <p className="help">Per tenere quelli di un altro dispositivo, fai questa scelta su quel dispositivo.</p>
+          {choosing.scelta === "qui" && <p className="help">Gli altri dispositivi fanno prima un backup automatico dei loro dati, che si può reimportare.</p>}
+        </Confirm>
+      )}
+
+      {empty && (
+        <Confirm
+          title="Qui non ci sono dati"
+          confirmLabel="Tieni comunque questi"
+          danger
+          onConfirm={() => {
+            const s = empty;
+            setEmpty(null);
+            set(s, true, { tipo: "qui" }, true);
+          }}
+          onCancel={() => setEmpty(null)}
+        >
+          <p>
+            Gli altri dispositivi resteranno senza dati di {nameOf(empty.id)}; i loro dati di adesso vanno nel backup automatico.
+          </p>
         </Confirm>
       )}
     </section>

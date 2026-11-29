@@ -17,16 +17,10 @@ CREATE TABLE IF NOT EXISTS sync_peers (
   epoch TEXT NOT NULL, recv_cursor INTEGER NOT NULL DEFAULT 0,
   noskip_until INTEGER NOT NULL DEFAULT 0, last_sync INTEGER,
   skills TEXT NOT NULL DEFAULT '[]', paired_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS sync_full (
-  peer BLOB NOT NULL, ns TEXT NOT NULL, coll TEXT, id TEXT, PRIMARY KEY (peer, ns));
 CREATE TABLE IF NOT EXISTS sync_held (
   peer BLOB NOT NULL, ns TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL,
   data TEXT NOT NULL, hlc TEXT NOT NULL, deleted INTEGER NOT NULL,
   PRIMARY KEY (peer, ns, collection, id));
-CREATE TABLE IF NOT EXISTS sync_generation (
-  ns TEXT PRIMARY KEY, generation TEXT NOT NULL, complete INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS sync_conflict (
-  skill TEXT PRIMARY KEY, other TEXT NOT NULL, peer TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sync_log (
   n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL,
   device TEXT, skill TEXT, count INTEGER NOT NULL DEFAULT 1, via TEXT);
@@ -39,11 +33,15 @@ const PEER_COLUMNS_ADDED: &[(&str, &str)] = &[
     ("network", "TEXT"),
     ("addr", "TEXT"),
     ("suspended_via", "TEXT"),
-    ("holds", "TEXT NOT NULL DEFAULT '[]'"),
+    ("stati", "TEXT NOT NULL DEFAULT '[]'"),
+    // Il numero d'ordine da cui riprendere le pagine normali di questo abbinato dopo una
+    // ricezione completa finita (aggiunta 2): salvato con la fine, applicato dalla sessione.
+    ("riprendi", "INTEGER"),
 ];
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(TABLES)?;
+    super::stato::migra(conn)?;
     let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('sync_peers')")?;
     let have: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     for (name, decl) in PEER_COLUMNS_ADDED {
@@ -131,12 +129,11 @@ pub struct Peer {
     /// Un altro abbinato (questo `device_id`) chiede di rimuoverlo: finché l'utente non
     /// conferma o rifiuta, con lui la sincronizzazione è sospesa.
     pub suspended_via: Option<String>,
-    /// Le generazioni che l'abbinato, nel suo ultimo hello, diceva di avere per intero: senza
-    /// quella in vigore, i suoi dati di quella skill sono a metà e non può farne da sorgente.
-    pub holds: Vec<super::message::Generation>,
+    /// Lo stato di ogni sua skill, dal suo ultimo hello (ADR 0005).
+    pub stati: Vec<super::message::NsStato>,
 }
 
-const PEER_COLUMNS: &str = "public, device_id, name, epoch, recv_cursor, noskip_until, last_sync, skills, revoked, network, addr, suspended_via, holds";
+const PEER_COLUMNS: &str = "public, device_id, name, epoch, recv_cursor, noskip_until, last_sync, skills, revoked, network, addr, suspended_via, stati";
 
 fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
     let skills: String = r.get(7)?;
@@ -153,7 +150,7 @@ fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
         network: r.get(9)?,
         addr: r.get(10)?,
         suspended_via: r.get(11)?,
-        holds: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
+        stati: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
     })
 }
 
@@ -195,6 +192,14 @@ pub(crate) fn log(conn: &Connection, now_ms: u64, kind: &str, device: Option<&st
 /// Le voci che si ripetono a ogni sessione: dello stesso dispositivo (e della stessa skill)
 /// nell'ultima ora stanno su una riga sola, contate.
 const NOISY: [&str; 3] = ["sessione_rifiutata", "backup_non_riuscito", "non_mandati"];
+
+/// Una voce del registro con un conteggio (per esempio le scritture scartate alla fine di una
+/// ricezione).
+pub(crate) fn log_count(conn: &Connection, now_ms: u64, kind: &str, device: Option<&str>, skill: Option<&str>, n: i64) -> Result<()> {
+    conn.execute("INSERT INTO sync_log (at, kind, device, skill, count) VALUES (?1, ?2, ?3, ?4, ?5)", params![now_ms as i64, kind, device, skill, n])?;
+    conn.execute("DELETE FROM sync_log WHERE kind != 'sessione_rifiutata' AND n NOT IN (SELECT n FROM sync_log WHERE kind != 'sessione_rifiutata' ORDER BY n DESC LIMIT 100)", [])?;
+    Ok(())
+}
 
 pub(crate) fn log_via(conn: &Connection, now_ms: u64, kind: &str, device: Option<&str>, skill: Option<&str>, via: Option<&str>) -> Result<()> {
     // Le sessioni rifiutate dallo stesso dispositivo nell'ultima ora stanno su una riga sola,
@@ -292,7 +297,13 @@ pub(crate) fn revoke(conn: &Connection, device_id: &str) -> Result<bool> {
     crate::store::keep_seq(conn)?;
     conn.execute("DELETE FROM docs WHERE ns = 'app' AND collection = 'devices' AND id = ?1", [device_id])?;
     conn.execute("DELETE FROM sync_held WHERE peer IN (SELECT public FROM sync_peers WHERE device_id = ?1)", [device_id])?;
-    conn.execute("DELETE FROM sync_full WHERE peer IN (SELECT public FROM sync_peers WHERE device_id = ?1)", [device_id])?;
+    // Gli interruttori e i conflitti che ha scritto lui per skill che qui non sono installate
+    // (un abbinato ostile può riempirne la raccolta): via, senza lapidi.
+    conn.execute(
+        "DELETE FROM docs WHERE ns = 'app' AND collection IN ('sync_skill', 'sync_conflict') AND origin = ?1
+           AND id NOT IN (SELECT id FROM docs WHERE ns = 'local' AND collection = 'installed' AND deleted = 0)",
+        [device_id],
+    )?;
     Ok(n > 0)
 }
 

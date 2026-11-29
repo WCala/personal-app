@@ -581,7 +581,7 @@ mod tests {
             network: network.map(String::from),
             addr: None,
             suspended_via: None,
-            holds: vec![],
+            stati: vec![],
         }
     }
 

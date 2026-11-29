@@ -341,7 +341,7 @@ pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String
             // Con i dati se ne vanno anche i backup automatici della sincronizzazione.
             #[cfg(all(target_os = "linux", debug_assertions))]
             {
-                crate::sync::uninstalled();
+                crate::sync::uninstalled(&id);
                 if delete_data {
                     crate::sync::data_deleted(&id)?;
                 }

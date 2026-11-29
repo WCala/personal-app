@@ -39,6 +39,43 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
       // Senza lo stato della sincronizzazione la finestra resta quella di sempre.
     }
   };
+  // In ricezione (ADR 0005): i dati scelti altrove arrivano a parte e, alla fine, sostituiscono
+  // quelli che la skill vede adesso. Lo dice l'app, fuori dal riquadro della skill.
+  const [receiving, setReceiving] = useState<{ from: string } | { lost: true } | null>(null);
+  // «Elimina anche i dati» su questo dispositivo, che è quello da cui gli altri prendono i dati.
+  const [onlySource, setOnlySource] = useState(false);
+  useEffect(() => {
+    if (!info.sync) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const [skills, status] = await Promise.all([backend.syncCall<SkillSync[]>("sync_skills"), backend.syncCall<SyncStatus>("sync_status")]);
+        const mine = skills.find((s) => s.id === skill.id);
+        const names: Record<string, string> = status.disponibile ? Object.fromEntries(status.dispositivi.map((d) => [d.id, d.nome])) : {};
+        if (!alive) return;
+        if (mine?.stato.tipo === "ricezione") {
+          const from = mine.stato.dispositivo;
+          setReceiving({ from: from ? (names[from] ?? "un altro dispositivo") : "un altro dispositivo" });
+        } else if (mine?.stato.tipo === "sorgente_persa") {
+          setReceiving({ lost: true });
+        } else {
+          setReceiving(null);
+        }
+      } catch {
+        // Senza lo stato della sincronizzazione, nessuna scritta.
+      }
+    };
+    load();
+    const stop = backend.onSyncEvent(() => load());
+    const stopStore = backend.onStoreChanged((c) => {
+      if (c.ns === "app" && c.collection === "sync_skill") load();
+    });
+    return () => {
+      alive = false;
+      stop();
+      stopStore();
+    };
+  }, [backend, info.sync, skill.id]);
   const frame = useRef<HTMLIFrameElement>(null);
   const bridge = useRef<BridgeHandle | null>(null);
   // «Indietro» di Android chiude la skill, come la freccia nella barra.
@@ -46,6 +83,10 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // La finestra dell'app aperta, se ce n'è una: una richiesta della skill aspetta che si chiuda.
   const [dialog, setDialog] = useState<"uninstall" | "export" | "import" | null>(null);
   const [deleteData, setDeleteData] = useState(false);
+  useEffect(() => {
+    if (!info.sync || !deleteData) return setOnlySource(false);
+    backend.syncCall<boolean>("sync_skill_source", { skill: skill.id }).then(setOnlySource, () => setOnlySource(false));
+  }, [backend, deleteData, info.sync, skill.id]);
   // Il backup scelto viene da un altro repository: non è entrato nulla, si aspetta la risposta.
   const [otherOrigin, setOtherOrigin] = useState<(OriginConfirm & { mode: ImportMode }) | null>(null);
   // Com'è andata l'ultima azione: l'esito di un'esportazione o di un'importazione, o un errore.
@@ -145,6 +186,16 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
         />
       </header>
 
+      {receiving && (
+        <p className="notice host-notice" role="status" id="sync-receiving">
+          <span>
+            {"from" in receiving
+              ? `Ricevo i dati da ${receiving.from}: alla fine sostituiranno quelli di questo dispositivo.`
+              : "I dati scelti non arriveranno: il dispositivo da cui venivano non c'è più. Qui restano quelli di prima; scegli di nuovo in Impostazioni, «Sincronizzazioni»."}
+          </span>
+        </p>
+      )}
+
       {notice && (
         <p className={"notice host-notice" + (notice.error ? " is-error" : "")} role={notice.error ? "alert" : "status"}>
           <span>{notice.text}</span>
@@ -233,6 +284,12 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
             Elimina anche i dati che ha salvato
           </label>
           {deleteData && info.sync && <p className="help">Con i dati si cancellano anche i backup automatici fatti dalla sincronizzazione per questa skill.</p>}
+          {deleteData && onlySource && (
+            <p className="help is-warn">
+              Questo dispositivo è quello da cui gli altri prendono i dati di {skill.name}, e nessun altro li ha ancora per intero: la scelta si
+              annulla, e sugli altri dispositivi si uniscono i dati di ciascuno.
+            </p>
+          )}
         </Confirm>
       )}
     </section>

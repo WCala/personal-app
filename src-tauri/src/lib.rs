@@ -150,6 +150,8 @@ pub fn run() {
             #[cfg(all(target_os = "linux", debug_assertions))]
             sync::sync_elsewhere,
             #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_skill_source,
+            #[cfg(all(target_os = "linux", debug_assertions))]
             sync::sync_revocation_answer,
         ])
         .run(tauri::generate_context!())

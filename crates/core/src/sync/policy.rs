@@ -8,6 +8,50 @@
 use super::message::{skill_id_of, SkillInfo};
 use std::collections::{HashMap, HashSet};
 
+/// Il tipo di una scelta, in ogni anello della catena (ADR 0005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tipo {
+    /// «Tieni i dati di questo dispositivo»: la sorgente è chi ha scelto.
+    Qui,
+    /// «Unisci»: nessuna sorgente.
+    Unisci,
+    /// Spenta: nessuna sorgente.
+    Spegni,
+    /// La sorgente della scelta `qui` che è la base di questo anello ha eliminato i dati, e
+    /// nessun altro li aveva: quella scelta non vale più, e si uniscono i dati di tutti.
+    Annulla,
+}
+
+impl Tipo {
+    pub fn nome(self) -> &'static str {
+        match self {
+            Tipo::Qui => "qui",
+            Tipo::Unisci => "unisci",
+            Tipo::Spegni => "spegni",
+            Tipo::Annulla => "annulla",
+        }
+    }
+
+    pub fn da_nome(s: &str) -> Option<Self> {
+        Some(match s {
+            "qui" => Tipo::Qui,
+            "unisci" => Tipo::Unisci,
+            "spegni" => Tipo::Spegni,
+            "annulla" => Tipo::Annulla,
+            _ => return None,
+        })
+    }
+}
+
+/// Un anello della catena: una scelta, la sua base, il suo tipo (e la sorgente per «Qui»).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anello {
+    pub generazione: String,
+    pub base: Option<String>,
+    pub tipo: Tipo,
+    pub sorgente: Option<String>,
+}
+
 /// L'interruttore di una skill (`app/sync_skill/<id>`): vale per tutti i dispositivi.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switch {
@@ -16,28 +60,32 @@ pub struct Switch {
     pub generazione: String,
     /// La generazione che questa scelta ha sostituito.
     pub base: Option<String>,
-    /// Le ultime generazioni (al più `data::CHAIN`), ciascuna con la sua base, dalla più
-    /// vecchia; l'ultima è questa. Due scelte sono in conflitto se nessuna delle due catene
-    /// contiene la testa dell'altra ma hanno una generazione in comune.
-    pub catena: Vec<(String, Option<String>)>,
+    /// Le ultime scelte (al più `data::CHAIN`), dalla più vecchia; l'ultima è questa.
+    pub catena: Vec<Anello>,
 }
 
 impl Switch {
-    /// Un interruttore con la catena fatta solo di sé (come quelli scritti prima della catena).
+    /// Il tipo di questa scelta (l'ultimo anello).
+    pub fn tipo(&self) -> Tipo {
+        self.catena.last().map_or(if !self.attiva { Tipo::Spegni } else if self.sorgente.is_some() { Tipo::Qui } else { Tipo::Unisci }, |a| a.tipo)
+    }
+
+    /// Un interruttore con la catena fatta solo di sé.
     #[cfg(test)]
     pub fn new(attiva: bool, sorgente: Option<String>, generazione: String, base: Option<String>) -> Self {
-        let catena = vec![(generazione.clone(), base.clone())];
+        let tipo = if !attiva { Tipo::Spegni } else if sorgente.is_some() { Tipo::Qui } else { Tipo::Unisci };
+        let catena = vec![Anello { generazione: generazione.clone(), base: base.clone(), tipo, sorgente: sorgente.clone() }];
         Self { attiva, sorgente, generazione, base, catena }
     }
 
     /// Se `g` è in questa catena, come generazione o come base.
     pub fn knows(&self, g: &str) -> bool {
-        self.catena.iter().any(|(x, b)| x == g || b.as_deref() == Some(g))
+        self.catena.iter().any(|a| a.generazione == g || a.base.as_deref() == Some(g))
     }
 }
 
-/// Ciò che serve per decidere, fotografato all'inizio della sessione (e dopo una pagina che
-/// cambia un interruttore).
+/// Ciò che serve per decidere, fotografato all'inizio della sessione (e rifatto quando lo
+/// stato di una skill cambia).
 #[derive(Debug, Default, Clone)]
 pub struct Ctx {
     /// Il `device_id` di questo archivio.
@@ -48,41 +96,27 @@ pub struct Ctx {
     pub installed: HashMap<String, SkillInfo>,
     /// Le skill installate dall'abbinato, dal suo hello.
     pub peer_skills: HashMap<String, SkillInfo>,
-    /// Le skill con le scelte in conflitto: non viaggiano finché l'utente non sceglie di nuovo.
-    pub conflicts: HashSet<String>,
-    pub switches: HashMap<String, Switch>,
-    /// I namespace in attesa di una generazione nuova: per loro entra solo la ricezione
-    /// completa da chi ha quella generazione.
-    pub waiting: HashMap<String, String>,
-    /// Le generazioni che l'abbinato ha per intero, dal suo hello.
-    pub peer_holds: HashSet<(String, String)>,
+    /// I namespace di skill le cui pagine normali escono verso l'abbinato: lo decide lo
+    /// stato di ognuna (`stato::next`, evento 9 visto da qui e da lui).
+    pub manda: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Accept,
-    /// Non entra, e non è un errore (una lapide di una provenienza, una skill in attesa).
+    /// Non entra, e non è un errore (una lapide di una provenienza).
     Ignore,
     /// Non entra: non doveva arrivare.
     Reject,
 }
 
 impl Ctx {
-    fn sync_on(&self, id: &str) -> bool {
-        self.switches.get(id).is_none_or(|s| s.attiva) && !self.conflicts.contains(id)
-    }
-
     /// La stessa skill qui e dall'abbinato: id, versione e repository (portabile) uguali.
     pub fn same_skill(&self, id: &str) -> bool {
         match (self.installed.get(id), self.peer_skills.get(id)) {
             (Some(a), Some(b)) => a.repository.is_some() && a == b,
             _ => false,
         }
-    }
-
-    /// Le skill i cui dati si scambiano con questo abbinato.
-    fn shared_skill(&self, id: &str) -> bool {
-        self.same_skill(id) && self.sync_on(id)
     }
 
     /// Se un documento può uscire verso l'abbinato. `me` è il `device_id` di questo archivio.
@@ -103,38 +137,14 @@ impl Ctx {
             };
         }
         match skill_id_of(ns) {
-            Some(skill) => self.shared_skill(skill) && !self.waiting.contains_key(ns),
+            Some(skill) => self.same_skill(skill) && self.manda.contains(ns),
             None => false,
         }
     }
 
-    /// Se un namespace si può mandare per intero a chi lo chiede.
-    pub fn may_send_full(&self, ns: &str, my_generation: Option<&str>) -> bool {
-        let Some(skill) = skill_id_of(ns) else { return false };
-        if !self.shared_skill(skill) || self.waiting.contains_key(ns) {
-            return false;
-        }
-        // Con una sorgente, solo chi ha la generazione in vigore manda.
-        match self.switches.get(skill).filter(|s| s.sorgente.is_some()) {
-            Some(s) => my_generation == Some(s.generazione.as_str()),
-            None => true,
-        }
-    }
-
-    /// Se una ricezione completa di `ns` da questo abbinato conta (e il suo punto si salva):
-    /// solo se la skill si scambia con lui e, con una generazione attesa, se lui la ha.
-    /// Altrimenti la richiesta resta, per quando potrà essere servita.
-    pub fn full_counts(&self, ns: &str) -> bool {
-        let Some(skill) = skill_id_of(ns) else { return false };
-        self.shared_skill(skill)
-            && match self.waiting.get(ns) {
-                Some(g) => self.peer_holds.contains(&(ns.to_string(), g.clone())),
-                None => true,
-            }
-    }
-
-    /// Se un documento arrivato dall'abbinato entra. `full`: fa parte di una ricezione completa.
-    pub fn accept(&self, ns: &str, collection: &str, id: &str, deleted: bool, full: bool) -> Verdict {
+    /// Se un documento arrivato dall'abbinato può entrare. Per i dati di una skill basta la
+    /// stessa skill: dove vanno (dati, appoggio, nessuna parte) lo decide lo stato.
+    pub fn accept(&self, ns: &str, collection: &str, id: &str, deleted: bool) -> Verdict {
         if ns == "app" {
             return match collection {
                 "settings" if matches!(id, "accent" | "country") => Verdict::Accept,
@@ -156,24 +166,14 @@ impl Ctx {
                 _ => Verdict::Reject,
             };
         }
-        let Some(skill) = skill_id_of(ns) else { return Verdict::Reject };
-        // Repository o versione diversi, o scelte in conflitto: nulla passa.
-        if !self.shared_skill(skill) {
-            return Verdict::Reject;
-        }
-        match self.waiting.get(ns) {
-            Some(g) if full && self.peer_holds.contains(&(ns.to_string(), g.clone())) => Verdict::Accept,
-            Some(_) => Verdict::Ignore,
-            // Con una sorgente scelta, entra solo da chi ha già la generazione in vigore: un
-            // dispositivo spento al momento della scelta non rimette i suoi dati vecchi prima
-            // di essere stato sostituito (restano nel suo backup automatico).
-            None => match self.switches.get(skill).filter(|s| s.sorgente.is_some()) {
-                Some(s) if !self.peer_holds.contains(&(ns.to_string(), s.generazione.clone())) => Verdict::Ignore,
-                _ => Verdict::Accept,
-            },
+        // Repository o versione diversi: nulla passa.
+        match skill_id_of(ns) {
+            Some(skill) if self.same_skill(skill) => Verdict::Accept,
+            _ => Verdict::Reject,
         }
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -189,7 +189,7 @@ mod tests {
             peer: "telefono".into(),
             installed: [info("note", "1.0.0"), info("spese", "1.0.0"), info("vecchia", "1.0.0")].into(),
             peer_skills: [info("note", "1.0.0"), info("lista", "1.0.0"), info("vecchia", "2.0.0")].into(),
-            ..Default::default()
+            manda: ["skill:note".to_string()].into(),
         }
     }
 
@@ -244,7 +244,7 @@ mod tests {
             ("skill:lista", "x", "a", false, Verdict::Reject),
             ("skill:vecchia", "x", "a", false, Verdict::Reject),
         ] {
-            assert_eq!(c.accept(ns, coll, id, deleted, false), atteso, "{ns}/{coll}/{id}");
+            assert_eq!(c.accept(ns, coll, id, deleted), atteso, "{ns}/{coll}/{id}");
         }
     }
 
@@ -253,7 +253,7 @@ mod tests {
         let mut c = ctx();
         c.peer_skills.insert("note".into(), SkillInfo { id: "note".into(), versione: "1.0.0".into(), repository: Some("un/altro".into()) });
         assert!(!c.may_send("pc", "skill:note", "note", "a", false));
-        assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Reject);
+        assert_eq!(c.accept("skill:note", "note", "a", false), Verdict::Reject);
         let mut c = ctx();
         for m in [&mut c.installed, &mut c.peer_skills] {
             m.get_mut("note").unwrap().repository = None;
@@ -262,37 +262,9 @@ mod tests {
     }
 
     #[test]
-    fn con_la_sincronizzazione_spenta_o_in_conflitto_la_skill_non_viaggia() {
+    fn le_pagine_normali_di_una_skill_escono_solo_se_lo_stato_lo_dice() {
         let mut c = ctx();
-        c.switches.insert("note".into(), Switch::new(false, None, "0".repeat(32), None));
+        c.manda.clear();
         assert!(!c.may_send("pc", "skill:note", "note", "a", false));
-        assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Reject);
-        assert!(!c.may_send_full("skill:note", None));
-        let mut c = ctx();
-        c.conflicts.insert("note".into());
-        assert!(!c.may_send("pc", "skill:note", "note", "a", false));
-        assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Reject);
-    }
-
-    #[test]
-    fn una_generazione_nuova_entra_solo_per_intero_da_chi_la_ha() {
-        let mut c = ctx();
-        let g = "1".repeat(32);
-        c.waiting.insert("skill:note".into(), g.clone());
-        assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Ignore);
-        assert_eq!(c.accept("skill:note", "note", "a", false, true), Verdict::Ignore);
-        c.peer_holds.insert(("skill:note".into(), g));
-        assert_eq!(c.accept("skill:note", "note", "a", false, true), Verdict::Accept);
-        assert!(!c.may_send("pc", "skill:note", "note", "a", false));
-    }
-
-    #[test]
-    fn con_una_sorgente_entra_solo_da_chi_ha_la_generazione() {
-        let mut c = ctx();
-        let g = "1".repeat(32);
-        c.switches.insert("note".into(), Switch::new(true, Some("pc".into()), g.clone(), None));
-        assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Ignore);
-        c.peer_holds.insert(("skill:note".into(), g));
-        assert_eq!(c.accept("skill:note", "note", "a", false, false), Verdict::Accept);
     }
 }

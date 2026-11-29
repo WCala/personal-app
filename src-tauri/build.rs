@@ -35,6 +35,7 @@ const SYNC_COMMANDS: &[&str] = &[
     "sync_skills",
     "sync_skill_set",
     "sync_elsewhere",
+    "sync_skill_source",
     "sync_revocation_answer",
 ];
 

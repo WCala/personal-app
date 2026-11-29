@@ -1,18 +1,22 @@
 //! Le operazioni sull'archivio per la sincronizzazione: pagine da mandare, pagine da
-//! applicare (documenti e cursore nella stessa transazione), voci sospese, generazioni.
+//! applicare (documenti, appoggio e punto raggiunto nella stessa transazione), voci sospese,
+//! interruttori e conflitti, e il passo che esegue le decisioni di `stato::next`.
 
-use super::identity::Peer;
-use super::message::{is_repository, is_version, Generation, Item, SkillInfo};
-use super::policy::{Ctx, Switch, Verdict};
+use super::identity::{self, Peer};
+use super::message::{is_repository, is_version, skill_id_of, FullRequest, Generation, Item, NsStato, SkillInfo};
+use super::policy::{Anello, Ctx, Switch, Tipo, Verdict};
+use super::stato::{self, Abbinato, Azione, Esito, Evento, Fatti, Riga, Verdetto};
 use crate::backup::{self, Backup, MAX_BACKUP_BYTES, RAW_VALUE_KEY};
 use crate::error::{Error, Result};
 use crate::registry::portable_origin;
 use crate::safe_json;
-use crate::store::{drop_ns, export_ns_in, get_in, ns_bytes_in, parse_hlc, upsert, Store, MAX_DOC_BYTES, MAX_FUTURE_MS, NS_APP, NS_LOCAL};
+use crate::store::{export_ns_in, get_in, last_seq, ns_bytes_in, parse_hlc, upsert, Store, MAX_DOC_BYTES, MAX_FUTURE_MS, NS_APP, NS_LOCAL};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+
+pub(crate) use super::stato::GENESIS;
 
 /// Quante righe si guardano al massimo per comporre una pagina (le altre alla prossima).
 const SCAN: i64 = 2000;
@@ -50,15 +54,11 @@ pub(crate) fn installed_info(conn: &Connection) -> Result<HashMap<String, SkillI
     Ok(out)
 }
 
-/// Le skill sospese per un conflitto: quelle segnate qui (`sync_conflict`: una sorgente che
-/// non ha la stessa skill) e quelle con un `app/sync_conflict/<id>` (arrivato da chiunque)
-/// che riguarda la generazione in vigore qui. Una scelta nuova, con una generazione nuova,
-/// lo chiude ovunque arrivi.
+/// Le skill sospese per un conflitto: quelle con un `app/sync_conflict/<id>` (arrivato da
+/// chiunque) che contiene la generazione in vigore qui. Una scelta nuova lo chiude.
 pub(crate) fn conflicts(conn: &Connection) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT skill FROM sync_conflict")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut out: HashSet<String> = rows.collect::<rusqlite::Result<_>>()?;
     let sw = switches(conn)?;
+    let mut out = HashSet::new();
     let mut stmt = conn.prepare("SELECT id, data FROM docs WHERE ns = ?1 AND collection = 'sync_conflict' AND deleted = 0")?;
     let rows = stmt.query_map([NS_APP], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
@@ -81,37 +81,48 @@ pub(crate) fn conflict_heads(conn: &Connection, id: &str) -> Result<Vec<String>>
     Ok(data.and_then(|d| serde_json::from_str::<Value>(&d).ok()).as_ref().and_then(parse_conflict).unwrap_or_default())
 }
 
-/// Un interruttore letto da un documento; `None` se non ha la forma attesa.
+/// Un interruttore letto da un documento; `None` se non ha la forma attesa. La catena è
+/// facoltativa (senza: la scelta da sola); con, al più `CHAIN` anelli, ognuno con il suo
+/// tipo, e l'ultimo è la scelta stessa.
 pub(crate) fn parse_switch(v: &Value) -> Option<Switch> {
-    let token = |k: &str| match v.get(k) {
+    let token = |x: Option<&Value>| match x {
         None | Some(Value::Null) => Some(None),
         Some(Value::String(s)) if super::message::is_token(s) => Some(Some(s.clone())),
         _ => None,
     };
-    let attiva = v.get("attiva").and_then(Value::as_bool)?;
-    let generazione = v.get("generazione").and_then(Value::as_str).filter(|g| super::message::is_token(g))?.to_string();
-    let sorgente = match v.get("sorgente") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if super::message::is_device_id(s) => Some(s.clone()),
-        _ => return None,
+    let device = |x: Option<&Value>| match x {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if super::message::is_device_id(s) => Some(Some(s.clone())),
+        _ => None,
     };
-    let base = token("base")?;
-    // La catena è facoltativa (gli interruttori di prima non la hanno): senza, è solo questa
-    // scelta. Con, al più `CHAIN` anelli, e l'ultimo è questa scelta.
+    let attiva = v.get("attiva").and_then(Value::as_bool)?;
+    let generazione = token(v.get("generazione"))??;
+    let sorgente = device(v.get("sorgente"))?;
+    let base = token(v.get("base"))?;
+    let coerente = |tipo: Tipo, attiva: bool, sorgente: &Option<String>| match tipo {
+        Tipo::Qui => attiva && sorgente.is_some(),
+        Tipo::Spegni => !attiva && sorgente.is_none(),
+        Tipo::Unisci | Tipo::Annulla => attiva && sorgente.is_none(),
+    };
     let catena = match v.get("catena") {
-        None | Some(Value::Null) => vec![(generazione.clone(), base.clone())],
+        None | Some(Value::Null) => {
+            let tipo = if !attiva { Tipo::Spegni } else if sorgente.is_some() { Tipo::Qui } else { Tipo::Unisci };
+            vec![Anello { generazione: generazione.clone(), base: base.clone(), tipo, sorgente: sorgente.clone() }]
+        }
         Some(Value::Array(a)) if !a.is_empty() && a.len() <= CHAIN => {
             let mut out = Vec::with_capacity(a.len());
             for l in a {
-                let g = l.get("generazione").and_then(Value::as_str).filter(|g| super::message::is_token(g))?.to_string();
-                let b = match l.get("base") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) if super::message::is_token(s) => Some(s.clone()),
-                    _ => return None,
-                };
-                out.push((g, b));
+                let g = token(l.get("generazione"))??;
+                let b = token(l.get("base"))?;
+                let tipo = Tipo::da_nome(l.get("tipo")?.as_str()?)?;
+                let s = device(l.get("sorgente"))?;
+                if (tipo == Tipo::Qui) != s.is_some() {
+                    return None;
+                }
+                out.push(Anello { generazione: g, base: b, tipo, sorgente: s });
             }
-            if out.last() != Some(&(generazione.clone(), base.clone())) {
+            let last = out.last()?;
+            if last.generazione != generazione || last.base != base || last.sorgente != sorgente || !coerente(last.tipo, attiva, &sorgente) {
                 return None;
             }
             out
@@ -121,8 +132,8 @@ pub(crate) fn parse_switch(v: &Value) -> Option<Switch> {
     Some(Switch { attiva, sorgente, generazione, base, catena })
 }
 
-/// Quante generazioni porta un interruttore: oltre, due catene divergenti senza nulla in
-/// comune le decide l'orologio (un limite accettato: più di 8 scelte di fila offline).
+/// Quante scelte porta un interruttore: oltre, due catene divergenti senza nulla in comune
+/// le decide l'orologio (un limite accettato: più di 8 scelte di fila offline).
 pub(crate) const CHAIN: usize = 8;
 
 /// Gli interruttori della sincronizzazione per skill. Uno che non si legge non vale.
@@ -140,24 +151,18 @@ pub(crate) fn switches(conn: &Connection) -> Result<HashMap<String, Switch>> {
     Ok(out)
 }
 
-/// La generazione di partenza, quando una skill non ha mai avuto una scelta con una sorgente.
-pub(crate) const GENESIS: &str = "00000000000000000000000000000000";
-
 /// Che cosa fare di un interruttore arrivato da un abbinato, rispetto a quello di qui.
-/// Solo la riaccensione con una sorgente (e una scelta fatta durante un conflitto) crea una
-/// generazione, con la sua base; spegnere e «Unisci» cambiano solo `attiva` e `sorgente`.
-/// Le catene (le ultime `CHAIN` generazioni) dicono chi discende da chi.
+/// Ogni scelta crea una generazione; le catene (le ultime `CHAIN`) dicono chi discende da chi.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SwitchFate {
     /// Una scelta che il nostro ha già sostituito: nulla.
     Known,
-    /// La stessa generazione (spenta, accesa, «Unisci»), o due catene senza nulla in comune
-    /// (oltre `CHAIN` scelte di distanza): decide l'ultima modifica.
+    /// La stessa generazione, o due catene divergenti con la stessa sorgente (anche
+    /// nessuna: «Unisci», «Spegni», «annulla»), o senza nulla in comune: l'ultima modifica.
     Newer,
-    /// Una scelta fatta dopo la nostra generazione (la sua catena contiene la nostra testa):
-    /// entra, qualunque sia l'orologio, salvo uno spegnimento più recente fatto qui.
+    /// Una scelta fatta dopo la nostra: entra, qualunque sia l'orologio.
     Descendant,
-    /// Due catene che divergono da una generazione comune, con sorgenti diverse: un
+    /// Due catene che divergono da una generazione comune con sorgenti diverse: un
     /// conflitto, nessun vincitore.
     Conflict,
 }
@@ -170,16 +175,15 @@ pub(crate) fn switch_fate(local: Option<&Switch>, theirs: &Switch) -> SwitchFate
     match (local.knows(&theirs.generazione), theirs.knows(&local.generazione)) {
         (true, false) => return SwitchFate::Known,
         (false, true) => return SwitchFate::Descendant,
-        // Ognuna nella catena dell'altra: non succede con scelte vere; l'orologio.
         (true, true) => return SwitchFate::Newer,
         (false, false) => {}
     }
-    // La stessa sorgente scelta su due dispositivi, tutte e due accese, ha lo stesso effetto:
-    // l'ultima modifica. Senza sorgente («Unisci», spenta) non è «la stessa scelta».
-    if local.attiva && theirs.attiva && local.sorgente.is_some() && theirs.sorgente == local.sorgente {
+    // Il conflitto c'è solo tra sorgenti diverse: un «Qui» contro qualunque altra scelta.
+    // Due «Unisci», o «Spegni» contro «Unisci», non sostituiscono dati: l'ultima modifica.
+    if theirs.sorgente == local.sorgente {
         return SwitchFate::Newer;
     }
-    let common = local.catena.iter().flat_map(|(g, b)| std::iter::once(g.as_str()).chain(b.as_deref())).any(|g| theirs.knows(g));
+    let common = local.catena.iter().flat_map(|a| std::iter::once(a.generazione.as_str()).chain(a.base.as_deref())).any(|g| theirs.knows(g));
     if common {
         SwitchFate::Conflict
     } else {
@@ -242,95 +246,39 @@ fn switch_now(conn: &Connection, id: &str) -> Result<Option<(Switch, String)>> {
     Ok(row.and_then(|(d, h)| serde_json::from_str::<Value>(&d).ok().as_ref().and_then(parse_switch).map(|s| (s, h))))
 }
 
-/// Se `peer` può fare da sorgente di `id`: ha per intero (nel suo ultimo hello) la
-/// generazione in vigore qui, oppure ne è già la sorgente, oppure è quella di partenza (che
-/// non «ha» nessuno). Durante un conflitto va bene anche una generazione dell'altro ramo:
-/// una della nostra catena o una delle teste del conflitto.
-pub(crate) fn source_ready(conn: &Connection, id: &str, peer: &Peer) -> Result<bool> {
-    let Some((s, _)) = switch_now(conn, id)? else { return Ok(true) };
-    if s.generazione == GENESIS || s.sorgente.as_deref() == Some(peer.device_id.as_str()) {
-        return Ok(true);
-    }
-    let ns = crate::store::skill_ns(id);
-    let mut good = vec![s.generazione.clone()];
-    if conflicts(conn)?.contains(id) {
-        good.extend(s.catena.iter().map(|(g, _)| g.clone()));
-        good.extend(conflict_heads(conn, id)?);
-    }
-    Ok(peer.holds.iter().any(|h| h.ns == ns && good.contains(&h.generazione)))
-}
-
-/// Si aspetta per intero una generazione la cui sorgente è un abbinato rimosso, e nessun
-/// altro abbinato (non rimosso) la ha: l'attesa non finirebbe mai.
-pub(crate) fn orphaned(conn: &Connection, id: &str) -> Result<bool> {
-    let ns = crate::store::skill_ns(id);
-    let Some((g, false)) = generations(conn)?.remove(&ns) else { return Ok(false) };
-    let Some(src) = switch_now(conn, id)?.and_then(|(s, _)| s.sorgente) else { return Ok(false) };
-    let peers = super::identity::peers(conn)?;
-    let gone = peers.iter().any(|p| p.device_id == src && p.revoked);
-    let someone = peers.iter().any(|p| !p.revoked && p.holds.iter().any(|h| h.ns == ns && h.generazione == g));
-    Ok(gone && !someone)
-}
-
-/// Il contesto rifatto se nel frattempo è cambiato un interruttore (una scelta fatta qui
-/// durante la sessione): le pagine che seguono valgono con la scelta nuova.
-fn fresh_ctx(conn: &Connection, ctx: &Ctx) -> Result<Option<Ctx>> {
-    let now = switches(conn)?;
-    if now == ctx.switches {
-        return Ok(None);
-    }
-    let waiting = generations(conn)?.into_iter().filter(|(_, (_, complete))| !complete).map(|(ns, (g, _))| (ns, g)).collect();
-    Ok(Some(Ctx { switches: now, conflicts: conflicts(conn)?, waiting, ..ctx.clone() }))
-}
-
 /// La forma di un interruttore che si salva e si manda: solo i campi noti, la catena al più
 /// di `CHAIN` anelli.
 pub(crate) fn switch_json(s: &Switch) -> Value {
     let start = s.catena.len().saturating_sub(CHAIN);
-    let catena: Vec<Value> = s.catena[start..].iter().map(|(g, b)| json!({ "generazione": g, "base": b })).collect();
+    let catena: Vec<Value> = s.catena[start..].iter().map(|a| json!({ "generazione": a.generazione, "base": a.base, "tipo": a.tipo.nome(), "sorgente": a.sorgente })).collect();
     json!({ "attiva": s.attiva, "sorgente": s.sorgente, "generazione": s.generazione, "base": s.base, "catena": catena })
 }
 
-/// I namespace di skill per cui qui si aspetta per intero una generazione scelta altrove: i
-/// dati sono a metà, e un dispositivo così non può fare da sorgente. (Le ricezioni complete
-/// dopo un'installazione no: lì i dati di ognuno valgono, e «tieni quelli di x» li prende.)
-pub(crate) fn waiting_namespaces(conn: &Connection) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT ns FROM sync_generation WHERE complete = 0")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+/// La riga di stato di una skill, o quella di partenza.
+pub(crate) fn riga(conn: &Connection, ns: &str) -> Result<Riga> {
+    Ok(stato::carica(conn, ns)?.unwrap_or_else(|| Riga::nuova(ns)))
 }
 
-/// Le generazioni viste qui: per namespace, la generazione e se è arrivata per intero.
-pub(crate) fn generations(conn: &Connection) -> Result<HashMap<String, (String, bool)>> {
-    let mut stmt = conn.prepare("SELECT ns, generation, complete FROM sync_generation")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, bool>(2)?))))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Il contesto per le decisioni, per una sessione con `peer`.
-pub(crate) fn context(conn: &Connection, me: &str, peer: &Peer, peer_skills: &[SkillInfo], peer_holds: &[Generation]) -> Result<Ctx> {
-    let waiting = generations(conn)?.into_iter().filter(|(_, (_, complete))| !complete).map(|(ns, (g, _))| (ns, g)).collect();
-    Ok(Ctx {
-        me: me.to_string(),
-        peer: peer.device_id.clone(),
-        installed: installed_info(conn)?,
-        peer_skills: peer_skills.iter().map(|s| (s.id.clone(), s.clone())).collect(),
-        conflicts: conflicts(conn)?,
-        switches: switches(conn)?,
-        waiting,
-        peer_holds: peer_holds.iter().map(|g| (g.ns.clone(), g.generazione.clone())).collect(),
-    })
-}
-
-/// Le generazioni che questo archivio ha per intero: vanno nell'hello.
-pub(crate) fn held_generations(conn: &Connection) -> Result<Vec<Generation>> {
-    let mut out: Vec<Generation> = generations(conn)?
-        .into_iter()
-        .filter(|(_, (_, complete))| *complete)
-        .map(|(ns, (generazione, _))| Generation { ns, generazione })
-        .collect();
-    out.sort_by(|a, b| a.ns.cmp(&b.ns));
-    Ok(out)
+/// Il contesto per una sessione con `peer`: quali skill mandano pagine normali a lui (le
+/// stesse, e nella stessa linea qui e lì, secondo il suo hello).
+pub(crate) fn context(conn: &Connection, me: &str, peer: &Peer, peer_skills: &[SkillInfo], peer_stati: &[NsStato]) -> Result<Ctx> {
+    let installed = installed_info(conn)?;
+    let peer_skills: HashMap<String, SkillInfo> = peer_skills.iter().map(|s| (s.id.clone(), s.clone())).collect();
+    let mut manda = HashSet::new();
+    for (id, mine) in &installed {
+        if mine.repository.is_none() || peer_skills.get(id) != Some(mine) {
+            continue;
+        }
+        let ns = crate::store::skill_ns(id);
+        let qui = riga(conn, &ns)?;
+        let Some(lui) = peer_stati.iter().find(|s| s.ns == ns) else { continue };
+        let vigore = switch_now(conn, id)?.map(|(s, _)| s);
+        let pronti = matches!(qui.fase_vista(), stato::Fase::Completo | stato::Fase::Unione) && matches!(lui.stato.as_str(), "completo" | "unione");
+        if pronti && stato::stessa_linea(lui.dati.as_deref(), qui.dati.as_deref(), vigore.as_ref()) {
+            manda.insert(ns);
+        }
+    }
+    Ok(Ctx { me: me.to_string(), peer: peer.device_id.clone(), installed, peer_skills, manda })
 }
 
 pub(crate) struct Page {
@@ -443,8 +391,9 @@ pub(crate) fn page_full(conn: &Connection, ns: &str, dopo: Option<&(String, Stri
 pub(crate) enum Mark<'a> {
     /// Pagina normale: il cursore di ricezione dall'abbinato (o nulla, se va rifatto).
     Seq(Option<i64>),
-    /// Ricezione completa di un namespace.
-    Full { ns: &'a str, dopo: Option<&'a (String, String)>, fine: bool },
+    /// Ricezione completa di un namespace, con la generazione di chi la manda.
+    /// `partenza`: dove comincia la pagina (vedi `stato::Evento::PaginaCompleta`).
+    Full { ns: &'a str, partenza: Option<&'a (String, String)>, dopo: Option<&'a (String, String)>, fine: bool, generazione: &'a str, inizio: Option<i64> },
 }
 
 #[derive(Debug, Default)]
@@ -453,11 +402,15 @@ pub(crate) struct Applied {
     pub applied: usize,
     pub held: usize,
     pub rejected: usize,
+    /// Un interruttore o un conflitto è cambiato: a fine turno si ridecide lo stato.
     pub switches_changed: bool,
-    /// Skill con un conflitto nuovo tra scelte.
-    pub conflicts: BTreeSet<String>,
     /// Dispositivi revocati da questa pagina.
     pub revoked: BTreeSet<String>,
+    /// Le skill la cui sostituzione non è partita (backup automatico non riuscito).
+    pub backup_failed: Vec<String>,
+    /// Ricezioni finite: le pagine normali di chi le ha mandate ripartono da qui (alla fine
+    /// della sessione: chiave pubblica esadecimale, numero d'ordine).
+    pub riprendi: Vec<(String, i64)>,
     newest: Option<String>,
 }
 
@@ -468,26 +421,44 @@ pub(crate) struct Limits {
 }
 
 /// Le voci sospese di un abbinato hanno superato il limite: il suo orologio è avanti.
+#[derive(Debug)]
 pub(crate) struct HeldOverflow {
     /// L'HLC più avanti tra le voci sospese, in millisecondi.
     pub newest_ms: u64,
 }
 
+/// Che cosa succede ai documenti di una skill in questa pagina, deciso dallo stato (una
+/// volta per pagina e per skill).
+fn rotta(conn: &Connection, env: &Ambiente, ns: &str, peer_hex: &str, rotte: &mut HashMap<String, Verdetto>) -> Result<Verdetto> {
+    if let Some(v) = rotte.get(ns) {
+        return Ok(*v);
+    }
+    let v = passo(conn, env, ns, &Evento::Pagina { da: peer_hex })?.esito.verdetto.unwrap_or(Verdetto::Rifiuta);
+    rotte.insert(ns.to_string(), v);
+    Ok(v)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn apply_items(conn: &Connection, store: &Store, ctx: &Ctx, peer: &Peer, items: &[Item], full: bool, now_ms: u64, lim: &Limits, out: &mut Applied) -> Result<()> {
+fn apply_items(conn: &Connection, env: &Ambiente, ctx: &Ctx, peer: &Peer, items: &[Item], rotte: &mut HashMap<String, Verdetto>, now_ms: u64, lim: &Limits, out: &mut Applied) -> Result<()> {
+    let peer_hex = hex(&peer.public);
+    let mut pesi = stato::Pesi::default();
     for it in items {
         let deleted = it.data.is_none();
-        // Un conflitto visto in questa pagina ferma subito i dati di quella skill.
-        if super::message::skill_id_of(&it.ns).is_some_and(|s| out.conflicts.contains(s)) {
-            continue;
-        }
-        match ctx.accept(&it.ns, &it.collection, &it.id, deleted, full) {
+        match ctx.accept(&it.ns, &it.collection, &it.id, deleted) {
             Verdict::Reject => {
                 out.rejected += 1;
                 continue;
             }
             Verdict::Ignore => continue,
             Verdict::Accept => {}
+        }
+        // Dove va un documento di una skill: nei dati, nell'appoggio, da nessuna parte.
+        let dove = match skill_id_of(&it.ns) {
+            Some(_) => rotta(conn, env, &it.ns, &peer_hex, rotte)?,
+            None => Verdetto::Entra,
+        };
+        if dove == Verdetto::Rifiuta {
+            continue;
         }
         // Una provenienza con un percorso locale o con credenziali non entra.
         if it.ns == NS_APP && it.collection == "origins" && !it.data.as_ref().is_some_and(portable_origin_doc) {
@@ -508,16 +479,43 @@ fn apply_items(conn: &Connection, store: &Store, ctx: &Ctx, peer: &Peer, items: 
             out.rejected += 1;
             continue;
         };
-        let mut text = match &it.data {
-            Some(v) => serde_json::to_string(v)?,
-            None => "null".into(),
+        // Interruttori e conflitti si leggono subito, e da qui in avanti valgono nella forma
+        // letta (niente campi in più, nemmeno tra le voci sospese).
+        let switch = if it.ns == NS_APP && it.collection == "sync_skill" {
+            match it.data.as_ref().and_then(parse_switch) {
+                Some(s) => Some(s),
+                None => {
+                    out.rejected += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let conflict = if it.ns == NS_APP && it.collection == "sync_conflict" {
+            match it.data.as_ref().and_then(parse_conflict) {
+                Some(c) => Some(c),
+                None => {
+                    out.rejected += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut text = match (&switch, &conflict, &it.data) {
+            (Some(s), _, _) => serde_json::to_string(&switch_json(s))?,
+            (_, Some(c), _) => serde_json::to_string(&json!({ "generazioni": c }))?,
+            (_, _, Some(v)) => serde_json::to_string(v)?,
+            (_, _, None) => "null".into(),
         };
         if text.len() > MAX_DOC_BYTES {
             out.rejected += 1;
             continue;
         }
         // Oltre l'orologio di qui più lo scarto ammesso: non si applica e non sposta
-        // l'orologio; resta sospesa e si riprova alle sessioni dopo.
+        // l'orologio; resta sospesa e si riprova alle sessioni dopo (passando di nuovo dallo
+        // stato: nell'appoggio se si riceve ancora, nei dati se la ricezione è finita).
         if ms > now_ms.saturating_add(lim.skew_ms) {
             conn.execute(
                 "INSERT OR REPLACE INTO sync_held (peer, ns, collection, id, data, hlc, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -526,79 +524,74 @@ fn apply_items(conn: &Connection, store: &Store, ctx: &Ctx, peer: &Peer, items: 
             out.held += 1;
             continue;
         }
+        if dove == Verdetto::Appoggio {
+            // Anche ciò che va nell'appoggio sposta l'orologio di qui: le scritture rimesse
+            // sopra alla fine devono avere un HLC più alto di quello di N.
+            if out.newest.as_deref().is_none_or(|n| n < it.hlc.as_str()) {
+                out.newest = Some(it.hlc.clone());
+            }
+            match stato::in_appoggio(conn, it, &text, &peer.device_id, &mut pesi)? {
+                Ok(_) => {}
+                Err(()) => {
+                    // Lo spazio è finito: l'appoggio avrebbe dei buchi. Si butta, e il resto
+                    // della pagina (e la sua fine) non entra.
+                    stato::spazio_finito(conn, &it.ns, now_ms)?;
+                    rotte.insert(it.ns.clone(), Verdetto::Rifiuta);
+                    out.rejected += 1;
+                }
+            }
+            continue;
+        }
         let current: Option<String> = conn
             .query_row("SELECT hlc FROM docs WHERE ns = ?1 AND collection = ?2 AND id = ?3", params![it.ns, it.collection, it.id], |r| r.get(0))
             .optional()?;
-        // Un interruttore si confronta con quello di qui prima dell'ultima modifica: due scelte
-        // in conflitto non le decide l'orologio.
-        let mut resolves = false;
-        if it.ns == NS_APP && it.collection == "sync_conflict" {
-            let Some(theirs) = it.data.as_ref().and_then(parse_conflict) else {
-                out.rejected += 1;
-                continue;
-            };
-            // Un insieme che si unisce, non un documento che si sostituisce: con tre scelte
-            // divergenti nessuno deve uscire dal conflitto perché l'ultimo ne nomina altre due.
-            // Si unisce ogni volta che i due insiemi sono diversi (anche se il loro è più grande ma
-            // ha un HLC più vecchio): una generazione in più non si perde per l'orologio.
+        // Un insieme di conflitto si unisce, non si sostituisce: con tre scelte divergenti
+        // nessuno deve uscire dal conflitto perché l'ultimo ne nomina altre due.
+        if let Some(theirs) = &conflict {
             let mine = conflict_heads(conn, &it.id)?;
             let same = mine.len() == theirs.len() && mine.iter().all(|g| theirs.contains(g));
             if !mine.is_empty() && !same {
-                store.observe(&it.hlc);
-                if write_conflict(conn, store, &it.id, &theirs)? {
+                store_observe(env, &it.hlc);
+                if write_conflict(conn, env.store, &it.id, theirs)? {
                     out.applied += 1;
                     out.touched.insert((NS_APP.to_string(), "sync_conflict".to_string()));
                     out.switches_changed = true;
                 }
                 continue;
             }
-            // Si salva solo la forma nota (niente campi in più da conservare e inoltrare).
-            text = serde_json::to_string(&json!({ "generazioni": theirs }))?;
         }
-        if it.ns == NS_APP && it.collection == "sync_skill" {
-            let Some(mut theirs) = it.data.as_ref().and_then(parse_switch) else {
-                out.rejected += 1;
-                continue;
-            };
-            // L'interruttore di adesso, dall'archivio (non dalla fotografia della sessione):
-            // uno spegnimento fatto qui durante la sessione conta.
+        // Un interruttore si confronta con quello di qui (dell'archivio, non della fotografia
+        // della sessione) prima dell'ultima modifica.
+        let mut resolves = false;
+        if let Some(mut theirs) = switch {
             let here = switch_now(conn, &it.id)?;
             let local = here.as_ref().map(|(s, _)| s);
-            let mut fate = switch_fate(local, &theirs);
-            // Una scelta accesa che discende dalla nostra non annulla uno spegnimento fatto qui
-            // dopo di lei: le due volontà si contraddicono, e decide l'utente.
-            if fate == SwitchFate::Descendant && theirs.attiva && local.is_some_and(|l| !l.attiva) && here.as_ref().is_some_and(|(_, h)| h.as_str() > it.hlc.as_str()) {
-                fate = SwitchFate::Conflict;
-            }
             // La stessa generazione con una catena più corta (un dispositivo con la versione di
             // prima): si tiene la nostra, più lunga, che finisce con la stessa scelta.
             if let Some(l) = local.filter(|l| l.generazione == theirs.generazione && l.catena.len() > theirs.catena.len() && l.catena.ends_with(&theirs.catena)) {
                 theirs.catena = l.catena.clone();
             }
             text = serde_json::to_string(&switch_json(&theirs))?;
-            match fate {
+            match switch_fate(local, &theirs) {
                 SwitchFate::Known => continue,
                 SwitchFate::Conflict => {
                     let mine = local.map(|l| l.generazione.clone()).unwrap_or_else(|| GENESIS.to_string());
-                    super::identity::log(conn, now_ms, "conflitto", Some(&peer.device_id), Some(&it.id))?;
+                    identity::log(conn, now_ms, "conflitto", Some(&peer.device_id), Some(&it.id))?;
                     // L'orologio di qui supera quello della scelta vista: il documento del
                     // conflitto e la prossima scelta fatta qui avranno un HLC più recente.
-                    store.observe(&it.hlc);
-                    if write_conflict(conn, store, &it.id, &[mine, theirs.generazione.clone()])? {
+                    store_observe(env, &it.hlc);
+                    if write_conflict(conn, env.store, &it.id, &[mine, theirs.generazione.clone()])? {
                         out.touched.insert((NS_APP.to_string(), "sync_conflict".to_string()));
                     }
-                    out.conflicts.insert(it.id.clone());
                     out.switches_changed = true;
                     continue;
                 }
-                // Scelta sulla nostra generazione: entra anche con un orologio più vecchio
-                // (uno spegnimento fatto qui nel frattempo non la ferma).
+                // Una scelta fatta dopo la nostra: entra anche con un orologio più vecchio.
                 SwitchFate::Descendant => resolves = true,
                 SwitchFate::Newer => {}
             }
         }
-        // A HLC uguale non si fa nulla: una pagina ripetuta è innocua. Una scelta che chiude un
-        // conflitto entra comunque: è stata fatta dopo averlo visto.
+        // A HLC uguale non si fa nulla: una pagina ripetuta è innocua.
         if !resolves && current.as_deref().is_some_and(|cur| cur >= it.hlc.as_str()) {
             continue;
         }
@@ -620,13 +613,10 @@ fn apply_items(conn: &Connection, store: &Store, ctx: &Ctx, peer: &Peer, items: 
                 out.rejected += 1;
                 continue;
             };
-            if super::identity::suspend_received(conn, &it.id, key, when, &peer.device_id)? {
-                super::identity::log_via(conn, now_ms, "revoca_ricevuta", Some(&it.id), None, Some(&peer.device_id))?;
+            if identity::suspend_received(conn, &it.id, key, when, &peer.device_id)? {
+                identity::log_via(conn, now_ms, "revoca_ricevuta", Some(&it.id), None, Some(&peer.device_id))?;
             }
             out.revoked.insert(it.id.clone());
-        }
-        if resolves {
-            conn.execute("DELETE FROM sync_conflict WHERE skill = ?1", [&it.id])?;
         }
         upsert(conn, &it.ns, &it.collection, &it.id, &text, &it.hlc, deleted, &peer.device_id)?;
         out.applied += 1;
@@ -641,17 +631,25 @@ fn apply_items(conn: &Connection, store: &Store, ctx: &Ctx, peer: &Peer, items: 
     Ok(())
 }
 
-/// Applica una pagina e salva il punto raggiunto, nella stessa transazione.
+fn store_observe(env: &Ambiente, hlc: &str) {
+    env.store.observe(hlc);
+}
+
+/// Applica una pagina e salva il punto raggiunto, nella stessa transazione (immediata).
+/// Con l'ultima pagina di una ricezione completa, la sua fine (`stato`, evento 11).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_page(store: &Store, ctx: &Ctx, peer: &Peer, items: &[Item], mark: Mark<'_>, now_ms: u64, lim: &Limits) -> Result<std::result::Result<Applied, HeldOverflow>> {
+pub(crate) fn apply_page(env: &Ambiente, ctx: &Ctx, peer: &Peer, items: &[Item], mark: Mark<'_>, now_ms: u64, lim: &Limits) -> Result<std::result::Result<Applied, HeldOverflow>> {
     let mut out = Applied::default();
+    let peer_hex = hex(&peer.public);
     {
-        let mut conn = store.conn();
-        let tx = conn.transaction()?;
-        let full = matches!(mark, Mark::Full { .. });
-        let refreshed = fresh_ctx(&tx, ctx)?;
-        let ctx = refreshed.as_ref().unwrap_or(ctx);
-        apply_items(&tx, store, ctx, peer, items, full, now_ms, lim, &mut out)?;
+        let mut conn = env.store.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut rotte: HashMap<String, Verdetto> = HashMap::new();
+        if let Mark::Full { ns, partenza, dopo, generazione, inizio, .. } = &mark {
+            let p = passo(&tx, env, ns, &Evento::PaginaCompleta { da: &peer_hex, generazione, partenza: partenza.cloned(), dopo: dopo.cloned(), inizio: *inizio })?;
+            rotte.insert(ns.to_string(), p.esito.verdetto.unwrap_or(Verdetto::Rifiuta));
+        }
+        apply_items(&tx, env, ctx, peer, items, &mut rotte, now_ms, lim, &mut out)?;
         let (count, bytes): (i64, i64) = tx.query_row(
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM sync_held WHERE peer = ?1",
             [&peer.public],
@@ -667,43 +665,42 @@ pub(crate) fn apply_page(store: &Store, ctx: &Ctx, peer: &Peer, items: &[Item], 
                 tx.execute("UPDATE sync_peers SET recv_cursor = ?1 WHERE public = ?2", params![c, peer.public])?;
             }
             Mark::Seq(None) => {}
-            Mark::Full { ns, .. } if !ctx.full_counts(ns) => {}
-            Mark::Full { ns, dopo, fine: false } => {
-                let (c, i) = dopo.cloned().unzip();
-                tx.execute("UPDATE sync_full SET coll = ?1, id = ?2 WHERE peer = ?3 AND ns = ?4", params![c, i, peer.public, ns])?;
-            }
-            Mark::Full { ns, fine: true, .. } => {
-                tx.execute("DELETE FROM sync_full WHERE peer = ?1 AND ns = ?2", params![peer.public, ns])?;
-                // Una generazione nuova è arrivata per intero da chi la ha: da qui il
-                // namespace torna normale, e le ricezioni complete del vecchio non servono.
-                if let Some(g) = ctx.waiting.get(ns).filter(|g| ctx.peer_holds.contains(&(ns.to_string(), (*g).clone()))) {
-                    tx.execute("UPDATE sync_generation SET complete = 1 WHERE ns = ?1 AND generation = ?2", params![ns, g])?;
-                    // Con una sorgente le altre ricezioni complete non servono più; con «Unisci»
-                    // (nessuna sorgente) sì: si unisce ciò che ha ognuno.
-                    let sourced = super::message::skill_id_of(ns).and_then(|id| ctx.switches.get(id)).is_some_and(|s| s.sorgente.is_some());
-                    if sourced {
-                        tx.execute("DELETE FROM sync_full WHERE ns = ?1", [ns])?;
+            Mark::Full { fine: false, .. } => {}
+            Mark::Full { ns, fine: true, generazione, .. } => {
+                if rotte.get(ns).is_some_and(|v| *v != Verdetto::Rifiuta) {
+                    let riga_prima = riga(&tx, ns)?;
+                    let p = passo(&tx, env, ns, &Evento::Fine { da: &peer_hex, generazione })?;
+                    if p.backup_fallito {
+                        out.backup_failed.extend(skill_id_of(ns).map(String::from));
                     }
-                    // Il contesto della sessione va rifatto: le pagine normali che seguono, di
-                    // questo namespace, ora entrano.
-                    out.switches_changed = true;
+                    if p.sost.is_some() {
+                        if let Some(i) = riga_prima.da.get(&peer_hex).and_then(|a| a.inizio) {
+                            out.riprendi.push((peer_hex.clone(), i));
+                            // Salvato con la fine: se la sessione cade dopo, il riavvolgimento
+                            // vale lo stesso (lo applica la sessione dopo, o la fine di questa).
+                            tx.execute("UPDATE sync_peers SET riprendi = MIN(COALESCE(riprendi, ?1), ?1) WHERE public = ?2", params![i, peer.public])?;
+                        }
+                    }
+                    out.touched.extend(p.toccate);
+                    out.switches_changed |= p.esito.riga.as_ref() != Some(&riga_prima);
                 }
             }
         }
         tx.commit()?;
     }
     if let Some(h) = &out.newest {
-        store.observe(h);
+        env.store.observe(h);
     }
     Ok(Ok(out))
 }
 
-/// All'inizio di una sessione: le voci sospese di questo abbinato la cui ora è arrivata.
-pub(crate) fn reapply_held(store: &Store, ctx: &Ctx, peer: &Peer, now_ms: u64, lim: &Limits) -> Result<Applied> {
+/// All'inizio di una sessione: le voci sospese di questo abbinato la cui ora è arrivata. Si
+/// riapplicano come una pagina normale: lo stato decide dove vanno.
+pub(crate) fn reapply_held(env: &Ambiente, ctx: &Ctx, peer: &Peer, now_ms: u64, lim: &Limits) -> Result<Applied> {
     let mut out = Applied::default();
     {
-        let mut conn = store.conn();
-        let tx = conn.transaction()?;
+        let mut conn = env.store.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ready: Vec<Item> = {
             let mut stmt = tx.prepare("SELECT ns, collection, id, data, hlc, deleted FROM sync_held WHERE peer = ?1")?;
             let rows = stmt.query_map([&peer.public], |r| {
@@ -723,13 +720,12 @@ pub(crate) fn reapply_held(store: &Store, ctx: &Ctx, peer: &Peer, now_ms: u64, l
         for it in &ready {
             tx.execute("DELETE FROM sync_held WHERE peer = ?1 AND ns = ?2 AND collection = ?3 AND id = ?4", params![peer.public, it.ns, it.collection, it.id])?;
         }
-        let refreshed = fresh_ctx(&tx, ctx)?;
-        let ctx = refreshed.as_ref().unwrap_or(ctx);
-        apply_items(&tx, store, ctx, peer, &ready, false, now_ms, lim, &mut out)?;
+        let mut rotte = HashMap::new();
+        apply_items(&tx, env, ctx, peer, &ready, &mut rotte, now_ms, lim, &mut out)?;
         tx.commit()?;
     }
     if let Some(h) = &out.newest {
-        store.observe(h);
+        env.store.observe(h);
     }
     Ok(out)
 }
@@ -739,20 +735,49 @@ pub(crate) fn held_count(conn: &Connection) -> Result<usize> {
     Ok(conn.query_row("SELECT COUNT(*) FROM sync_held", [], |r| r.get::<_, i64>(0))? as usize)
 }
 
-/// Una skill installata (o reinstallata) qui: da ricevere per intero da ogni abbinato.
-pub(crate) fn want_full(conn: &Connection, ns: &str) -> Result<()> {
-    conn.execute("INSERT OR IGNORE INTO sync_full (peer, ns) SELECT public, ?1 FROM sync_peers", [ns])?;
-    Ok(())
+/// Le ricezioni complete che questo archivio chiede a `peer`, con il punto raggiunto e la
+/// generazione voluta (ricezione: quella che si riceve; unione: quella dei dati di qui).
+pub(crate) fn full_requests(conn: &Connection, peer: &Peer) -> Result<Vec<FullRequest>> {
+    let me = hex(&peer.public);
+    let installed = installed_skills(conn)?;
+    let mut out = Vec::new();
+    for r in stato::righe(conn)? {
+        if r.sospesa || !skill_id_of(&r.ns).is_some_and(|id| installed.contains(id)) {
+            continue;
+        }
+        let generazione = match r.fase {
+            stato::Fase::Ricezione => r.verso.clone(),
+            stato::Fase::Unione => r.dati.clone(),
+            _ => continue,
+        };
+        if let Some(a) = r.da.get(&me) {
+            out.push(FullRequest { ns: r.ns.clone(), dopo: a.punto.clone(), generazione });
+        }
+        if out.len() >= super::message::MAX_LIST {
+            break;
+        }
+    }
+    Ok(out)
 }
 
-/// Le ricezioni complete che questo archivio aspetta da `peer`, con il punto raggiunto.
-pub(crate) fn full_requests(conn: &Connection, peer: &Peer) -> Result<Vec<super::message::FullRequest>> {
-    let mut stmt = conn.prepare("SELECT ns, coll, id FROM sync_full WHERE peer = ?1 ORDER BY ns LIMIT ?2")?;
-    let rows = stmt.query_map(params![peer.public, super::message::MAX_LIST as i64], |r| {
-        let (c, i): (Option<String>, Option<String>) = (r.get(1)?, r.get(2)?);
-        Ok(super::message::FullRequest { ns: r.get(0)?, dopo: c.zip(i) })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+/// Lo stato di ogni skill installata, per l'hello; e le generazioni che si hanno per intero
+/// (completo o unione), per chi ha la versione di prima.
+pub(crate) fn annunci(conn: &Connection) -> Result<(Vec<NsStato>, Vec<Generation>)> {
+    let mut ids: Vec<String> = installed_skills(conn)?.into_iter().collect();
+    ids.sort();
+    ids.truncate(super::message::MAX_LIST);
+    let mut stati = Vec::new();
+    let mut generazioni = Vec::new();
+    for id in ids {
+        let r = riga(conn, &crate::store::skill_ns(&id))?;
+        if matches!(r.fase_vista(), stato::Fase::Completo | stato::Fase::Unione) {
+            if let Some(d) = &r.dati {
+                generazioni.push(Generation { ns: r.ns.clone(), generazione: d.clone() });
+            }
+        }
+        stati.push(r.annuncio());
+    }
+    Ok((stati, generazioni))
 }
 
 /// Salva una copia dei dati di una skill, nello stesso formato di «Esporta i dati», nella
@@ -859,164 +884,210 @@ pub(crate) fn auto_backup(conn: &Connection, id: &str, device: &str, dir: &Path,
     Ok(())
 }
 
-/// Com'è andato l'allineamento agli interruttori.
-#[derive(Debug, Default)]
-pub(crate) struct Reconciled {
-    /// Le raccolte svuotate (per gli avvisi).
-    pub emptied: BTreeSet<(String, String)>,
-    /// Le skill la cui generazione nuova non si è applicata (il backup non è riuscito):
-    /// i loro dati restano, e si riprova alla sessione dopo.
-    pub failed: Vec<String>,
+/// Dove e con che cosa si eseguono le decisioni.
+pub(crate) struct Ambiente<'a> {
+    pub store: &'a Store,
+    /// Il `device_id` di questo archivio.
+    pub me: &'a str,
+    /// Il nome di questo dispositivo (nei backup automatici).
+    pub nome: &'a str,
+    pub backups: &'a Path,
+    pub keep: usize,
+    pub ora: u64,
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Solo nei test: qualcosa che cambia l'archivio tra la fotografia e la transazione.
-    pub(crate) static RECONCILE_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&Store)>>> = std::cell::RefCell::new(None);
+/// Com'è andato un passo.
+#[derive(Debug)]
+pub(crate) struct Passo {
+    pub esito: Esito,
+    pub sost: Option<stato::Sostituzione>,
+    pub backup_fallito: bool,
+    /// Le raccolte cambiate (per gli avvisi).
+    pub toccate: BTreeSet<(String, String)>,
 }
 
-/// Allinea questo archivio agli interruttori. Per ogni generazione nuova con una sorgente
-/// che non è questo dispositivo: backup automatico (se ci sono dati veri), poi il namespace
-/// si svuota e si aspetta per intero da chi ha quella generazione. Un interruttore senza
-/// sorgente, o spento, toglie le attese rimaste a metà. Si può ripetere: è idempotente.
-pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Path, keep: usize, now_ms: u64) -> Result<Reconciled> {
-    let (sw, gens, installed, in_conflict, waiting_here) = {
-        let conn = store.conn();
-        (switches(&conn)?, generations(&conn)?, installed_skills(&conn)?, conflicts(&conn)?, waiting_namespaces(&conn)?)
+/// Gli abbinati, per le decisioni su `ns`: dal loro ultimo hello.
+fn abbinati(conn: &Connection, ns: &str, mine: Option<&SkillInfo>) -> Result<Vec<Abbinato>> {
+    Ok(identity::peers(conn)?
+        .into_iter()
+        .map(|p| Abbinato {
+            chiave: hex(&p.public),
+            stessa_skill: mine.is_some_and(|m| m.repository.is_some() && p.skills.contains(m)),
+            stato: p.stati.iter().find(|s| s.ns == ns).cloned(),
+            visto: p.last_sync,
+            revocato: p.revoked,
+            sospeso: p.suspended_via.is_some(),
+        })
+        .collect())
+}
+
+/// Un evento per la skill `ns`: legge riga e fatti nella transazione di chi chiama, chiede
+/// a `stato::next` che cosa fare, esegue le azioni e salva la riga.
+pub(crate) fn passo(conn: &Connection, env: &Ambiente, ns: &str, e: &Evento<'_>) -> Result<Passo> {
+    let id = skill_id_of(ns).ok_or_else(|| Error::invalid("namespace non di una skill"))?;
+    let prima = riga(conn, ns)?;
+    let vigore = switch_now(conn, id)?.map(|(s, _)| s);
+    let conflitto = conflict_heads(conn, id)?;
+    let mine = installed_info(conn)?.remove(id);
+    let abb = abbinati(conn, ns, mine.as_ref())?;
+    // I dati della skill: non le raccolte dell'app (`_impostazioni`).
+    let ha_dati: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM docs WHERE ns = ?1 AND deleted = 0 AND substr(collection, 1, 1) != '_')", [ns], |r| r.get(0))?;
+    let nuova = identity::random_token()?;
+    let seq = last_seq(conn)?;
+    let f = Fatti { me: env.me, vigore: vigore.as_ref(), conflitto: &conflitto, abbinati: &abb, ha_dati, nuova: &nuova, ora: env.ora, seq };
+    let esito = stato::next(&prima, e, &f);
+    // Nel registro, il dispositivo da cui viene l'evento (se ne viene uno).
+    let da = match e {
+        Evento::PaginaCompleta { da, .. } | Evento::Fine { da, .. } | Evento::Hello { da } | Evento::Rimosso { da } | Evento::Richiesta { da, .. } => Some(*da),
+        _ => None,
     };
-    let mut out = Reconciled::default();
-    for (id, s) in sw {
-        let ns = crate::store::skill_ns(&id);
-        let waiting = gens.get(&ns).filter(|(_, complete)| !complete);
-        let Some(src) = s.sorgente.as_ref().filter(|_| s.attiva) else {
-            // I dati a metà (una generazione attesa e non arrivata per intero) restano a metà:
-            // né spegnere né «Unisci» li rendono completi. Qui non si cancella l'attesa, e la
-            // generazione senza sorgente la eredita (si completa quando la manda chi la ha).
-            let partial = waiting.is_some();
-            // Riaccesa senza sorgente («Unisci»), o una generazione nuova senza sorgente (una
-            // scelta che chiude un conflitto): si chiede tutto a tutti, e l'ultima modifica vince
-            // documento per documento. Così torna anche ciò che non è passato mentre era spenta
-            // o in conflitto. Lo spegnimento si ricorda qui, perché non crea una generazione.
-            let key = format!("sync:spenta:{id}");
-            let was_off: bool = store.conn().query_row("SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1)", [&key], |r| r.get(0))?;
-            if !s.attiva {
-                store.conn().execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')", [&key])?;
-                continue;
+    let dispositivo: Option<String> = match da {
+        Some(k) => identity::peers(conn)?.into_iter().find(|p| hex(&p.public) == k).map(|p| p.device_id),
+        None => None,
+    };
+    let mut out = Passo { esito, sost: None, backup_fallito: false, toccate: BTreeSet::new() };
+    if out.esito.rifiuto.is_some() {
+        return Ok(out);
+    }
+    for a in out.esito.azioni.clone() {
+        match a {
+            Azione::Interruttore(tipo) => {
+                let catena = stato::catena_nuova(vigore.as_ref(), &conflitto, prima.sospesa, &nuova, tipo, env.me);
+                let start = catena.len().saturating_sub(CHAIN);
+                let s = Switch {
+                    attiva: tipo != Tipo::Spegni,
+                    sorgente: (tipo == Tipo::Qui).then(|| env.me.to_string()),
+                    generazione: nuova.clone(),
+                    base: Some(vigore.as_ref().map_or(GENESIS.to_string(), |v| v.generazione.clone())),
+                    catena: catena[start..].to_vec(),
+                };
+                upsert(conn, NS_APP, "sync_skill", id, &serde_json::to_string(&switch_json(&s))?, &env.store.tick(), false, "")?;
+                out.toccate.insert((NS_APP.to_string(), "sync_skill".to_string()));
             }
-            if was_off || gens.get(&ns).is_none_or(|(g, _)| *g != s.generazione) {
-                let mut conn = store.conn();
-                let tx = conn.transaction()?;
-                tx.execute("DELETE FROM meta WHERE key = ?1", [&key])?;
-                tx.execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, ?3)", params![ns, s.generazione, !partial])?;
-                if installed.contains(&id) {
-                    tx.execute("DELETE FROM sync_full WHERE ns = ?1", [&ns])?;
-                    want_full(&tx, &ns)?;
+            Azione::ButtaAppoggio => stato::butta_appoggio(conn, ns)?,
+            Azione::FotografaM => stato::fotografa_m(conn, ns)?,
+            Azione::Sostituisci { .. } => {
+                // Prima il backup automatico dei dati di qui: se non riesce, nulla si sostituisce
+                // e la riga resta in ricezione, con l'errore da mostrare.
+                if ha_dati && auto_backup(conn, id, env.nome, env.backups, env.keep, env.ora).is_err() {
+                    let fallito = stato::next(&prima, &Evento::BackupFallito, &f);
+                    for a in &fallito.azioni {
+                        if let Azione::Registro(k) = a {
+                            identity::log(conn, env.ora, k, dispositivo.as_deref(), Some(id))?;
+                        }
+                    }
+                    if let Some(r) = &fallito.riga {
+                        stato::salva(conn, r)?;
+                    }
+                    out.esito = fallito;
+                    out.backup_fallito = true;
+                    return Ok(out);
                 }
-                tx.commit()?;
+                let collections: Vec<String> = {
+                    let mut stmt = conn.prepare("SELECT DISTINCT collection FROM docs WHERE ns = ?1 UNION SELECT DISTINCT collection FROM sync_appoggio WHERE ns = ?1")?;
+                    let rows = stmt.query_map([ns], |r| r.get(0))?;
+                    rows.collect::<rusqlite::Result<_>>()?
+                };
+                let s = stato::sostituisci(conn, env.store, &prima)?;
+                // Le voci sospese di questa skill non dicono di quale generazione erano: con un
+                // orologio avanti, una di prima batterebbe una lapide di N (documento risorto).
+                // Quelle di chi ha mandato N tornano con il riavvolgimento delle sue pagine.
+                let sospese = conn.execute("DELETE FROM sync_held WHERE ns = ?1", [ns])?;
+                if sospese > 0 {
+                    identity::log_count(conn, env.ora, "sospese_scartate", dispositivo.as_deref(), Some(id), sospese as i64)?;
+                }
+                if s.scartate > 0 {
+                    identity::log_count(conn, env.ora, "scritture_scartate", dispositivo.as_deref(), Some(id), s.scartate as i64)?;
+                    if let Some(r) = out.esito.riga.as_mut() {
+                        r.nota = Some(format!("scartate:{}", s.scartate));
+                    }
+                }
+                out.toccate.extend(collections.into_iter().map(|c| (ns.to_string(), c)));
+                out.sost = Some(s);
             }
-            continue;
-        };
-        if gens.get(&ns).is_some_and(|(g, _)| *g == s.generazione) {
-            continue;
-        }
-        // Una scelta contestata non sostituisce nulla, da nessuna parte: si aspetta la scelta
-        // nuova dell'utente.
-        if in_conflict.contains(&id) {
-            continue;
-        }
-        // Scelto come sorgente mentre qui i dati di quella skill sono ancora a metà: dichiararsi
-        // completo darebbe a tutti dati parziali. È un conflitto da mostrare.
-        if src == me && waiting_here.contains(&ns) {
-            store.conn().execute("INSERT OR IGNORE INTO sync_conflict (skill, other, peer) VALUES (?1, ?2, ?3)", params![id, s.generazione, me])?;
-            continue;
-        }
-        if src == me {
-            store.conn().execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 1)", params![ns, s.generazione])?;
-            continue;
-        }
-        // Una skill installata qui si svuota solo se la sorgente è un abbinato non revocato con
-        // la stessa skill (id, versione, repository): altrimenti i dati non arriverebbero mai.
-        // Una scelta così diventa un conflitto da mostrare, e nulla si sostituisce.
-        if installed.contains(&id) && !valid_source(store, &id, src)? {
-            store.conn().execute(
-                "INSERT OR IGNORE INTO sync_conflict (skill, other, peer) VALUES (?1, ?2, ?3)",
-                params![id, s.generazione, src],
-            )?;
-            continue;
-        }
-        // Un conflitto segnato per questa stessa scelta (la sorgente non era ancora nota con la
-        // stessa skill) non vale più.
-        store.conn().execute("DELETE FROM sync_conflict WHERE skill = ?1 AND other = ?2", params![id, s.generazione])?;
-        // Una connessione sola, e una transazione, dal controllo dei dati allo svuotamento:
-        // una scrittura della skill in mezzo aspetta la fine, e poi va nella generazione nuova
-        // (come se fosse arrivata un attimo dopo), invece di sparire senza essere nel backup.
-        #[cfg(test)]
-        RECONCILE_HOOK.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(store)
+            Azione::CancellaRiga => {
+                conn.execute("DELETE FROM sync_ns WHERE ns = ?1", [ns])?;
             }
-        });
-        let mut conn = store.conn();
-        // Immediata: dalla lettura alla fine nessun altro scrive. Si rileggono qui la
-        // generazione, l'interruttore e i conflitti: la fotografia di sopra può essere vecchia
-        // (un'altra sessione, una pagina arrivata nel frattempo).
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let already: Option<String> = tx.query_row("SELECT generation FROM sync_generation WHERE ns = ?1", [&ns], |r| r.get(0)).optional()?;
-        if already.as_deref() == Some(s.generazione.as_str()) {
-            continue;
+            Azione::Registro(k) => identity::log(conn, env.ora, k, dispositivo.as_deref(), Some(id))?,
         }
-        if switch_now(&tx, &id)?.is_none_or(|(now, _)| now.generazione != s.generazione || now.sorgente != s.sorgente) || conflicts(&tx)?.contains(&id) {
-            continue;
-        }
-        let (has_rows, local_rows, collections): (bool, bool, Vec<String>) = {
-            let live: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM docs WHERE ns = ?1 AND deleted = 0)", [&ns], |r| r.get(0))?;
-            // Scritti qui (non arrivati da un altro): anche durante un'attesa vanno salvati.
-            let local: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM docs WHERE ns = ?1 AND deleted = 0 AND origin = '')", [&ns], |r| r.get(0))?;
-            let mut stmt = tx.prepare("SELECT DISTINCT collection FROM docs WHERE ns = ?1")?;
-            let rows = stmt.query_map([&ns], |r| r.get(0))?;
-            (live, local, rows.collect::<rusqlite::Result<_>>()?)
-        };
-        // Il backup solo di dati veri: non di un namespace vuoto, né di uno a metà di una
-        // ricezione completa (la rotazione non deve buttare l'ultimo backup buono).
-        if has_rows && (waiting.is_none() || local_rows) && auto_backup(&tx, &id, device_name, backups, keep, now_ms).is_err() {
-            drop(tx);
-            out.failed.push(id);
-            continue;
-        }
-        // Anche se la skill qui non è installata: reinstallandola, i dati della generazione
-        // vecchia non devono unirsi a quella nuova.
-        drop_ns(&tx, &ns)?;
-        tx.execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 0)", params![ns, s.generazione])?;
-        tx.execute("DELETE FROM sync_full WHERE ns = ?1", [&ns])?;
-        if installed.contains(&id) {
-            want_full(&tx, &ns)?;
-        }
-        tx.commit()?;
-        out.emptied.extend(collections.into_iter().map(|c| (ns.clone(), c)));
+    }
+    if let Some(r) = &out.esito.riga {
+        stato::salva(conn, r)?;
+    }
+    // La fotografia di M vale finché si è in ricezione.
+    let cancellata = out.esito.azioni.contains(&Azione::CancellaRiga);
+    let fase = out.esito.riga.as_ref().map_or(prima.fase, |r| r.fase);
+    if cancellata || fase != stato::Fase::Ricezione {
+        conn.execute("DELETE FROM sync_appoggio_m WHERE ns = ?1", [ns])?;
     }
     Ok(out)
 }
 
-/// Se `src` può essere la sorgente di `id` per questo archivio. Se è un abbinato diretto:
-/// non revocato e, nel suo ultimo hello, con la stessa skill installata qui. Se non lo è (la
-/// generazione arriva attraverso un altro, come il tablet attraverso il PC): almeno un
-/// abbinato non revocato con la stessa skill, da cui la generazione possa arrivare.
-fn valid_source(store: &Store, id: &str, src: &str) -> Result<bool> {
-    let conn = store.conn();
-    let Some(mine) = installed_info(&conn)?.remove(id).filter(|m| m.repository.is_some()) else { return Ok(false) };
-    let same = |p: &super::identity::Peer| !p.revoked && p.skills.contains(&mine);
-    Ok(match super::identity::peer_by_device(&conn, src)? {
-        Some(p) => same(&p),
-        None => super::identity::peers(&conn)?.iter().any(same),
-    })
+/// Il verdetto di un evento che non cambia la riga (chi manda: evento 21).
+pub(crate) fn verdetto(conn: &Connection, env: &Ambiente, ns: &str, e: &Evento<'_>) -> Result<Verdetto> {
+    Ok(passo(conn, env, ns, e)?.esito.verdetto.unwrap_or(Verdetto::NonMandare))
 }
 
-/// Scrive un interruttore (lo fa solo il backend).
+/// Com'è andato il riallineamento a fine turno.
+#[derive(Debug, Default)]
+pub(crate) struct FineTurno {
+    /// Lo stato di almeno una skill è cambiato (conviene rifare presto la sessione con chi
+    /// ha mandato la scelta).
+    pub cambiato: bool,
+    pub toccate: BTreeSet<(String, String)>,
+}
+
+/// A fine turno (e dopo le voci sospese, e all'inizio di una sessione): per ogni skill
+/// installata, il conflitto (evento 8) o l'interruttore in vigore (eventi 4–6).
+pub(crate) fn fine_turno(env: &Ambiente) -> Result<FineTurno> {
+    let mut out = FineTurno::default();
+    let mut conn = env.store.conn();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut ids: Vec<String> = installed_skills(&tx)?.into_iter().collect();
+    ids.sort();
+    for id in ids {
+        let ns = crate::store::skill_ns(&id);
+        let prima = riga(&tx, &ns)?;
+        let vigore = switch_now(&tx, &id)?.map(|(s, _)| s);
+        let heads = conflict_heads(&tx, &id)?;
+        let sospesa = vigore.as_ref().is_some_and(|v| heads.contains(&v.generazione));
+        let e = if sospesa && !prima.sospesa { Evento::Conflitto } else { Evento::InVigore };
+        let p = passo(&tx, env, &ns, &e)?;
+        out.cambiato |= p.esito.riga.as_ref() != Some(&prima);
+        out.toccate.extend(p.toccate);
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Un evento per tutte le skill che hanno una riga (revoca, tempo, hello).
+pub(crate) fn per_tutte(env: &Ambiente, e: &Evento<'_>) -> Result<bool> {
+    let mut conn = env.store.conn();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut cambiato = false;
+    let installate = installed_skills(&tx)?;
+    for r in stato::righe(&tx)? {
+        // La riga di una skill disinstallata resta ferma (cella 16).
+        if !skill_id_of(&r.ns).is_some_and(|id| installate.contains(id)) {
+            continue;
+        }
+        let p = passo(&tx, env, &r.ns, e)?;
+        cambiato |= p.esito.riga.as_ref() != Some(&r);
+    }
+    tx.commit()?;
+    Ok(cambiato)
+}
+
+/// Scrive un interruttore (nei test: lo stato lo scrive con `passo`).
+#[cfg(test)]
 pub(crate) fn write_switch(store: &Store, id: &str, s: &Switch) -> Result<()> {
     if !crate::manifest::is_valid_id(id) {
         return Err(Error::invalid("Id della skill non valido"));
     }
     store.put(NS_APP, "sync_skill", id, &switch_json(s))?;
-    store.conn().execute("DELETE FROM sync_conflict WHERE skill = ?1", [id])?;
     Ok(())
+}
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }

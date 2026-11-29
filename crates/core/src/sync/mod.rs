@@ -22,6 +22,7 @@ pub mod net;
 mod noise;
 mod pair;
 mod policy;
+mod stato;
 mod session;
 
 pub use identity::{fingerprint, LogEntry, Peer, SearchKey};
@@ -139,6 +140,8 @@ pub enum SyncError {
     /// Un errore dell'altro: `text` è già ripulito, da mostrare solo come testo.
     Remote { code: String, text: String },
     Storage(String),
+    /// «Qui» su una skill che qui non ha documenti: serve la conferma dell'utente.
+    Confirm,
 }
 
 impl std::fmt::Display for SyncError {
@@ -170,6 +173,7 @@ impl std::fmt::Display for SyncError {
             SyncError::NotShared => f.write_str("Quel dispositivo non ha la stessa skill"),
             SyncError::Remote { text, .. } => write!(f, "Dall'altro dispositivo: {text}"),
             SyncError::Storage(why) => write!(f, "Errore dell'archivio: {why}"),
+            SyncError::Confirm => f.write_str("Qui non ci sono dati di questa skill: gli altri dispositivi resterebbero senza. Serve una conferma"),
         }
     }
 }
@@ -202,15 +206,29 @@ impl From<HsError> for SyncError {
     }
 }
 
-/// Una skill installata qui, vista dalla pagina «Sincronizzazioni».
+/// Una skill installata qui, vista dalla pagina «Sincronizzazioni» (ADR 0005).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillShare {
     pub id: String,
     pub attiva: bool,
+    /// `completo`, `unione`, `ricezione`, `spento`, `sospesa`.
+    pub fase: String,
     /// Scelte diverse fatte su due dispositivi: non viaggia finché l'utente non sceglie.
     pub conflitto: bool,
-    /// Aspetta i dati per intero dalla sorgente scelta.
-    pub in_attesa: bool,
+    /// In ricezione: il dispositivo da cui arrivano i dati (o la sorgente scelta), e quanti
+    /// documenti sono già nell'appoggio.
+    pub ricevo_da: Option<String>,
+    pub ricevuti: usize,
+    /// In unione: gli abbinati che non hanno ancora mandato i loro dati.
+    pub manca: Vec<String>,
+    /// In ricezione, la sorgente è stata rimossa e nessun altro abbinato ha i dati: si sceglie
+    /// di nuovo.
+    pub sorgente_persa: bool,
+    /// Da mostrare: `annullata` (la sorgente ha eliminato i dati), `scartate:n` (modifiche
+    /// fatte durante la ricezione che non sono entrate).
+    pub nota: Option<String>,
+    /// `backup` (il backup automatico della fine non è riuscito), `spazio` (appoggio pieno).
+    pub errore: Option<String>,
     /// Ci sono già 10 backup automatici recenti: una sostituzione non partirebbe.
     pub backup_pieno: bool,
     /// Il repository di questa skill non è portabile (una cartella, un indirizzo locale):
@@ -218,12 +236,6 @@ pub struct SkillShare {
     pub locale: bool,
     /// Gli abbinati che la hanno, con il confronto.
     pub altri: Vec<(String, PeerSkill)>,
-    /// Tra gli `altri`, quelli che non hanno per intero la generazione in vigore (nel loro
-    /// ultimo hello): non si possono scegliere come sorgente.
-    pub non_pronti: Vec<String>,
-    /// Si aspetta una generazione la cui sorgente non c'è più (rimossa) e che nessun altro
-    /// abbinato ha per intero: l'attesa non finirebbe. Si sceglie di nuovo.
-    pub sorgente_persa: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,8 +250,8 @@ pub enum PeerSkill {
 /// Da chi tenere i dati riaccendendo la sincronizzazione di una skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sorgente {
+    /// Tieni i dati di questo dispositivo (gli altri li ricevono, con il backup dei loro).
     Qui,
-    Peer(String),
     Unisci,
 }
 
@@ -266,6 +278,7 @@ pub fn code(e: &SyncError) -> &'static str {
         SyncError::Suspended => "sospeso",
         SyncError::Protocol(_) | SyncError::Remote { .. } => "protocollo",
         SyncError::Storage(_) => "archivio",
+        SyncError::Confirm => "conferma",
     }
 }
 
@@ -435,6 +448,7 @@ impl SyncEngine {
         // La chiave e l'ora legano la revoca a questo abbinamento: un riabbinamento successivo
         // non viene disfatto da questa revoca, ancora in giro.
         self.store.put(NS_APP, "revoked", device_id, &serde_json::json!({ "quando": self.now(), "chiave": hex(&peer.public) }))?;
+        data::per_tutte(&self.ambiente(), &stato::Evento::Rimosso { da: &hex(&peer.public) })?;
         (self.notify)(NS_APP, "devices");
         self.log_event("revoca_data", Some(device_id), None);
         Ok(())
@@ -446,12 +460,12 @@ impl SyncEngine {
         let peer = identity::peer_by_device(&self.store.conn(), device_id)?.filter(|p| !p.revoked && p.suspended_via.is_some()).ok_or(SyncError::NotFound)?;
         if yes {
             identity::revoke(&self.store.conn(), device_id)?;
+            data::per_tutte(&self.ambiente(), &stato::Evento::Rimosso { da: &hex(&peer.public) })?;
             self.log_event("revoca_confermata", Some(device_id), None);
         } else {
             self.store.conn().execute("UPDATE sync_peers SET suspended_via = NULL WHERE device_id = ?1", [device_id])?;
             self.log_event("revoca_rifiutata", Some(device_id), None);
         }
-        let _ = peer;
         (self.notify)(NS_APP, "devices");
         Ok(())
     }
@@ -701,101 +715,106 @@ impl SyncEngine {
 
     // ---- Skill ----------------------------------------------------------------
 
-    /// Una skill appena installata (o reinstallata) qui: la si riceve per intero da tutti
-    /// gli abbinati che la hanno. «Elimina i dati» esiste solo con la disinstallazione.
+    /// Dove e con che cosa si eseguono le decisioni sullo stato delle skill.
+    pub(crate) fn ambiente(&self) -> data::Ambiente<'_> {
+        data::Ambiente { store: &self.store, me: self.store.device_id(), nome: &self.opts.name, backups: &self.opts.backups, keep: self.opts.limits.keep_backups, ora: self.now() }
+    }
+
+    /// Un evento per una skill, in una transazione immediata (`stato`, ADR 0005).
+    fn evento(&self, id: &str, e: &stato::Evento<'_>) -> Result<data::Passo, SyncError> {
+        if !crate::manifest::is_valid_id(id) {
+            return Err(SyncError::NotFound);
+        }
+        let env = self.ambiente();
+        let p = {
+            let mut conn = self.store.conn();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let p = data::passo(&tx, &env, &crate::store::skill_ns(id), e)?;
+            tx.commit()?;
+            p
+        };
+        for (ns, coll) in &p.toccate {
+            (self.notify)(ns, coll);
+        }
+        Ok(p)
+    }
+
+    /// Una skill appena installata (o reinstallata) qui: la si riceve da chi la ha (evento 17).
     pub fn skill_installed(&self, id: &str) -> Result<(), SyncError> {
         if !crate::manifest::is_valid_id(id) {
             return Err(SyncError::Protocol("id della skill non valido"));
         }
-        data::want_full(&self.store.conn(), &crate::store::skill_ns(id))?;
+        self.evento(id, &stato::Evento::Installa)?;
         Ok(())
     }
 
-    /// L'interruttore della sincronizzazione di una skill, per tutti i dispositivi.
-    /// Riaccendendo: `Qui` tiene i dati di questo dispositivo, `Peer(x)` quelli di x (gli altri
-    /// fanno il backup automatico, svuotano e ricevono per intero), `Unisci` li unisce. Una
-    /// scelta nuova chiude un conflitto aperto: la sua base è la generazione in vigore qui.
-    pub fn set_skill_sync(&self, id: &str, attiva: bool, sorgente: Sorgente) -> Result<(), SyncError> {
-        if !crate::manifest::is_valid_id(id) {
-            return Err(SyncError::NotFound);
-        }
-        let waiting = data::generations(&self.store.conn())?.get(&crate::store::skill_ns(id)).is_some_and(|(_, complete)| !complete);
-        let sorgente = match (attiva, sorgente) {
-            (false, _) | (true, Sorgente::Unisci) => None,
-            // Qui i dati sono a metà (si aspetta una generazione): non possono sostituire gli altri.
-            (true, Sorgente::Qui) if waiting => return Err(SyncError::Waiting),
-            (true, Sorgente::Qui) => Some(self.store.device_id().to_string()),
-            (true, Sorgente::Peer(x)) => {
-                let conn = self.store.conn();
-                let mine = data::installed_info(&conn)?.remove(id).ok_or(SyncError::NotFound)?;
-                let peer = identity::peer_by_device(&conn, &x)?;
-                let ok = peer.as_ref().is_some_and(|p| !p.revoked && p.skills.iter().any(|s| *s == mine) && mine.repository.is_some());
-                if !ok {
-                    return Err(SyncError::NotShared);
-                }
-                // x non ha per intero la generazione in vigore (nel suo ultimo hello): sta ancora
-                // ricevendo, i suoi dati sono a metà, e non può farne da sorgente.
-                if !peer.as_ref().map(|p| data::source_ready(&conn, id, p)).transpose()?.unwrap_or(false) {
-                    return Err(SyncError::Waiting);
-                }
-                Some(x)
-            }
-        };
-        // Solo una sorgente, o una scelta che chiude un conflitto, crea una generazione nuova (con
-        // la base: quella in vigore). Spegnere e «Unisci» cambiano solo `attiva` e `sorgente`.
-        let current = data::switches(&self.store.conn())?.remove(id);
-        let in_conflict = data::conflicts(&self.store.conn())?.contains(id);
-        // La sorgente attesa è stata rimossa e nessuno ha la generazione: come in un conflitto,
-        // la scelta nuova crea una generazione (e l'attesa vecchia finisce).
-        let orphan = data::orphaned(&self.store.conn(), id)?;
-        let in_force = current.as_ref().map_or(data::GENESIS.to_string(), |s| s.generazione.clone());
-        let mut catena = current.as_ref().map_or_else(Vec::new, |s| s.catena.clone());
-        let (generazione, base) = if sorgente.is_some() || in_conflict || orphan {
-            let g = identity::random_token()?;
-            // Una scelta che chiude un conflitto discende da tutte e due le generazioni: nella
-            // catena anche l'altra, così chi la aveva vede una scelta fatta dopo la sua.
-            if in_conflict {
-                let known = |c: &[(String, Option<String>)], g: &str| c.iter().any(|(x, b)| x == g || b.as_deref() == Some(g));
-                for other in data::conflict_heads(&self.store.conn(), id)? {
-                    if other != in_force && !known(&catena, &other) {
-                        catena.push((other, None));
-                    }
-                }
-            }
-            catena.push((g.clone(), Some(in_force)));
-            (g, catena.last().and_then(|l| l.1.clone()))
-        } else {
-            if catena.is_empty() {
-                catena.push((in_force.clone(), None));
-            }
-            (in_force, current.and_then(|s| s.base))
-        };
-        data::write_switch(&self.store, id, &policy::Switch { attiva, sorgente, generazione, base, catena })?;
-        let r = self.reconcile()?;
-        for (ns, coll) in &r.emptied {
-            (self.notify)(ns, coll);
-        }
-        match r.failed.first() {
-            Some(id) => Err(SyncError::Backup { skill: id.clone() }),
-            None => Ok(()),
-        }
+    /// Una skill tolta da qui, tenendo i dati (evento 16).
+    pub fn skill_uninstalled(&self, id: &str) -> Result<(), SyncError> {
+        self.evento(id, &stato::Evento::Disinstalla)?;
+        Ok(())
     }
 
-    /// Dopo «Ripristina dal backup» di una skill: con la sincronizzazione accesa diventa una
-    /// generazione nuova con questo dispositivo come sorgente; spenta, resta locale.
+    /// «Elimina anche i dati» (evento 15): i documenti li ha già tolti chi chiama. Se questo
+    /// dispositivo era la sorgente della scelta in vigore e nessun altro ha quei dati, la
+    /// scelta si annulla e si uniscono i dati di tutti.
+    pub fn skill_data_deleted(&self, id: &str) -> Result<(), SyncError> {
+        self.evento(id, &stato::Evento::Elimina)?;
+        Ok(())
+    }
+
+    /// Se questo dispositivo è la sorgente della scelta in vigore di `id` e nessun altro
+    /// abbinato ha quei dati: la conferma di «Elimina anche i dati» lo dice.
+    pub fn is_only_source(&self, id: &str) -> Result<bool, SyncError> {
+        // Lo decide la stessa cella che lo farà (C×15): una prova dentro una transazione che
+        // si annulla, così l'avviso e ciò che succede non possono divergere.
+        let env = self.ambiente();
+        let mut conn = self.store.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let p = data::passo(&tx, &env, &crate::store::skill_ns(id), &stato::Evento::Elimina)?;
+        drop(tx);
+        Ok(p.esito.azioni.contains(&stato::Azione::Interruttore(policy::Tipo::Annulla)))
+    }
+
+    /// La scelta per una skill, per tutti i dispositivi: spenta, «Qui» (gli altri ricevono i
+    /// dati di questo dispositivo, con il backup dei loro), «Unisci». Ogni scelta crea una
+    /// generazione; da sospesa (conflitto) la chiude.
+    pub fn set_skill_sync(&self, id: &str, attiva: bool, sorgente: Sorgente) -> Result<(), SyncError> {
+        self.scegli(id, attiva, sorgente, false)
+    }
+
+    /// Come `set_skill_sync`, con la conferma dell'utente per «Qui» senza documenti qui.
+    pub fn set_skill_sync_confirmed(&self, id: &str, attiva: bool, sorgente: Sorgente) -> Result<(), SyncError> {
+        self.scegli(id, attiva, sorgente, true)
+    }
+
+    fn scegli(&self, id: &str, attiva: bool, sorgente: Sorgente, conferma: bool) -> Result<(), SyncError> {
+        let scelta = match (attiva, sorgente) {
+            (false, _) => stato::Scelta::Spegni,
+            (true, Sorgente::Qui) => stato::Scelta::Qui { conferma },
+            (true, Sorgente::Unisci) => stato::Scelta::Unisci,
+        };
+        let p = self.evento(id, &stato::Evento::Scelta(scelta))?;
+        if p.esito.rifiuto == Some(stato::Rifiuto::Conferma) {
+            return Err(SyncError::Confirm);
+        }
+        Ok(())
+    }
+
+    /// Dopo «Ripristina dal backup» di una skill: con la sincronizzazione accesa diventa la
+    /// sorgente («Qui»); spenta, resta locale.
     pub fn after_restore(&self, id: &str) -> Result<(), SyncError> {
         let on = data::switches(&self.store.conn())?.get(id).is_none_or(|s| s.attiva);
         if on {
-            self.set_skill_sync(id, true, Sorgente::Qui)?;
+            self.set_skill_sync_confirmed(id, true, Sorgente::Qui)?;
         }
         Ok(())
     }
 
-    fn reconcile(&self) -> Result<data::Reconciled, SyncError> {
-        // Due sessioni insieme (una in entrata, una in uscita) non riconciliano in parallelo:
-        // la fotografia delle generazioni di una sarebbe vecchia per l'altra.
+    /// Conflitti e interruttori in vigore, per tutte le skill (`stato`, eventi 4–8).
+    pub(crate) fn fine_turno(&self) -> Result<data::FineTurno, SyncError> {
+        // Due sessioni insieme non decidono in parallelo.
         let _one = self.reconciling.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(data::reconcile(&self.store, self.store.device_id(), &self.opts.name, &self.opts.backups, self.opts.limits.keep_backups, self.now())?)
+        Ok(data::fine_turno(&self.ambiente())?)
     }
 
     /// I backup automatici di una skill, dal più vecchio: (file, quando in ms).
@@ -808,28 +827,49 @@ impl SyncEngine {
         Ok(data::delete_auto_backups(&self.opts.backups, id)?)
     }
 
-    /// Per la pagina «Sincronizzazioni»: ogni skill installata qui, il suo interruttore, e per
-    /// ogni abbinato (non revocato) che la ha, secondo il suo ultimo hello, se è la stessa.
+    /// Per la pagina «Sincronizzazioni»: ogni skill installata qui, la sua scelta, il suo
+    /// stato, e per ogni abbinato (non revocato) che la ha, secondo il suo ultimo hello, se è
+    /// la stessa.
     pub fn skill_shares(&self) -> Result<Vec<SkillShare>, SyncError> {
         let conn = self.store.conn();
         let installed = data::installed_info(&conn)?;
         let switches = data::switches(&conn)?;
         let conflicts = data::conflicts(&conn)?;
-        let waiting: std::collections::HashSet<String> =
-            data::generations(&conn)?.into_iter().filter(|(_, (_, complete))| !complete).map(|(ns, _)| ns).collect();
-        let peers: Vec<Peer> = identity::peers(&conn)?.into_iter().filter(|p| !p.revoked).collect();
-        // Come in `set_skill_sync`: chi non ha per intero la generazione in vigore non è pronto
-        // per fare da sorgente.
-        let ready = |p: &Peer, id: &str| data::source_ready(&conn, id, p).unwrap_or(false);
-        let mut out: Vec<SkillShare> = installed
-            .values()
-            .map(|mine| SkillShare {
-                sorgente_persa: data::orphaned(&conn, &mine.id).unwrap_or(false),
-                non_pronti: peers.iter().filter(|p| p.skills.iter().any(|s| s.id == mine.id) && !ready(p, &mine.id)).map(|p| p.device_id.clone()).collect(),
+        let all_peers = identity::peers(&conn)?;
+        let peers: Vec<&Peer> = all_peers.iter().filter(|p| !p.revoked).collect();
+        let by_key = |k: &str| all_peers.iter().find(|p| hex(&p.public) == k);
+        let mut out = Vec::new();
+        for mine in installed.values() {
+            let ns = crate::store::skill_ns(&mine.id);
+            let r = data::riga(&conn, &ns)?;
+            let sw = switches.get(&mine.id);
+            let (ricevo_da, ricevuti, sorgente_persa) = if r.fase == stato::Fase::Ricezione && !r.sospesa {
+                let mandando = r.da.iter().find(|(_, a)| a.punto.is_some() || a.inizio.is_some()).and_then(|(k, _)| by_key(k)).map(|p| p.device_id.clone());
+                let fonte = sw.and_then(|s| s.sorgente.clone());
+                let (n, _) = stato::peso_appoggio(&conn, Some(&ns))?;
+                let verso = r.verso.clone().unwrap_or_default();
+                let stessa = |p: &Peer| mine.repository.is_some() && p.skills.contains(mine);
+                let qualcuno = peers.iter().any(|p| p.suspended_via.is_none() && stessa(p) && p.stati.iter().any(|x| x.ns == ns && matches!(x.stato.as_str(), "completo" | "unione") && x.dati.as_deref() == Some(verso.as_str())));
+                // La sorgente è un abbinato diretto rimosso, o senza la stessa skill (un altro
+                // repository o un'altra versione): da lei non arriverà nulla.
+                let perduta = fonte.as_deref().is_some_and(|f| all_peers.iter().any(|p| p.device_id == f && (p.revoked || !stessa(p))));
+                let persa = !qualcuno && perduta;
+                (mandando.or(fonte), n as usize, persa)
+            } else {
+                (None, 0, false)
+            };
+            let manca = if r.fase == stato::Fase::Unione { r.da.keys().filter_map(|k| by_key(k)).map(|p| p.device_id.clone()).collect() } else { vec![] };
+            out.push(SkillShare {
                 id: mine.id.clone(),
-                attiva: switches.get(&mine.id).is_none_or(|s| s.attiva),
-                conflitto: conflicts.contains(&mine.id),
-                in_attesa: waiting.contains(&crate::store::skill_ns(&mine.id)),
+                attiva: sw.is_none_or(|s| s.attiva),
+                fase: r.fase_vista().nome().to_string(),
+                conflitto: r.sospesa || conflicts.contains(&mine.id),
+                ricevo_da,
+                ricevuti,
+                manca,
+                sorgente_persa,
+                nota: r.nota.clone(),
+                errore: r.errore.clone(),
                 backup_pieno: !data::auto_backup_room(&self.opts.backups, &mine.id, self.opts.limits.keep_backups, self.now()).unwrap_or(true),
                 locale: mine.repository.is_none(),
                 altri: peers
@@ -846,15 +886,16 @@ impl SyncEngine {
                         Some((p.device_id.clone(), stato))
                     })
                     .collect(),
-            })
-            .collect();
+            });
+        }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
     }
 
     /// Le skill con le scelte in conflitto.
     pub fn conflicts(&self) -> Result<Vec<String>, SyncError> {
-        let mut v: Vec<String> = data::conflicts(&self.store.conn())?.into_iter().collect();
+        let conn = self.store.conn();
+        let mut v: Vec<String> = data::conflicts(&conn)?.into_iter().chain(stato::righe(&conn)?.into_iter().filter(|r| r.sospesa).filter_map(|r| message::skill_id_of(&r.ns).map(String::from))).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         v.sort();
         Ok(v)
     }
