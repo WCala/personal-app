@@ -1,139 +1,143 @@
 # Personal
 
-Un'app che ospita **skill**: piccoli programmi, ognuno con il suo scopo, che scarichi
-da un tuo repository e apri dentro l'app. Una sola base di codice per Windows, Linux
-e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
+**English** · [Italiano](README.it.md)
 
-## Cosa c'è in questa versione
+An app that hosts **skills**: small programs, each with its own purpose, that you download
+from a repository of yours and open inside the app. One codebase for Windows, Linux and
+Android (Tauri 2: React + Three.js interface, Rust backend).
 
-- Home con luci d'ambiente, mascotte 3D e l'anello che apre l'elenco delle skill.
-- Catalogo che somma le skill di più repository, ricaricato da solo ogni 30 secondi mentre è aperto.
-- Per ogni skill: chi l'ha creata e da quale repository arriva.
-- Scheda di ogni skill con la descrizione presa dal suo README e il bottone per scaricarla.
-- Installazione con controllo dell'impronta di ogni file e richiesta dei permessi.
-- Skill eseguite in un riquadro isolato, con archivio privato e rete limitata agli host dichiarati.
-- Profilo (mascotte modificabile) e Impostazioni (colore, paese, repository).
-- Paese dell'utente, ricavato dalla lingua del dispositivo o scelto nelle Impostazioni: le skill lo leggono senza chiedere permessi.
-- Impostazioni delle skill: ogni skill dichiara le sue nel manifest, e l'app le mostra e le custodisce.
-- Backup dei dati di una skill: dal suo menu «Altre azioni» li esporti in un file e li reimporti, unendoli a quelli presenti o ripristinandoli. Se il file viene da un repository diverso da quello della skill installata, l'app chiede prima di importarlo.
-- Archivio già pronto per la sincronizzazione tra dispositivi; le skill installate sono di ogni dispositivo.
+## What is in this version
 
-## Avvio
+- Home with ambient lights, a 3D mascot and the ring that opens the list of skills.
+- A catalog that adds up the skills of several repositories, reloaded by itself every 30 seconds while open.
+- For each skill: who created it and which repository it comes from.
+- A card for each skill with the description taken from its README and the button to download it.
+- Installation that checks the hash of every file and asks for the permissions.
+- Skills run in an isolated frame, with private storage and network limited to the declared hosts.
+- Profile (editable mascot) and Settings (color, country, repositories).
+- The user's country, derived from the device's language or chosen in Settings: skills read it without asking for permissions.
+- Skill settings: each skill declares its own in the manifest, and the app shows and keeps them.
+- Backup of a skill's data: from its «Altre azioni» menu you export it to a file and import it back, merging it with the data present or restoring it. If the file comes from a repository other than the installed skill's, the app asks before importing it.
+- Storage already prepared for syncing between devices; installed skills belong to each device.
 
-Servono Node 22+, Rust e i [prerequisiti di Tauri](https://tauri.app/start/prerequisites/)
-per il tuo sistema.
+## Getting started
+
+You need Node 22+, Rust and the [Tauri prerequisites](https://tauri.app/start/prerequisites/)
+for your system.
 
 ```bash
 npm install
 npm run tauri dev
 
-# Con un catalogo che sta in una cartella del computer (percorso assoluto):
-PERSONAL_REGISTRY="<cartella del catalogo>" npm run tauri dev
-# Windows (PowerShell):  $env:PERSONAL_REGISTRY="<cartella del catalogo>"; npm run tauri dev
+# With a catalog that lives in a folder on the computer (absolute path):
+PERSONAL_REGISTRY="<catalog folder>" npm run tauri dev
+# Windows (PowerShell):  $env:PERSONAL_REGISTRY="<catalog folder>"; npm run tauri dev
 ```
 
-Senza `PERSONAL_REGISTRY` l'app usa i repository elencati nelle Impostazioni
-(`proprietario/repo`, oppure il percorso di una cartella): all'inizio c'è solo il catalogo
-`WCala/personal-skills`, che puoi togliere o affiancare ad altri. In `PERSONAL_REGISTRY` puoi
-indicarne più di uno separandoli con `;`. Per un tuo catalogo prendi a modello
-`WCala/personal-skills`.
+Without `PERSONAL_REGISTRY` the app uses the repositories listed in Settings
+(`owner/repo`, or the path of a folder): at first there is only the catalog
+`WCala/personal-skills`, which you can remove or put next to others. In `PERSONAL_REGISTRY`
+you can list more than one, separated by `;`. How to write a skill and how to organize a
+catalog: the guide in the [README of `WCala/personal-skills`](https://github.com/WCala/personal-skills/blob/main/README.md).
 
-### Più repository
+### Several repositories
 
-L'app somma le skill di tutti i repository in elenco. Se due repository pubblicano una
-skill con lo stesso id, vale quella del repository che viene prima; una skill già usata
-resta legata al repository da cui è arrivata. Per passare a un altro repository l'app
-chiede conferma, perché la nuova skill potrà leggere i dati salvati dalla precedente.
+The app adds up the skills of all the repositories in the list. If two repositories
+publish a skill with the same id, the one from the repository listed first wins; a skill
+already in use stays tied to the repository it came from. To switch to another repository
+the app asks for confirmation, because the new skill will be able to read the data saved
+by the previous one.
 
-Altri comandi:
+Other commands:
 
-| Comando | Cosa fa |
+| Command | What it does |
 | --- | --- |
-| `npm run dev` | Solo l'interfaccia nel browser, con un backend finto. Comodo per lavorare sulla grafica. Il catalogo è la prima cartella indicata in `PERSONAL_REGISTRY`; senza, è vuoto. |
-| `npm run tauri build` | Crea il programma installabile per il sistema su cui lo esegui. |
-| `npm run test:core` | Esegue i test del backend. |
+| `npm run dev` | Only the interface in the browser, with a fake backend. Handy for working on the graphics. The catalog is the first folder listed in `PERSONAL_REGISTRY`; without it, it is empty. |
+| `npm run tauri build` | Builds the installable program for the system you run it on. |
+| `npm run test:core` | Runs the backend tests. |
 
 ### Android
 
-Servono l'SDK Android con l'NDK (li installa Android Studio, oppure `sdkmanager` degli
-strumenti a riga di comando: piattaforma e build-tools 37, NDK, platform-tools), un JDK,
-le variabili `ANDROID_HOME`, `NDK_HOME` e `JAVA_HOME`, e i target Rust:
+You need the Android SDK with the NDK (installed by Android Studio, or by `sdkmanager` from
+the command-line tools: platform and build-tools 37, NDK, platform-tools), a JDK, the
+variables `ANDROID_HOME`, `NDK_HOME` and `JAVA_HOME`, and the Rust targets:
 
 ```bash
 rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-npm run tauri android dev                # sul telefono collegato o sull'emulatore
-npm run tauri android build -- --debug --apk --target x86_64   # un APK di prova per l'emulatore
-npm run tauri android build -- --apk     # l'APK per tutte le architetture, non firmato
+npm run tauri android dev                # on the connected phone or on the emulator
+npm run tauri android build -- --debug --apk --target x86_64   # a test APK for the emulator
+npm run tauri android build -- --apk     # the APK for all architectures, unsigned
 ```
 
-Il progetto Android è in `src-tauri/gen/android` (lo ha creato `tauri android init`: non
-serve rilanciarlo). L'APK di `--apk` non è firmato: un telefono non lo installa finché non
-lo si firma con una chiave propria, che non sta in questo repository.
+The Android project is in `src-tauri/gen/android` (created by `tauri android init`: no need
+to run it again). The `--apk` APK is not signed: a phone does not install it until it is
+signed with a key of your own, which is not in this repository.
 
-Su Android l'app è stata provata **solo in un emulatore** (Android 17), mai su un telefono
-vero né su versioni precedenti di Android: funzionano il catalogo, l'installazione e
-l'uso delle skill, le Impostazioni, il Profilo e il backup dei dati.
+On Android the app has been tested **only in an emulator** (Android 17), never on a real
+phone nor on earlier versions of Android: the catalog, installing and using skills,
+Settings, Profile and the data backup work.
 
-## Com'è fatto
+## How it is made
 
 ```
-crates/core/           Logica senza Tauri, con i suoi test
-  manifest.rs          Il manifest di una skill e le sue regole
-  settings.rs          Le impostazioni dichiarate dalle skill e il controllo dei loro valori
-  country.rs           Il paese dell'utente: dalla lingua del sistema, o scelto
-  catalog.rs           L'unione di più repository in un solo catalogo
-  registry.rs          Il catalogo: index.json da GitHub (con ETag) o da una cartella
-  installer.rs         Download con verifica sha256 e sostituzione in un colpo solo
-  store.rs             Archivio a documenti su SQLite, pronto per la sincronizzazione
-  backup.rs            Il file di backup dei dati di una skill, controllato per intero in ingresso
-  net.rs               Richieste di rete per le skill, solo verso gli host dichiarati
-src-tauri/             L'app Tauri
-  src/commands.rs      I comandi chiamati dall'interfaccia
-  src/files.rs         Le finestre «Salva» e «Apri» del sistema, aperte solo dal backend
-  src/protocol.rs      Protocollo skill:// che serve i file delle skill, con la loro CSP
-  src/session.rs       Chiave di sessione che separa l'interfaccia dalle skill
-src/                   Interfaccia (React)
-  lib/bridge.ts        Il ponte tra il riquadro di una skill e il backend
-  lib/mock.ts          Backend finto per l'anteprima nel browser
-  avatar/              La mascotte 3D costruita in codice
-public/__sdk__/sdk.js  L'SDK che le skill includono
+crates/core/           Logic without Tauri, with its tests
+  manifest.rs          A skill's manifest and its rules
+  settings.rs          The settings declared by skills and the check of their values
+  country.rs           The user's country: from the system language, or chosen
+  catalog.rs           Merging several repositories into one catalog
+  registry.rs          The catalog: index.json from GitHub (with ETag) or from a folder
+  installer.rs         Download with sha256 check and replacement in one step
+  store.rs             Document storage on SQLite, prepared for syncing
+  backup.rs            The backup file of a skill's data, fully checked on the way in
+  net.rs               Network requests for skills, only to the declared hosts
+src-tauri/             The Tauri app
+  src/commands.rs      The commands called by the interface
+  src/files.rs         The system's «Save» and «Open» dialogs, opened only by the backend
+  src/protocol.rs      The skill:// protocol that serves the skills' files, with their CSP
+  src/session.rs       Session key that separates the interface from the skills
+src/                   Interface (React)
+  lib/bridge.ts        The bridge between a skill's frame and the backend
+  lib/mock.ts          Fake backend for the preview in the browser
+  avatar/              The 3D mascot built in code
+public/__sdk__/sdk.js  The SDK that skills include
 ```
 
-## Come sono isolate le skill
+## How skills are isolated
 
-Le skill sono codice scaricato, quindi l'app non si fida:
+Skills are downloaded code, so the app does not trust them:
 
-1. **Riquadro isolato.** Ogni skill gira in un `<iframe sandbox="allow-scripts allow-forms">`:
-   ha un'origine tutta sua, non vede la pagina dell'app, non ha `localStorage` e non può
-   cambiare pagina alla finestra.
-2. **Niente rete diretta.** I file della skill arrivano con una Content-Security-Policy che
-   blocca ogni connessione. La skill chiede all'app (`personal.net.fetch`) e il backend
-   accetta solo https verso gli host elencati nel manifest, reindirizzamenti compresi.
-   Anche per aprire una pagina nel browser la skill deve chiedere all'app
-   (`personal.app.openExternal`): vale solo per gli stessi host, e ogni volta l'app ti
-   chiede conferma mostrando l'indirizzo.
-3. **Permessi dal manifest approvato.** All'installazione l'app salva il manifest del catalogo;
-   i controlli si fanno su quello, non su ciò che la skill dichiara mentre gira.
-4. **Chiave di sessione.** Ogni comando del backend chiede una chiave consegnata una sola volta
-   alla pagina principale. Il motore web non sempre distingue le richieste di un riquadro da
-   quelle della pagina (su Linux e sui sistemi Android meno recenti non lo fa), e questa
-   chiave è ciò che tiene comunque fuori le skill.
-5. **File verificati.** Ogni file scaricato deve corrispondere per dimensione e sha256 a
-   `index.json`; altrimenti l'installazione si annulla e resta la versione precedente.
-6. **Impostazioni disegnate dall'app.** Una skill dichiara le sue impostazioni nel manifest;
-   nelle Impostazioni le voci le disegna l'app, come testo, senza eseguire codice della
-   skill. Ogni valore è controllato dal backend sul manifest approvato, e una skill non può
-   scrivere altrove ciò che l'app custodisce (le raccolte che iniziano con `_`).
+1. **Isolated frame.** Each skill runs in an `<iframe sandbox="allow-scripts allow-forms">`:
+   it has an origin of its own, does not see the app's page, has no `localStorage` and
+   cannot change the window's page.
+2. **No direct network.** The skill's files arrive with a Content-Security-Policy that
+   blocks every connection. The skill asks the app (`personal.net.fetch`) and the backend
+   accepts only https to the hosts listed in the manifest, redirects included. To open a
+   page in the browser, too, the skill has to ask the app (`personal.app.openExternal`): it
+   works only for the same hosts, and every time the app asks you for confirmation,
+   showing the address.
+3. **Permissions from the approved manifest.** At installation the app saves the catalog's
+   manifest; the checks are made on that one, not on what the skill declares while it
+   runs.
+4. **Session key.** Every backend command requires a key handed out only once to the main
+   page. The web engine does not always tell a frame's requests from the page's (on Linux
+   and on less recent Android systems it does not), and this key is what keeps the skills
+   out anyway.
+5. **Verified files.** Every downloaded file must match `index.json` in size and sha256;
+   otherwise the installation is cancelled and the previous version stays.
+6. **Settings drawn by the app.** A skill declares its settings in the manifest; in Settings
+   the app draws the entries, as text, without running any of the skill's code. Every value
+   is checked by the backend against the approved manifest, and a skill cannot write
+   elsewhere what the app keeps (the collections whose name starts with `_`).
 
-7. **Backup solo dall'app.** Esportare e importare i dati di una skill lo fa l'app, dal suo
-   menu: una skill non può avviarlo, e il file lo scegli tu nella finestra del sistema. Il
-   file esportato è in chiaro; quello importato viene controllato per intero prima di
-   scrivere qualcosa, ed entra solo nei dati di quella skill.
+7. **Backup only from the app.** Exporting and importing a skill's data is done by the app,
+   from its menu: a skill cannot start it, and you choose the file in the system's dialog.
+   The exported file is in plain text; the imported one is checked in full before anything
+   is written, and goes only into that skill's data.
 
-Chi controlla un repository controlla comunque quali skill arrivano e con quali permessi:
-proteggi il tuo (ramo `main` protetto, niente collaboratori di cui non ti fidi) e aggiungi
-repository di altri solo se ti fidi di chi li cura.
+Whoever controls a repository still controls which skills arrive and with which
+permissions: protect yours (protected `main` branch, no collaborators you do not trust) and
+add other people's repositories only if you trust who maintains them.
 
-## Licenza
+## License
 
 [Apache License 2.0](LICENSE). Copyright 2026 WCala.
