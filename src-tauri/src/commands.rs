@@ -648,10 +648,6 @@ fn approved_manifest(state: &AppState, skill_id: &str) -> Result<Manifest> {
     state.installer.manifest(skill_id)
 }
 
-/// L'unica porta d'ingresso per le skill. L'interfaccia inoltra qui ogni richiesta
-/// indicando da quale riquadro arriva; i permessi si controllano sul manifest salvato.
-/// Le Impostazioni dell'app passano da qui (`settings.get`, `settings.set`) per leggere e
-/// cambiare le impostazioni di una skill: un solo percorso, gli stessi controlli.
 /// Tells the backend which skill the app is about to show in its frame (`id`, answered
 /// with a ticket), or that the frame of an earlier opening is gone (`ticket`). The
 /// `skill://` protocol serves only the open skill's files (`protocol.rs`, known issue 14).
@@ -668,6 +664,10 @@ pub fn skill_open(state: State<'_, AppState>, token: String, id: Option<String>,
     }
 }
 
+/// L'unica porta d'ingresso per le skill. L'interfaccia inoltra qui ogni richiesta
+/// indicando da quale riquadro arriva; i permessi si controllano sul manifest salvato.
+/// Le Impostazioni dell'app passano da qui (`settings.get`, `settings.set`) per leggere e
+/// cambiare le impostazioni di una skill: un solo percorso, gli stessi controlli.
 #[tauri::command]
 pub async fn skill_call(
     app: AppHandle,
