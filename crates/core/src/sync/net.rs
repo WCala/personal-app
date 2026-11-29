@@ -614,6 +614,8 @@ struct Vinta {
 struct Registro {
     start: Instant,
     strade: Mutex<Vec<Strada>>,
+    /// Quando è partita ogni strada: per una annullata, il tempo fino all'annullamento.
+    partenze: Mutex<Vec<Instant>>,
     /// L'errore dell'ultima strada fallita: l'esito, se nessuna arriva a una sessione.
     errore: Mutex<Option<SyncError>>,
 }
@@ -622,7 +624,18 @@ impl Registro {
     fn apri(&self, via: Via, addr: Option<SocketAddrV4>) -> usize {
         let mut v = self.strade.lock().unwrap();
         v.push(Strada { via, addr, esito: "annullata".into(), ms: 0 });
+        self.partenze.lock().unwrap().push(Instant::now());
         v.len() - 1
+    }
+
+    /// Le strade rimaste a metà (chiuse perché un'altra ha vinto): il tempo fino ad adesso.
+    fn annulla_aperte(&self) {
+        let partenze = self.partenze.lock().unwrap();
+        for (s, p) in self.strade.lock().unwrap().iter_mut().zip(partenze.iter()) {
+            if s.esito == "annullata" {
+                s.ms = p.elapsed().as_millis();
+            }
+        }
     }
 
     fn chiudi(&self, i: usize, esito: &str, inizio: Instant) {
@@ -677,7 +690,7 @@ pub async fn sync_peer(engine: &SyncEngine, peer: &Peer, r: Reach<'_>) -> Attemp
             return out;
         }
     };
-    let reg = Registro { start: Instant::now(), strade: Mutex::new(Vec::new()), errore: Mutex::new(None) };
+    let reg = Registro { start: Instant::now(), strade: Mutex::new(Vec::new()), partenze: Mutex::new(Vec::new()), errore: Mutex::new(None) };
     let mut indirizzi: Vec<(Via, SocketAddrV4)> = Vec::new();
     for (via, addr) in [(Via::Ultimo, saved), (Via::Candidato, r.candidate.filter(|c| r.net.contains(*c.ip()) || c.ip().is_loopback()))] {
         if let Some(a) = addr.filter(|a| !indirizzi.iter().any(|(_, x)| x == a)) {
@@ -764,6 +777,7 @@ pub async fn sync_peer(engine: &SyncEngine, peer: &Peer, r: Reach<'_>) -> Attemp
         drop(cerca);
     }
     drop(diretta);
+    reg.annulla_aperte();
     out.found = std::mem::take(&mut *trovati.lock().unwrap());
     match vinta {
         None => {
