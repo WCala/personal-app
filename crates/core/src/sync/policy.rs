@@ -248,8 +248,9 @@ mod tests {
         }
     }
 
+    // With a different repository, or without a portable repository, nothing passes.
     #[test]
-    fn repository_diverso_o_senza_repository_portabile_nulla_passa() {
+    fn repository_mismatch_blocks() {
         let mut c = ctx();
         c.peer_skills.insert("note".into(), SkillInfo { id: "note".into(), versione: "1.0.0".into(), repository: Some("un/altro".into()) });
         assert!(!c.may_send("pc", "skill:note", "note", "a", false));
@@ -261,8 +262,9 @@ mod tests {
         assert!(!c.may_send("pc", "skill:note", "note", "a", false));
     }
 
+    // A skill's normal pages go out only if its state says so.
     #[test]
-    fn le_pagine_normali_di_una_skill_escono_solo_se_lo_stato_lo_dice() {
+    fn normal_pages_follow_state() {
         let mut c = ctx();
         c.manda.clear();
         assert!(!c.may_send("pc", "skill:note", "note", "a", false));

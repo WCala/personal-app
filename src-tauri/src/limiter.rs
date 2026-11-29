@@ -33,8 +33,9 @@ impl OpenLimiter {
 mod tests {
     use super::*;
 
+    // At most one opening per second per skill.
     #[test]
-    fn al_massimo_un_apertura_al_secondo_per_skill() {
+    fn one_open_per_second() {
         let limiter = OpenLimiter::default();
         let t0 = Instant::now();
         assert!(limiter.check("a", t0).is_ok());
@@ -42,8 +43,9 @@ mod tests {
         assert!(limiter.check("a", t0 + Duration::from_millis(1000)).is_ok());
     }
 
+    // A rejected attempt does not lengthen the wait.
     #[test]
-    fn un_tentativo_rifiutato_non_allunga_l_attesa() {
+    fn rejected_attempt_no_extra_wait() {
         let limiter = OpenLimiter::default();
         let t0 = Instant::now();
         limiter.check("a", t0).unwrap();

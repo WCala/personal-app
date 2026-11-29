@@ -91,8 +91,9 @@ mod tests {
         Notice { ns: ns.into(), collection: collection.into(), id: id.map(Into::into) }
     }
 
+    // A single document carries its id at the end of the window.
     #[test]
-    fn un_documento_solo_porta_il_suo_id_alla_fine_della_finestra() {
+    fn single_document_keeps_id() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         c.push("skill:note", "note", Some("a"), t0);
@@ -103,8 +104,9 @@ mod tests {
         assert!(c.take_due(t0 + WINDOW * 10).is_empty());
     }
 
+    // The same document changed several times stays one notice, with its id.
     #[test]
-    fn lo_stesso_documento_piu_volte_resta_un_avviso_con_l_id() {
+    fn repeated_document_one_notice() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         c.push("skill:note", "note", Some("a"), t0);
@@ -112,8 +114,9 @@ mod tests {
         assert_eq!(c.take_due(t0 + WINDOW), vec![avviso("skill:note", "note", Some("a"))]);
     }
 
+    // Two documents in the same window give one notice without an id.
     #[test]
-    fn due_documenti_nella_stessa_finestra_danno_un_avviso_senza_id() {
+    fn two_documents_no_id() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         c.push("skill:note", "note", Some("a"), t0);
@@ -122,8 +125,9 @@ mod tests {
         assert_eq!(c.take_due(t0 + WINDOW), vec![avviso("skill:note", "note", None)]);
     }
 
+    // A change without an id wins over those with an id.
     #[test]
-    fn un_cambiamento_senza_id_vince_su_quelli_con_l_id() {
+    fn change_without_id_wins() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         c.push("skill:note", "note", Some("a"), t0);
@@ -132,8 +136,9 @@ mod tests {
         assert_eq!(c.take_due(t0 + WINDOW), vec![avviso("skill:note", "note", None)]);
     }
 
+    // Different collections and namespaces get different notices.
     #[test]
-    fn raccolte_e_namespace_diversi_hanno_avvisi_diversi() {
+    fn separate_collections_and_namespaces() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         c.push("skill:note", "note", Some("a"), t0);
@@ -149,8 +154,9 @@ mod tests {
         );
     }
 
+    // Never more than twenty notices per second per collection, and the last one always arrives.
     #[test]
-    fn mai_piu_di_venti_avvisi_al_secondo_per_raccolta_e_l_ultimo_arriva_sempre() {
+    fn twenty_per_second_last_delivered() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         let mut mandati = Vec::new();
@@ -173,8 +179,9 @@ mod tests {
         assert_eq!(ultimo.collection, "note");
     }
 
+    // After a pause, the first change waits only for the window.
     #[test]
-    fn dopo_una_pausa_il_primo_cambiamento_aspetta_solo_la_finestra() {
+    fn first_after_pause_waits_window() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         c.push("skill:note", "note", Some("a"), t0);
@@ -191,8 +198,9 @@ mod tests {
 
     // Nel thread `take_due` gira a ogni cambiamento e a ogni scadenza: le raccolte ferme da
     // MIN_GAP si dimenticano al giro dopo. Restano al massimo quelle avvisate negli ultimi 50 ms.
+    // Idle collections are forgotten on the next round.
     #[test]
-    fn le_raccolte_ferme_si_dimenticano_al_giro_dopo() {
+    fn idle_collections_forgotten() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
         for i in 0..1000u32 {

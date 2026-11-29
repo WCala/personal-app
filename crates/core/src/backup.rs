@@ -548,8 +548,9 @@ mod tests {
         assert!(text.starts_with("{\n  \"formato\": \"personal-backup\",\n  \"versione\": 1,\n  \"skill\": {"), "{text}");
     }
 
+    // An origin that cannot be written stays out of the file.
     #[test]
-    fn una_provenienza_che_non_si_puo_scrivere_resta_fuori() {
+    fn unwritable_origin_left_out() {
         for origin in ["x".repeat(301), "a\nb".to_string(), "a\u{202E}b".to_string()] {
             let b = Backup::new("note", "1.0.1", Some(&origin), "2026-11-27T18:42:10+01:00", "PC Linux", vec![]);
             assert_eq!(b.skill.origin, None);
@@ -567,8 +568,9 @@ mod tests {
         assert_eq!(refused(&v), "Questo file non è un backup di Personal");
     }
 
+    // A file that is too large is rejected both on import and on export.
     #[test]
-    fn un_file_troppo_grande_e_rifiutato_in_entrata_e_in_uscita() {
+    fn oversized_file_both_ways() {
         let bytes = serde_json::to_vec(&file()).unwrap();
         let err = Backup::parse(&bytes, "note", bytes.len() as u64 - 1).unwrap_err().to_string();
         assert!(err.starts_with("Il file è troppo grande"), "{err}");
@@ -593,16 +595,18 @@ mod tests {
         }
     }
 
+    // A file from a newer version says so.
     #[test]
-    fn un_file_di_una_versione_piu_recente_lo_dice() {
+    fn newer_format_version() {
         let mut v = file();
         v["versione"] = json!(2);
         v["cifratura"] = json!("campo che la versione 1 non conosce");
         assert_eq!(refused(&v), "Questo file è stato creato da una versione più recente di Personal");
     }
 
+    // Missing, extra or wrongly typed fields are rejected.
     #[test]
-    fn campi_mancanti_in_piu_o_del_tipo_sbagliato_sono_rifiutati() {
+    fn bad_fields() {
         let unreadable = "Il backup non è leggibile: ha campi mancanti, in più o del tipo sbagliato";
         for field in ["skill", "esportato", "dispositivo", "documenti"] {
             let mut v = file();
@@ -634,8 +638,9 @@ mod tests {
         }
     }
 
+    // A header with long or hidden text is rejected.
     #[test]
-    fn un_intestazione_con_testi_lunghi_o_nascosti_e_rifiutata() {
+    fn long_or_hidden_header_text() {
         for (path, value) in [
             (["skill", "versione"], "1".repeat(41)),
             (["skill", "provenienza"], "x".repeat(301)),
@@ -652,8 +657,9 @@ mod tests {
         }
     }
 
+    // One invalid document makes the whole file rejected.
     #[test]
-    fn un_documento_non_valido_fa_rifiutare_tutto_il_file() {
+    fn invalid_document_rejects_file() {
         let cases: [(&str, Value, &str); 10] = [
             ("collection", json!("nome non valido"), "Nome della raccolta non valido"),
             ("collection", json!(""), "Nome della raccolta non valido"),
@@ -685,8 +691,9 @@ mod tests {
         assert!(refused(&v).contains("compare due volte"));
     }
 
+    // A date more than 24 hours in the future stops only "Importa" (import).
     #[test]
-    fn una_data_oltre_24_ore_nel_futuro_ferma_solo_importa() {
+    fn future_date_blocks_only_import() {
         let now = 1_800_000_000_000u64;
         let mut v = file();
         v["documenti"][1]["hlc"] = json!(format!("{:012x}-0000-altro", now + MAX_FUTURE_MS));
@@ -699,8 +706,9 @@ mod tests {
         assert!(b.check_clock(now).unwrap_err().to_string().contains("oltre 24 ore nel futuro"));
     }
 
+    // A valid file is imported and exported again unchanged.
     #[test]
-    fn un_file_valido_si_importa_e_si_riesporta_uguale() {
+    fn import_export_roundtrip() {
         let s = Store::open_in_memory("qui").unwrap();
         s.put(NS_APP, "settings", "main", &json!({})).unwrap();
         s.put(NS_LOCAL, "installed", "note", &json!({})).unwrap();
@@ -712,8 +720,9 @@ mod tests {
         assert_eq!(s.export_ns("skill:note").unwrap(), docs(&b));
     }
 
+    // A document that is too large is rejected before it is parsed.
     #[test]
-    fn un_documento_troppo_grande_si_rifiuta_prima_di_interpretarlo() {
+    fn oversized_document_before_parsing() {
         // Annidato oltre ciò che serde_json accetta di interpretare (128 livelli): se il
         // documento venisse interpretato, l'errore sarebbe quello, non il peso.
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
@@ -728,16 +737,18 @@ mod tests {
         assert!(err.contains("(il numero 2)") && !err.contains("troppo grande"), "{err}");
     }
 
+    // The reserved key is rejected even when written with escapes.
     #[test]
-    fn la_chiave_riservata_scritta_con_gli_escape_e_rifiutata() {
+    fn escaped_reserved_key() {
         let text = serde_json::to_string(&file()).unwrap().replace(r#"{"testo":"ciao"}"#, r#"{"x":{"\u0024serde_json::private::RawValue":"[1,2]"}}"#);
         assert!(!text.contains("$serde_json"));
         let err = refused_bytes(text.as_bytes());
         assert!(err.contains("(il numero 2)"), "{err}");
     }
 
+    // A document's size is counted without indentation whitespace.
     #[test]
-    fn il_peso_di_un_documento_si_conta_senza_gli_spazi_di_rientro() {
+    fn size_ignores_indentation() {
         assert!(!compact_exceeds(r#"{ "a" : [ 1 , 2 ] }"#, 11));
         assert!(compact_exceeds(r#"{ "a" : [ 1 , 2 ] }"#, 10));
         // Dentro un testo gli spazi contano, e le virgolette precedute da `\` non lo chiudono.
@@ -760,8 +771,9 @@ mod tests {
         assert_eq!(docs(&Backup::parse(&bytes, "note", MAX).unwrap())[0].data, data);
     }
 
+    // A file rewritten by another program is accepted.
     #[test]
-    fn un_file_ripassato_da_un_altro_programma_si_accetta() {
+    fn file_rewritten_by_other_program() {
         // Molti programmi riscrivono i caratteri non ASCII come `\uXXXX`: nel file il
         // documento pesa il triplo, nell'archivio no.
         let escaped = r"\u00e8".repeat(50_000);
@@ -771,8 +783,9 @@ mod tests {
         assert_eq!(docs(&b)[1].data, json!({ "testo": "è".repeat(50_000) }));
     }
 
+    // A document that exceeds the limit once serialized again is rejected.
     #[test]
-    fn un_documento_che_riscritto_supera_il_tetto_e_rifiutato() {
+    fn over_limit_after_reserialization() {
         // Nel file `1E2` occupa tre byte; l'archivio lo scrive `100.0`. Il primo conteggio
         // lo lascia passare, quello fatto sul documento interpretato no.
         let numbers = vec!["1E2"; 60_000].join(",");
@@ -782,8 +795,9 @@ mod tests {
         assert!(err.contains("(il numero 2)") && err.contains("troppo grande"), "{err}");
     }
 
+    // The same key written in two ways counts as a duplicate.
     #[test]
-    fn la_stessa_chiave_scritta_in_due_modi_e_un_doppione() {
+    fn same_key_two_spellings() {
         let mut v = file();
         v["documenti"][0] = json!({ "collection": "appunti", "id": "a", "data": 1, "hlc": HLC });
         let text = serde_json::to_string(&v).unwrap().replacen(r#""id":"a""#, r#""id":"\u0061""#, 1);
@@ -791,8 +805,9 @@ mod tests {
         assert!(refused_bytes(text.as_bytes()).contains("compare due volte"));
     }
 
+    // The file, the documents and the skill are objects, not arrays.
     #[test]
-    fn il_file_i_documenti_e_la_skill_sono_oggetti_non_elenchi() {
+    fn objects_not_arrays() {
         // Chi legge una struttura accetta di suo anche un elenco con i valori in ordine: qui no.
         let unreadable = "Il backup non è leggibile: ha campi mancanti, in più o del tipo sbagliato";
         let whole = format!(r#"["personal-backup",1,{{"id":"note","versione":"1","provenienza":null}},"2026-11-27T18:42:10+01:00","PC Linux",[]]"#);
@@ -805,8 +820,9 @@ mod tests {
         assert_eq!(refused(&v), unreadable);
     }
 
+    // A file with too many documents is rejected before they are looked at.
     #[test]
-    fn un_file_con_troppi_documenti_e_rifiutato_prima_di_guardarli() {
+    fn too_many_documents() {
         // Milioni di documenti minuscoli stanno in 50 MiB: solo tenerne l'elenco peserebbe
         // centinaia di MB. Un file esportato dall'app non può averne così tanti.
         let with = |n: usize| serde_json::to_string(&file()).unwrap().replace(r#""documenti":["#, &format!(r#""documenti":[{}"#, "{},".repeat(n)));
@@ -830,8 +846,9 @@ mod tests {
         assert_eq!(err, format!("Il backup contiene troppe raccolte: al massimo {MAX_COLLECTIONS}"));
     }
 
+    // A document with serde_json's internal key is rejected.
     #[test]
-    fn un_documento_con_la_chiave_interna_di_serde_json_e_rifiutato() {
+    fn serde_json_internal_key() {
         // Con `raw_value`, un oggetto con questa sola chiave verrebbe sostituito dal JSON
         // scritto nel suo valore: un secondo documento nascosto nel primo.
         let mut v = file();
@@ -854,8 +871,9 @@ mod tests {
         assert!(written.starts_with(b"{"));
     }
 
+    // A file truncated at any point is rejected.
     #[test]
-    fn un_file_troncato_e_rifiutato_in_qualunque_punto() {
+    fn truncated_anywhere() {
         // Dove la scrittura non è in un colpo solo (Android), se si interrompe resta un
         // pezzo del file: non deve mai entrare a metà.
         let all = vec![doc("_impostazioni", "main", json!({ "soglia": 3 })), doc("appunti", "a", json!({ "testo": "ciao" })), doc("appunti", "b", json!([1, 2]))];
@@ -911,8 +929,9 @@ mod tests {
         assert_eq!(read_capped(Path::new("/dev/zero"), 10).unwrap_err().to_string(), "Quello scelto non è un file");
     }
 
+    // A file that is already open is also read with the limit, and must be a regular file.
     #[test]
-    fn anche_un_file_gia_aperto_si_legge_con_il_tetto_e_deve_essere_un_file() {
+    fn open_file_read_limit() {
         // Su Android il sistema consegna un file già aperto, non un percorso.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dati.json");
@@ -925,8 +944,9 @@ mod tests {
         assert_eq!(read_open_capped(std::fs::File::open("/dev/zero").unwrap(), 10).unwrap_err().to_string(), "Quello scelto non è un file");
     }
 
+    // On a file that is already open, everything is written in one go.
     #[test]
-    fn su_un_file_gia_aperto_si_scrive_tutto_in_una_volta() {
+    fn open_file_single_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dati.json");
         std::fs::write(&path, b"il backup di ieri, piu lungo").unwrap();
@@ -935,8 +955,9 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"oggi");
     }
 
+    // Writing to an open file removes whatever came after.
     #[test]
-    fn la_scrittura_su_un_file_aperto_toglie_cio_che_c_era_dopo() {
+    fn open_file_truncates_rest() {
         // Chi apre il file dovrebbe averlo già svuotato, ma su Android lo fa il fornitore
         // dei file, e non tutti lo fanno: senza, resterebbe «backup nuovo + coda del vecchio».
         let dir = tempfile::tempdir().unwrap();
@@ -947,8 +968,9 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"oggi");
     }
 
+    // If writing to an open file fails, the error says not to use it.
     #[test]
-    fn se_la_scrittura_su_un_file_aperto_fallisce_si_dice_di_non_usarlo() {
+    fn open_file_failed_write_warns() {
         // Qui non c'è un file provvisorio da scambiare: ciò che resta può essere un pezzo.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dati.json");
@@ -965,17 +987,19 @@ mod tests {
         }
     }
 
+    // Where the open file is not a real file, it is enough that the write succeeds.
     #[cfg(target_os = "linux")]
     #[test]
-    fn dove_il_file_aperto_non_e_un_file_vero_basta_che_la_scrittura_riesca() {
+    fn open_non_regular_file() {
         // Alcuni fornitori di file di Android consegnano un canale, non un file: lì non si
         // può né accorciare né chiedere di scrivere su disco, e non è un errore.
         let device = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
         write_open(device, b"oggi").unwrap();
     }
 
+    // Writing creates a file that only the user can read.
     #[test]
-    fn la_scrittura_crea_un_file_che_legge_solo_l_utente() {
+    fn owner_only_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dati.json");
         write_private(&path, b"uno").unwrap();
@@ -990,8 +1014,9 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"2");
     }
 
+    // Writing replaces the file in a single step.
     #[test]
-    fn la_scrittura_sostituisce_il_file_in_un_colpo_solo() {
+    fn atomic_replace() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dati.json");
         std::fs::write(&path, b"il backup di ieri").unwrap();
@@ -1013,8 +1038,9 @@ mod tests {
         assert_eq!(names, ["dati.json"]);
     }
 
+    // If writing fails, the previous file stays intact.
     #[test]
-    fn se_la_scrittura_non_riesce_il_file_di_prima_resta_intero() {
+    fn failed_write_keeps_old_file() {
         let dir = tempfile::tempdir().unwrap();
         // Al posto del file c'è una cartella non vuota: non si può sostituire.
         let path = dir.path().join("dati.json");

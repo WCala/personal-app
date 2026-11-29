@@ -346,8 +346,9 @@ mod tests {
         assert_eq!(decode(&encode(&m)).unwrap(), m);
     }
 
+    // Extra fields or odd values are rejected.
     #[test]
-    fn campi_in_piu_o_valori_strani_sono_rifiutati() {
+    fn extra_fields_or_odd_values() {
         let mut v = serde_json::to_value(Msg::Hello(hello())).unwrap();
         v["altro"] = json!(1);
         assert!(matches!(decode(&v.to_string()), Err(Bad::Invalid(_))));
@@ -371,8 +372,9 @@ mod tests {
         }
     }
 
+    // A hello from another version says who should update.
     #[test]
-    fn un_hello_di_un_altra_versione_dice_chi_aggiornare() {
+    fn hello_version_mismatch() {
         let mut h = hello();
         h.proto = 2;
         assert_eq!(decode(&encode(&Msg::Hello(h))), Err(Bad::Proto { proto: 2, name: Some("Telefono".into()) }));
@@ -381,8 +383,9 @@ mod tests {
         assert_eq!(decode(&v.to_string()), Err(Bad::Proto { proto: 7, name: Some("PC".into()) }));
     }
 
+    // Pages have either a cursor or a namespace.
     #[test]
-    fn le_pagine_hanno_un_cursore_o_un_namespace() {
+    fn page_cursor_or_namespace() {
         let item = Item { ns: "skill:note".into(), collection: "note".into(), id: "a".into(), data: Some(json!(1)), hlc: "000000000001-0000-dev".into() };
         let ok = Changes { items: vec![item.clone()], cursor: Some(3), ns: None, dopo: None, more: false, fine_ns: false, generazione: None, inizio: None };
         assert!(decode(&encode(&Msg::Changes(ok.clone()))).is_ok());
@@ -401,8 +404,9 @@ mod tests {
         }
     }
 
+    // serde_json's reserved key is rejected.
     #[test]
-    fn la_chiave_riservata_di_serde_json_e_rifiutata() {
+    fn serde_json_reserved_key() {
         let v = json!({"type": "changes", "items": [{"ns": "skill:x", "collection": "c", "id": "a",
             "data": {"$serde_json::private::RawValue": "[1,2]"}, "hlc": "000000000001-0000-dev"}], "cursor": 1, "more": false});
         assert!(matches!(decode(&v.to_string()), Err(Bad::Invalid(_))));

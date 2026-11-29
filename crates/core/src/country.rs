@@ -61,8 +61,9 @@ pub fn effective_country(choice: Option<&str>, device: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    // The country is derived from the system language.
     #[test]
-    fn dalla_lingua_del_sistema_si_ricava_il_paese() {
+    fn country_from_system_locale() {
         assert_eq!(country_from_locale("it-IT").as_deref(), Some("IT"));
         assert_eq!(country_from_locale("it_IT.UTF-8").as_deref(), Some("IT"));
         assert_eq!(country_from_locale("de_AT.UTF-8@euro").as_deref(), Some("AT"));
@@ -75,30 +76,34 @@ mod tests {
         assert_eq!(country_from_locale("zh-cmn-Hans-CN").as_deref(), Some("CN"));
     }
 
+    // A language without a country does not invent one.
     #[test]
-    fn una_lingua_senza_paese_non_ne_inventa_uno() {
+    fn language_without_country() {
         for locale in ["en", "it", "C", "POSIX", "C.UTF-8", "", "  ", "es-419", "ca-valencia", "de-x-it", "x-it", "zh-Hans", "-IT", "it-I7", "en-001"] {
             assert_eq!(country_from_locale(locale), None, "{locale:?}");
         }
     }
 
+    // Among several languages, the first one that names a country wins.
     #[test]
-    fn tra_piu_lingue_vale_la_prima_che_dice_un_paese() {
+    fn first_locale_with_country() {
         // Su Linux `LANGUAGE=de:en` viene prima di `LANG=de_DE.UTF-8` e non porta paesi.
         assert_eq!(country_from_locales(["de", "en", "de-DE", "en-US"]).as_deref(), Some("DE"));
         assert_eq!(country_from_locales(["it", "C"]), None);
         assert_eq!(country_from_locales(Vec::<String>::new()), None);
     }
 
+    // The user's choice wins, then the device, then Italy.
     #[test]
-    fn vale_la_scelta_dell_utente_poi_il_dispositivo_poi_l_italia() {
+    fn user_then_device_then_italy() {
         assert_eq!(effective_country(Some("ES"), Some("IT")), "ES");
         assert_eq!(effective_country(None, Some("FR")), "FR");
         assert_eq!(effective_country(None, None), "IT");
     }
 
+    // A badly saved choice counts as no choice.
     #[test]
-    fn una_scelta_salvata_male_vale_come_nessuna_scelta() {
+    fn malformed_choice_ignored() {
         // Il documento delle impostazioni può arrivare da un altro dispositivo: si ricontrolla.
         for bad in ["", "it", "ITA", "I", "1T", "IT ", "<b>"] {
             assert!(!is_country_code(bad), "{bad:?}");

@@ -699,8 +699,9 @@ mod tests {
         assert!(s.get("skill:y", "note", "n-1").unwrap().is_some());
     }
 
+    // Collections that start with an underscore are reserved.
     #[test]
-    fn le_raccolte_con_il_trattino_basso_sono_riservate() {
+    fn underscore_collections_reserved() {
         assert!(is_reserved_collection(SETTINGS_COLLECTION));
         assert!(is_reserved_collection("_altro"));
         for libera in ["impostazioni", "note_2026", "a_"] {
@@ -817,8 +818,9 @@ mod tests {
         assert!(b.list("skill:x", "d", None, None).unwrap().is_empty());
     }
 
+    // drop_namespace deletes the rows without leaving tombstones.
     #[test]
-    fn drop_namespace_cancella_le_righe_senza_lasciare_lapidi() {
+    fn drop_namespace_no_tombstones() {
         let s = Store::open_in_memory("a").unwrap();
         s.put("skill:x", "c", "1", &json!(1)).unwrap();
         s.put("skill:x", "c", "2", &json!(2)).unwrap();
@@ -850,8 +852,9 @@ mod tests {
         s.changes_since(0, 10_000).unwrap().1
     }
 
+    // After a hard delete, new changes stay past the cursor.
     #[test]
-    fn dopo_una_cancellazione_fisica_le_modifiche_nuove_restano_oltre_il_cursore() {
+    fn new_changes_after_hard_delete() {
         let s = Store::open_in_memory("a").unwrap();
         s.put(NS_APP, "settings", "main", &json!(1)).unwrap();
         s.put("skill:x", "c", "1", &json!(1)).unwrap();
@@ -877,8 +880,9 @@ mod tests {
         assert_eq!(s.changes_since(seen, 100).unwrap().0.len(), 1);
     }
 
+    // The sequence number does not restart, not even when the store is reopened.
     #[test]
-    fn il_numero_d_ordine_non_riparte_nemmeno_riaprendo_l_archivio() {
+    fn sequence_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.sqlite");
         let seen = {
@@ -894,8 +898,9 @@ mod tests {
         assert_eq!(s.changes_since(seen, 100).unwrap().0.len(), 1);
     }
 
+    // The migration moves the installed skills to local and can be repeated.
     #[test]
-    fn la_migrazione_sposta_le_installate_in_local_e_si_puo_ripetere() {
+    fn migration_moves_installed() {
         let s = Store::open_in_memory("a").unwrap();
         let note = json!({ "id": "note", "version": "1.0.0" });
         s.put(NS_APP, "installed", "note", &note).unwrap();
@@ -915,8 +920,9 @@ mod tests {
         assert_eq!(rows(&s), once);
     }
 
+    // The migration does not overwrite what is already in local.
     #[test]
-    fn la_migrazione_non_sovrascrive_cio_che_e_gia_in_local() {
+    fn migration_keeps_local() {
         let s = Store::open_in_memory("a").unwrap();
         s.put(NS_LOCAL, "installed", "note", &json!({ "version": "2.0.0" })).unwrap();
         s.put(NS_APP, "installed", "note", &json!({ "version": "1.0.0" })).unwrap();
@@ -926,8 +932,9 @@ mod tests {
         assert!(s.get(NS_APP, "installed", "note").unwrap().is_none());
     }
 
+    // The migration writes over a tombstone left in local.
     #[test]
-    fn la_migrazione_passa_sopra_una_lapide_rimasta_in_local() {
+    fn migration_over_local_tombstone() {
         // Una skill tolta con l'app nuova e poi reinstallata con una di prima.
         let s = Store::open_in_memory("a").unwrap();
         s.put(NS_LOCAL, "installed", "note", &json!({ "version": "1.0.0" })).unwrap();
@@ -939,8 +946,9 @@ mod tests {
         assert_eq!(rows(&s).len(), 1);
     }
 
+    // The migration leaves a store without skills alone.
     #[test]
-    fn la_migrazione_lascia_stare_un_archivio_senza_skill() {
+    fn migration_without_skills() {
         let s = Store::open_in_memory("a").unwrap();
         s.put(NS_APP, "settings", "main", &json!({})).unwrap();
         let before = rows(&s);
@@ -948,8 +956,9 @@ mod tests {
         assert_eq!(rows(&s), before);
     }
 
+    // An HLC that comes from outside cannot be more than 24 hours in the future.
     #[test]
-    fn un_hlc_che_arriva_da_fuori_non_puo_stare_oltre_24_ore_nel_futuro() {
+    fn remote_hlc_future_limit() {
         let now = 1_800_000_000_000u64;
         let at = |ms: u64| format!("{ms:012x}-0000-altro");
         assert!(is_acceptable_hlc(&at(now - 1), now));
@@ -962,8 +971,9 @@ mod tests {
         assert!(is_hlc(&at(now + 10 * MAX_FUTURE_MS)));
     }
 
+    // export_ns returns the live documents of a single namespace, in order.
     #[test]
-    fn export_ns_da_i_documenti_vivi_di_un_solo_namespace_in_ordine() {
+    fn export_ns_live_documents() {
         let s = Store::open_in_memory("a").unwrap();
         let b = s.put("skill:x", "note", "b", &json!("due")).unwrap();
         let a = s.put("skill:x", "note", "a", &json!("uno")).unwrap();
@@ -1010,8 +1020,9 @@ mod tests {
         format!("{:012x}-0000-altro", (wall_ms() as i64 + delta_ms) as u64)
     }
 
+    // Import writes what is missing, with the file's HLC.
     #[test]
-    fn importa_scrive_cio_che_manca_con_l_hlc_del_file() {
+    fn import_writes_missing() {
         let s = Store::open_in_memory("qui").unwrap();
         let docs = [stored("note", "a", json!("uno"), &hlc_at(-5000)), stored(SETTINGS_COLLECTION, SETTINGS_DOC, json!({ "soglia": 3 }), &hlc_at(-4000))];
 
@@ -1023,8 +1034,9 @@ mod tests {
         assert_eq!(rows(&s).iter().filter(|r| r.0 != "skill:x").count(), 0);
     }
 
+    // Import does not lose a newer local version.
     #[test]
-    fn importa_non_perde_una_versione_locale_piu_recente() {
+    fn import_keeps_newer_local() {
         let s = Store::open_in_memory("qui").unwrap();
         s.put("skill:x", "note", "a", &json!("la mia, più recente")).unwrap();
         s.put("skill:x", "note", "b", &json!("cancellata dopo il backup")).unwrap();
@@ -1041,8 +1053,9 @@ mod tests {
         assert_eq!(rows(&s), before);
     }
 
+    // A document that cannot be parsed stops the whole import.
     #[test]
-    fn un_documento_che_non_si_riesce_a_interpretare_ferma_tutta_l_importazione() {
+    fn unparsable_document_stops_import() {
         let s = Store::open_in_memory("qui").unwrap();
         let before = rows(&s);
         let docs = vec![Ok(stored("note", "a", json!("uno"), &hlc_at(-1000))), Err(Error::invalid("illeggibile"))];
@@ -1050,8 +1063,9 @@ mod tests {
         assert_eq!(rows(&s), before);
     }
 
+    // Import does not rewrite an identical document.
     #[test]
-    fn importa_non_riscrive_un_documento_identico() {
+    fn import_skips_identical() {
         let s = Store::open_in_memory("qui").unwrap();
         s.put("skill:x", "note", "a", &json!("uno")).unwrap();
         let docs = s.export_ns("skill:x").unwrap();
@@ -1063,8 +1077,9 @@ mod tests {
         assert_eq!(rows(&s), before);
     }
 
+    // Import replaces an older local version and moves the clock forward.
     #[test]
-    fn importa_sostituisce_una_versione_locale_piu_vecchia_e_porta_avanti_l_orologio() {
+    fn import_replaces_older_local() {
         let s = Store::open_in_memory("qui").unwrap();
         s.put("skill:x", "note", "a", &json!("la mia, vecchia")).unwrap();
         let ahead = hlc_at(3_600_000);
@@ -1076,8 +1091,9 @@ mod tests {
         assert!(s.put("skill:x", "note", "a", &json!("di nuovo mia")).unwrap().updated > ahead);
     }
 
+    // Import brings back a document deleted before the file's version.
     #[test]
-    fn importa_riporta_un_documento_cancellato_prima_della_versione_del_file() {
+    fn import_restores_earlier_deletion() {
         let s = Store::open_in_memory("qui").unwrap();
         s.put("skill:x", "note", "a", &json!("vecchia")).unwrap();
         s.delete("skill:x", "note", "a").unwrap();
@@ -1088,8 +1104,9 @@ mod tests {
         assert_eq!(s.get("skill:x", "note", "a").unwrap().unwrap(), Doc { id: "a".into(), data: json!("dal file, più recente"), updated: newer });
     }
 
+    // ns_bytes counts the live documents of a namespace.
     #[test]
-    fn ns_bytes_conta_i_documenti_vivi_di_un_namespace() {
+    fn ns_bytes_live_documents() {
         let s = Store::open_in_memory("a").unwrap();
         assert_eq!(s.ns_bytes("skill:x").unwrap(), 0);
         s.put("skill:x", "note", "a", &json!("città")).unwrap();
@@ -1101,8 +1118,9 @@ mod tests {
         assert_eq!(s.ns_bytes("skill:x").unwrap(), 15);
     }
 
+    // Restore wins over newer versions and over tombstones.
     #[test]
-    fn ripristina_vince_sulle_versioni_piu_recenti_e_sulle_lapidi() {
+    fn restore_beats_newer_and_tombstones() {
         let s = Store::open_in_memory("qui").unwrap();
         let newer = s.put("skill:x", "note", "a", &json!("la mia, più recente")).unwrap();
         s.put("skill:x", "note", "b", &json!("cancellata dopo il backup")).unwrap();
@@ -1122,8 +1140,9 @@ mod tests {
         assert_eq!(s.get("skill:x", "note", "c").unwrap().unwrap().data, json!("nata dopo il backup"));
     }
 
+    // An import that fails halfway leaves nothing behind.
     #[test]
-    fn un_importazione_che_fallisce_a_meta_non_lascia_nulla() {
+    fn failed_import_leaves_nothing() {
         let s = Store::open_in_memory("qui").unwrap();
         s.put("skill:x", "note", "z", &json!("già qui")).unwrap();
         let before = rows(&s);

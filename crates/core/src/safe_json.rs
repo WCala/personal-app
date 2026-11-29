@@ -115,8 +115,9 @@ mod tests {
         assert_eq!(from_str(t).unwrap(), serde_json::from_str::<Value>(t).unwrap());
     }
 
+    // The reserved key is rejected even when written with escapes.
     #[test]
-    fn la_chiave_riservata_e_rifiutata_anche_scritta_con_gli_escape() {
+    fn escaped_reserved_key() {
         for t in [
             r#"{"a":{"$serde_json::private::RawValue":"[1,2,3]"}}"#,
             r#"{"a":{"$serde_json::private::RawValue":"[1,2,3]"}}"#,

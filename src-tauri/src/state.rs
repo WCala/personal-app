@@ -225,9 +225,10 @@ mod tests {
     use personal_core::store::NS_APP;
     use serde_json::json;
 
+    // A second instance on the same folder is rejected.
     #[cfg(target_os = "linux")]
     #[test]
-    fn una_seconda_istanza_sulla_stessa_cartella_e_rifiutata() {
+    fn second_instance_rejected() {
         let dir = std::env::temp_dir().join(format!("personal-blocco-{}", uuid::Uuid::new_v4().simple()));
         let altra = std::env::temp_dir().join(format!("personal-blocco-{}", uuid::Uuid::new_v4().simple()));
         let prima = AppState::open(&dir).unwrap();
@@ -243,9 +244,10 @@ mod tests {
         std::fs::remove_dir_all(&altra).unwrap();
     }
 
+    // Folder and store belong only to the user, even if they already existed.
     #[cfg(target_os = "linux")]
     #[test]
-    fn cartella_e_archivio_sono_solo_dell_utente_anche_se_c_erano_gia() {
+    fn owner_only_even_if_existing() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("personal-perm-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -259,8 +261,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // At startup the installed skills move to local.
     #[test]
-    fn all_avvio_le_skill_installate_passano_in_local() {
+    fn startup_moves_installed_to_local() {
         let dir = std::env::temp_dir().join(format!("personal-prova-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         {
@@ -276,8 +279,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // When the page reloads, key and ticket are no longer valid.
     #[test]
-    fn quando_la_pagina_si_ricarica_chiave_e_biglietto_non_valgono_piu() {
+    fn reload_invalidates_key_and_ticket() {
         use personal_core::store::ImportMode;
         let dir = std::env::temp_dir().join(format!("personal-prova-{}", uuid::Uuid::new_v4().simple()));
         let state = AppState::open(&dir).unwrap();
@@ -292,15 +296,17 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Without settings, the default catalog applies.
     #[test]
-    fn senza_impostazioni_vale_il_catalogo_predefinito() {
+    fn default_catalog_without_settings() {
         assert_eq!(registries_from(None), vec![DEFAULT_REGISTRY]);
         // Impostazioni salvate per altro (il colore), elenco mai toccato.
         assert_eq!(registries_from(Some(&json!({ "accent": "#123456" }))), vec![DEFAULT_REGISTRY]);
     }
 
+    // The list chosen by the user wins, even when it is empty.
     #[test]
-    fn l_elenco_scelto_dall_utente_vince_anche_se_vuoto() {
+    fn user_list_wins_even_empty() {
         assert_eq!(registries_from(Some(&json!({ "registries": [] }))), Vec::<String>::new());
         assert_eq!(
             registries_from(Some(&json!({ "registries": [" a/b ", "", "c/d", "a/b", 7] }))),

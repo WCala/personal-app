@@ -1485,7 +1485,8 @@ mod tests {
         let r = e.riga.unwrap();
         assert_eq!((r.fase, r.dati), (Fase::Unione, Some(GENESIS.to_string())));
     });
-    cella!(c17_mai_scelto_con_un_abbinato_che_aveva_un_altra_versione, Fase::Completo, |c| { c.vig = None; c.ab[0].stessa_skill = false; }, Evento::Installa, |e| {
+    // Never chosen, with a paired device that had another version.
+    cella!(c17_unchosen_peer_other_version, Fase::Completo, |c| { c.vig = None; c.ab[0].stessa_skill = false; }, Evento::Installa, |e| {
         // Anche lui può aver reinstallato: si aspetta il suo hello (U×13 lo toglie se non torna).
         let r = e.riga.unwrap();
         assert_eq!(r.fase, Fase::Unione);
@@ -1593,8 +1594,9 @@ mod tests {
     }
 
     // ---- la regola di discendenza e la stessa linea ----
+    // Superseded if a later "Qui" (here) choice follows and is not cancelled.
     #[test]
-    fn superati_se_dopo_c_e_un_qui_non_annullato() {
+    fn superseded_by_later_here() {
         assert!(superati(Some(&g('1')), &vig_n()));
         assert!(!superati(Some(&g('1')), &vig_u()));
         assert!(!superati(Some(&g('1')), &vig_o()));

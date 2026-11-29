@@ -1045,8 +1045,9 @@ pub fn sync_skill_set(state: State<'_, AppState>, token: String, skill: String, 
 mod tests {
     use super::*;
 
+    // A repository pointing to this machine or to an IP address is not offered.
     #[test]
-    fn un_repository_che_punta_a_questa_macchina_o_a_un_ip_non_si_propone() {
+    fn local_or_ip_repository_not_offered() {
         for r in ["http://127.0.0.1:8000/", "https://192.168.1.5/skills/", "https://[::1]/x/", "http://localhost/", "https://nas.local/s/", "https://a.localhost/", "https://nas.lan./s/", "https://[::ffff:127.0.0.1]/s/"] {
             assert!(local_or_ip(r), "{r}");
         }
@@ -1055,16 +1056,18 @@ mod tests {
         }
     }
 
+    // The code waits until listening starts on the address it contains.
     #[test]
-    fn il_codice_aspetta_l_ascolto_sull_indirizzo_che_contiene() {
+    fn code_waits_for_listener() {
         let (casa, prima) = (Ipv4Addr::new(192, 168, 1, 20), Ipv4Addr::new(10, 0, 0, 7));
         assert_eq!(port_on(Some((prima, 47821)), casa), None, "ancora sulla rete di prima");
         assert_eq!(port_on(None, casa), None);
         assert_eq!(port_on(Some((casa, 47822)), casa), Some(47822));
     }
 
+    // A session that finished only in part says so, with the reasons.
     #[test]
-    fn una_sessione_finita_in_parte_lo_dice_con_i_motivi() {
+    fn partial_session_reasons() {
         let r = core::SessionReport { complete: true, ..Default::default() };
         assert!(matches!(done(&r), DeviceState::Sincronizzato { .. }));
         let r = core::SessionReport { complete: true, backup_failed: vec!["note".into()], skipped: 2, ..Default::default() };
@@ -1119,8 +1122,9 @@ mod tests {
         assert_eq!(state_of(&SyncError::Timeout), DeviceState::NonRaggiungibile);
     }
 
+    // After a failed session, only one new attempt.
     #[test]
-    fn dopo_una_sessione_fallita_un_solo_nuovo_tentativo() {
+    fn one_retry_after_failure() {
         for m in [Motivo::Avvio, Motivo::Calendario, Motivo::Modifica, Motivo::Tocco, Motivo::Rerun] {
             assert!(da_riprovare(m, &Err(SyncError::Timeout)), "{m:?}");
             assert!(da_riprovare(m, &Err(SyncError::Disconnected)), "{m:?}");

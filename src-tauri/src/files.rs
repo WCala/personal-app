@@ -188,8 +188,9 @@ impl<F> PendingImport<F> {
 mod tests {
     use super::*;
 
+    // A file system path passes, and a URL does not.
     #[test]
-    fn un_percorso_del_file_system_passa_e_un_indirizzo_no() {
+    fn path_accepted_url_rejected() {
         let path = PathBuf::from("/tmp/note-2026-11-27.personal.json");
         assert_eq!(local_path(&FilePath::Path(path.clone())).unwrap(), path);
         let uri = tauri::Url::parse("content://com.android.providers.downloads.documents/document/42").unwrap();
@@ -197,8 +198,9 @@ mod tests {
         assert_eq!(errore, "Quello scelto non è un file di questo dispositivo");
     }
 
+    // On Android only a content:// address is opened.
     #[test]
-    fn su_android_si_apre_solo_un_indirizzo_content() {
+    fn android_content_uri_only() {
         let content = FilePath::Url(tauri::Url::parse("content://com.android.providers.downloads.documents/document/42").unwrap());
         assert!(document(&content).is_ok());
         for other in [
@@ -211,8 +213,9 @@ mod tests {
         }
     }
 
+    // The file name is known only from a path.
     #[test]
-    fn il_nome_del_file_si_conosce_solo_da_un_percorso() {
+    fn file_name_only_from_path() {
         assert_eq!(name(&FilePath::Path("/tmp/note-2026-11-27.personal.json".into())).as_deref(), Some("note-2026-11-27.personal.json"));
         let uri = tauri::Url::parse("content://com.android.providers.downloads.documents/document/42").unwrap();
         assert_eq!(name(&FilePath::Url(uri)), None);
@@ -234,8 +237,9 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "La conferma non è più valida: scegli di nuovo il file");
     }
 
+    // The ticket leads back to the chosen file and is valid only once.
     #[test]
-    fn il_biglietto_riporta_al_file_scelto_e_vale_una_volta_sola() {
+    fn ticket_single_use() {
         let pending = PendingImport::default();
         let now = Instant::now();
         let ticket = pending.issue("note", MERGE, "il file scelto", now);
@@ -256,8 +260,9 @@ mod tests {
         assert!(pending.redeem(&ticket, "note", MERGE, now + TICKET_TTL).is_ok());
     }
 
+    // The ticket is valid only for that skill and that mode.
     #[test]
-    fn il_biglietto_vale_solo_per_quella_skill_e_quel_modo() {
+    fn ticket_bound_to_skill_and_mode() {
         let pending = PendingImport::default();
         let now = Instant::now();
         let ticket = pending.issue("note", MERGE, "file", now);
@@ -273,8 +278,9 @@ mod tests {
         refused(pending.redeem("", "note", MERGE, now));
     }
 
+    // A new ticket cancels the previous one, and a reload discards them.
     #[test]
-    fn un_biglietto_nuovo_annulla_quello_di_prima_e_la_ricarica_li_butta() {
+    fn ticket_replaced_and_reload_clears() {
         let pending = PendingImport::default();
         let now = Instant::now();
         let first = pending.issue("note", MERGE, "primo file", now);
