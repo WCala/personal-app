@@ -27,7 +27,7 @@ pub enum Msg {
     Error(ErrorMsg),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub proto: u32,
@@ -41,12 +41,69 @@ pub struct Hello {
     pub seq: i64,
     /// Da dove chi scrive vuole ricevere i cambiamenti dell'altro.
     pub want_from: i64,
-    /// Le skill installate da chi scrive.
-    pub skills: Vec<String>,
+    /// Le skill installate da chi scrive: si scambiano solo se id, versione e repository
+    /// coincidono.
+    pub skills: Vec<SkillInfo>,
     /// I namespace di skill che chi scrive vuole ricevere per intero, con il punto raggiunto.
     pub da_ricevere: Vec<FullRequest>,
     /// Le generazioni di skill che chi scrive ha per intero (o di cui è la sorgente).
     pub generazioni: Vec<Generation>,
+    /// Solo nell'hello di chi accetta un abbinamento (cifrato): la chiave delle etichette
+    /// della ricerca in rete, 32 byte in esadecimale. Da qui l'hello cresce solo con campi
+    /// opzionali (ADR 0004).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chiave_ricerca: Option<String>,
+    /// Lo stato di ogni skill installata da chi scrive (ADR 0005): decide chi è nella stessa
+    /// linea e chi ha per intero una generazione.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stati: Vec<NsStato>,
+}
+
+/// Lo stato di una skill su un dispositivo, come lo annuncia il suo hello.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NsStato {
+    pub ns: String,
+    /// La generazione a cui appartengono i suoi dati.
+    pub dati: Option<String>,
+    /// In ricezione: la generazione che riceve.
+    #[serde(default)]
+    pub verso: Option<String>,
+    /// `completo`, `unione`, `ricezione`, `spento`, `sospesa`.
+    pub stato: String,
+}
+
+// La chiave di ricerca non si stampa.
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("proto", &self.proto)
+            .field("device_id", &self.device_id)
+            .field("seq", &self.seq)
+            .field("want_from", &self.want_from)
+            .field("skills", &self.skills.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillInfo {
+    pub id: String,
+    pub versione: String,
+    /// Il repository di provenienza in forma portabile (`registry::portable_origin`), o
+    /// `null` se non ce n'è una che possa uscire da qui.
+    pub repository: Option<String>,
+}
+
+/// Una versione di skill: testo corto e visibile.
+pub fn is_version(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 40 && v.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+}
+
+/// Un repository che può uscire da qui: portabile e corto.
+pub fn is_repository(r: &str) -> bool {
+    r.len() <= 300 && crate::registry::portable_origin(r).as_deref() == Some(r)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +112,9 @@ pub struct FullRequest {
     pub ns: String,
     /// L'ultima chiave (raccolta, id) già ricevuta: si riparte dopo.
     pub dopo: Option<(String, String)>,
+    /// La generazione che si vuole (la ricezione la manda solo chi la ha).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generazione: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,6 +141,12 @@ pub struct Changes {
     /// Ultima pagina della ricezione completa di `ns`.
     #[serde(default)]
     pub fine_ns: bool,
+    /// Ricezione completa: la generazione dei dati di chi manda (anche in «fine»)…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generazione: Option<String>,
+    /// …e il suo numero d'ordine quando ha cominciato a mandarla, in questa sessione.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inizio: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,6 +166,9 @@ pub struct Item {
 pub struct ErrorMsg {
     pub code: String,
     pub text: String,
+    /// Con `clock`: l'ora di chi scrive, perché l'altro sappia di quanto e in che senso.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ora: Option<u64>,
 }
 
 /// Il namespace di una skill, con il suo id: `skill:<id>`.
@@ -156,14 +225,30 @@ impl Hello {
         if self.skills.len() > MAX_LIST || self.da_ricevere.len() > MAX_LIST || self.generazioni.len() > MAX_LIST {
             return Some("troppe voci nell'hello");
         }
-        if !self.skills.iter().all(|s| is_valid_id(s)) {
-            return Some("id di skill non valido");
+        if !self.skills.iter().all(|s| is_valid_id(&s.id) && is_version(&s.versione) && s.repository.as_deref().is_none_or(is_repository)) {
+            return Some("skill non valida");
+        }
+        if self.chiave_ricerca.as_deref().is_some_and(|k| !is_hex(k, 64)) {
+            return Some("chiave di ricerca non valida");
         }
         if !self.da_ricevere.iter().all(|r| skill_id_of(&r.ns).is_some() && r.dopo.as_ref().is_none_or(is_key)) {
             return Some("richiesta di ricezione completa non valida");
         }
         if !self.generazioni.iter().all(|g| skill_id_of(&g.ns).is_some() && is_token(&g.generazione)) {
             return Some("generazione non valida");
+        }
+        if !self.da_ricevere.iter().all(|r| r.generazione.as_deref().is_none_or(is_token)) {
+            return Some("richiesta di ricezione completa non valida");
+        }
+        if self.stati.len() > MAX_LIST
+            || !self.stati.iter().all(|s| {
+                skill_id_of(&s.ns).is_some()
+                    && s.dati.as_deref().is_none_or(is_token)
+                    && s.verso.as_deref().is_none_or(is_token)
+                    && matches!(s.stato.as_str(), "completo" | "unione" | "ricezione" | "spento" | "sospesa")
+            })
+        {
+            return Some("stato di una skill non valido");
         }
         None
     }
@@ -176,7 +261,7 @@ impl Changes {
         }
         match (&self.cursor, &self.ns) {
             (Some(c), None) if *c >= 0 && self.dopo.is_none() && !self.fine_ns => {}
-            (None, Some(ns)) if skill_id_of(ns).is_some() && self.dopo.as_ref().is_none_or(is_key) => {
+            (None, Some(ns)) if skill_id_of(ns).is_some() && self.dopo.as_ref().is_none_or(is_key) && self.generazione.as_deref().is_some_and(is_token) && self.inizio.is_none_or(|i| i >= 0) => {
                 if self.items.iter().any(|i| &i.ns != ns) {
                     return Some("documento fuori dal namespace della ricezione completa");
                 }
@@ -212,7 +297,7 @@ pub fn decode(text: &str) -> Result<Msg, Bad> {
         Ok(Msg::Hello(h)) if h.proto != PROTO => Err(Bad::Proto { proto: h.proto.into(), name: is_device_name(&h.name).then_some(h.name) }),
         Ok(Msg::Hello(h)) => h.problem().map_or(Ok(Msg::Hello(h)), |p| Err(Bad::Invalid(p))),
         Ok(Msg::Changes(c)) => c.problem().map_or(Ok(Msg::Changes(c)), |p| Err(Bad::Invalid(p))),
-        Ok(Msg::Error(e)) => Ok(Msg::Error(ErrorMsg { code: e.code.chars().filter(char::is_ascii_lowercase).take(32).collect(), text: clean_text(&e.text) })),
+        Ok(Msg::Error(e)) => Ok(Msg::Error(ErrorMsg { code: e.code.chars().filter(char::is_ascii_lowercase).take(32).collect(), text: clean_text(&e.text), ora: e.ora })),
         Ok(Msg::Bye) => Ok(Msg::Bye),
         Err(_) => {
             // Un hello di un'altra versione può avere altri campi: basta leggere la versione e
@@ -247,9 +332,11 @@ mod tests {
             ora: 1,
             seq: 3,
             want_from: 0,
-            skills: vec!["blocco-note".into()],
-            da_ricevere: vec![FullRequest { ns: "skill:blocco-note".into(), dopo: Some(("note".into(), "a".into())) }],
+            skills: vec![SkillInfo { id: "blocco-note".into(), versione: "1.0.0".into(), repository: Some("WCala/personal-skills".into()) }],
+            da_ricevere: vec![FullRequest { ns: "skill:blocco-note".into(), dopo: Some(("note".into(), "a".into())), generazione: None }],
             generazioni: vec![],
+            chiave_ricerca: None,
+            stati: vec![],
         }
     }
 
@@ -271,8 +358,12 @@ mod tests {
             ("device_id", json!("../etc")),
             ("epoca", json!("zz")),
             ("seq", json!(-1)),
-            ("skills", json!(["Non Valido"])),
-            ("skills", json!(vec!["a"; 201])),
+            ("skills", json!([{ "id": "Non Valido", "versione": "1", "repository": null }])),
+            ("skills", json!([{ "id": "note", "versione": "1 0", "repository": null }])),
+            ("skills", json!([{ "id": "note", "versione": "1", "repository": "/home/qualcuno/skills" }])),
+            ("skills", json!([{ "id": "note", "versione": "1", "repository": "https://a:b@esempio.it/x/" }])),
+            ("skills", json!(vec![json!({ "id": "note", "versione": "1", "repository": null }); 201])),
+            ("chiave_ricerca", json!("zz")),
         ] {
             let mut v = serde_json::to_value(Msg::Hello(hello())).unwrap();
             v[campo] = valore.clone();
@@ -293,9 +384,9 @@ mod tests {
     #[test]
     fn le_pagine_hanno_un_cursore_o_un_namespace() {
         let item = Item { ns: "skill:note".into(), collection: "note".into(), id: "a".into(), data: Some(json!(1)), hlc: "000000000001-0000-dev".into() };
-        let ok = Changes { items: vec![item.clone()], cursor: Some(3), ns: None, dopo: None, more: false, fine_ns: false };
+        let ok = Changes { items: vec![item.clone()], cursor: Some(3), ns: None, dopo: None, more: false, fine_ns: false, generazione: None, inizio: None };
         assert!(decode(&encode(&Msg::Changes(ok.clone()))).is_ok());
-        let pieno = Changes { cursor: None, ns: Some("skill:note".into()), dopo: Some(("note".into(), "a".into())), fine_ns: true, ..ok.clone() };
+        let pieno = Changes { cursor: None, ns: Some("skill:note".into()), dopo: Some(("note".into(), "a".into())), fine_ns: true, generazione: Some("1".repeat(32)), ..ok.clone() };
         assert!(decode(&encode(&Msg::Changes(pieno.clone()))).is_ok());
         for cattiva in [
             Changes { cursor: None, ..ok.clone() },

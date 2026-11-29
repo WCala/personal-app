@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { renderReadme } from "../lib/markdown";
 import { useBack } from "../lib/useBack";
 import { describePermissions, describePlatforms, formatSize } from "../lib/permissions";
-import type { Backend, Catalog, CatalogSkill, Installed } from "../lib/types";
+import type { Elsewhere } from "../lib/sync";
+import { DEFAULT_REGISTRY, type Backend, type Catalog, type CatalogSkill, type Installed } from "../lib/types";
 import Confirm from "./Confirm";
 import Icon from "./Icon";
 import SkillIcon from "./SkillIcon";
@@ -18,6 +19,8 @@ type Props = {
   onOpenSkill: (id: string) => void;
   onOpenSettings: () => void;
   onClose: () => void;
+  /** La sincronizzazione c'è: in cima le skill installate sugli altri dispositivi. */
+  sync?: boolean;
 };
 
 /** L'elenco delle skill del repository. Compare allargandosi dal centro dell'anello. */
@@ -30,6 +33,13 @@ export default function SkillMenu(props: Props) {
   const [detail, setDetail] = useState<string | null>(props.initialSkill ?? null);
   const [closing, setClosing] = useState(false);
   const [icons, setIcons] = useState<Record<string, string | null>>({});
+  // Le skill installate sui tuoi altri dispositivi (solo dove la sincronizzazione c'è).
+  const [elsewhere, setElsewhere] = useState<Elsewhere[]>([]);
+  const [adding, setAdding] = useState<Elsewhere | null>(null);
+  useEffect(() => {
+    if (!props.sync) return;
+    backend.syncCall<Elsewhere[]>("sync_elsewhere").then(setElsewhere, () => setElsewhere([]));
+  }, [backend, props.sync]);
   const asked = useRef(new Set<string>());
   const panel = useRef<HTMLDivElement>(null);
 
@@ -179,8 +189,24 @@ export default function SkillMenu(props: Props) {
               <p>{query ? "Prova con un'altra parola." : "Quando un repository pubblica una skill, compare qui."}</p>
             </div>
           ) : (
+            <>
+            {elsewhere.filter((e) => !catalog.skills.some((s) => s.id === e.id)).map((e) => (
+              <p key={e.id} className="notice elsewhere">
+                «{e.id}» è installata su {e.dispositivo}
+                {!e.repository
+                  ? ", da un repository che non si può proporre."
+                  : e.repositoryQui
+                    ? `, dal repository ${e.repository}, che qui c'è ma non la pubblica.`
+                    : `, dal repository ${e.repository}, che qui non c'è.`}{" "}
+                {e.repository && !e.repositoryQui && (
+                  <button type="button" className="btn btn-quiet" onClick={() => setAdding(e)}>
+                    Aggiungi il repository
+                  </button>
+                )}
+              </p>
+            ))}
             <ul className="tiles">
-              {visible.map((s, i) => {
+              {[...visible].sort((a, b) => Number(elsewhere.some((e) => e.id === b.id)) - Number(elsewhere.some((e) => e.id === a.id))).map((s, i) => {
                 const mine = installed.find((x) => x.id === s.id);
                 return (
                   <li key={s.id} style={{ "--i": Math.min(i, 12) } as React.CSSProperties}>
@@ -198,12 +224,15 @@ export default function SkillMenu(props: Props) {
                         </span>
                       ) : !s.supported ? (
                         <span className="tag">Non disponibile qui</span>
+                      ) : elsewhere.find((e) => e.id === s.id) ? (
+                        <span className="tag">Installata su {elsewhere.find((e) => e.id === s.id)!.dispositivo}</span>
                       ) : null}
                     </button>
                   </li>
                 );
               })}
             </ul>
+            </>
           )}
 
           {catalog && (
@@ -232,6 +261,30 @@ export default function SkillMenu(props: Props) {
             </div>
           )}
         </div>
+      )}
+      {adding?.repository && (
+        <Confirm
+          title="Aggiungere questo repository?"
+          confirmLabel="Aggiungi"
+          onConfirm={async () => {
+            const repo = adding.repository!;
+            setAdding(null);
+            try {
+              const s = await backend.settings();
+              // Mai toccato: l'elenco è quello predefinito, che resta.
+              const list = s.registries ?? [DEFAULT_REGISTRY];
+              if (!list.includes(repo)) await backend.setSettings({ registries: [...list, repo] });
+              load(false);
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+            }
+          }}
+          onCancel={() => setAdding(null)}
+        >
+          <p>Da qui arriva «{adding.id}», installata su {adding.dispositivo}:</p>
+          <p className="path">{adding.repository}</p>
+          <p className="help">Aggiungi un repository solo se ti fidi di chi lo pubblica: le sue skill compariranno nel catalogo.</p>
+        </Confirm>
       )}
     </div>
   );
@@ -365,6 +418,11 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
               skill.source.label
             )}
           </p>
+          {skill.originElsewhere && (
+            <p className="help" id="origin-elsewhere">
+              Su un altro dispositivo arriva da {skill.originElsewhere}: è solo un'indicazione, qui si installa da {skill.source.label}. I dati passano tra i due solo se il repository è lo stesso.
+            </p>
+          )}
         </aside>
       </div>
 

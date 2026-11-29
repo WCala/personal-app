@@ -1,0 +1,24 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "dev",
+  "description": "Solo nella build di sviluppo (build.rs la esclude da quella di rilascio): i comandi della sincronizzazione fino alla fase 4, e sync_pair_join per sempre. Le skill non ricevono nessuna capability.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-sync-status",
+    "allow-sync-pair-start",
+    "allow-sync-pair-cancel",
+    "allow-sync-pair-request",
+    "allow-sync-pair-answer",
+    "allow-sync-pair-join",
+    "allow-sync-now",
+    "allow-sync-peer-rename",
+    "allow-sync-peer-remove",
+    "allow-sync-skills",
+    "allow-sync-skill-set",
+    "allow-sync-elsewhere",
+    "allow-sync-skill-source",
+    "allow-sync-revocation-answer"
+  ]
+}

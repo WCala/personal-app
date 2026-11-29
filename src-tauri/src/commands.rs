@@ -14,7 +14,6 @@ use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, Impor
 use personal_core::{Error, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -74,6 +73,10 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         "deviceCountry": state.device_country,
         "skillBase": skill_base,
         "registryLocked": AppState::env_registries().is_some(),
+        // Fino alla fase 4: pagine della sincronizzazione solo nella build di sviluppo, e
+        // funzionanti solo su Linux (altrove dicono «Non ancora disponibile»).
+        "syncPages": cfg!(debug_assertions),
+        "sync": cfg!(all(target_os = "linux", debug_assertions)),
     }))
 }
 
@@ -175,18 +178,15 @@ async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>,
         sources.push(status);
     }
 
-    let origins: HashMap<String, String> = state
-        .store
-        .list(NS_APP, "origins", None, None)?
-        .into_iter()
-        .filter_map(|d| Some((d.id, d.data.get("source")?.as_str()?.to_string())))
-        .collect();
+    // Solo le provenienze scritte qui legano una skill al suo repository; quelle arrivate da
+    // un altro dispositivo non scelgono il repository né chiedono conferme: si mostrano.
+    let (origins, suggested) = state.store.origins()?;
     let merged = catalog::merge(&indices, &origins);
     let labels: Vec<String> = indices.iter().map(|(l, _)| l.clone()).collect();
 
     let mut slot = state.view.lock().unwrap();
     changed |= slot.as_ref().is_none_or(|v| v.labels != labels);
-    let view = Arc::new(CatalogView { repos: ready, merged, labels, maintainers });
+    let view = Arc::new(CatalogView { repos: ready, merged, labels, maintainers, suggested });
     *slot = Some(view.clone());
     Ok((view, sources, changed))
 }
@@ -223,6 +223,7 @@ pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<V
             v["source"] = source_json(registry);
             v["creator"] = json!(creator(&s.entry, view.maintainers[s.source].as_deref(), registry));
             v["originChanged"] = json!(s.origin_changed);
+            v["originElsewhere"] = json!(view.suggested.get(&s.entry.manifest.id).filter(|o| **o != registry.source().label()));
             v
         })
         .collect();
@@ -309,6 +310,8 @@ pub async fn skill_install(
     state.store.put(NS_LOCAL, "installed", &id, &record)?;
     state.store.put(NS_APP, "origins", &id, &json!({ "source": registry.source().label() }))?;
     notify(&app, NS_LOCAL, "installed", &id);
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    crate::sync::installed(&id);
     Ok(installed_record(&state, record))
 }
 
@@ -333,12 +336,32 @@ pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String
         let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         forget_skill(&state.store, &id, delete_data)?;
     }
-    notify(&app, NS_LOCAL, "installed", &id);
-    Ok(())
+    finish_uninstall(
+        || {
+            // Con i dati se ne vanno anche i backup automatici della sincronizzazione.
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            {
+                crate::sync::uninstalled(&id);
+                if delete_data {
+                    crate::sync::data_deleted(&id)?;
+                }
+            }
+            Ok(())
+        },
+        || notify(&app, NS_LOCAL, "installed", &id),
+    )
+}
+
+/// Dopo aver tolto la skill: l'avviso parte sempre, anche se ciò che resta da pulire non
+/// riesce (la skill è già tolta, e l'interfaccia non deve mostrarla ancora installata).
+fn finish_uninstall(cleanup: impl FnOnce() -> Result<()>, notify: impl FnOnce()) -> Result<()> {
+    let r = cleanup();
+    notify();
+    r
 }
 
 /// Come si chiama questo dispositivo in un file di backup, finché l'utente non gli dà un nome.
-fn device_label(platform: &str) -> &str {
+pub(crate) fn device_label(platform: &str) -> &str {
     match platform {
         "linux" => "PC Linux",
         "windows" => "PC Windows",
@@ -487,6 +510,15 @@ pub async fn skill_import(
     for collection in changed_collections(&outcome.written) {
         notify_collection(&app, &ns, collection);
     }
+    // «Ripristina dal backup» con la sincronizzazione accesa: questo dispositivo diventa la
+    // sorgente, e gli altri vengono sostituiti (con il loro backup automatico).
+    // Se non riesce, il ripristino è comunque fatto: si dice solo che la scelta non è partita.
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    if mode == ImportMode::Restore {
+        if let Err(e) = crate::sync::restored(&id) {
+            return Ok(Some(json!({ "imported": outcome.written.len(), "older": outcome.older, "same": outcome.same, "deleted": outcome.deleted, "syncError": e.to_string() })));
+        }
+    }
     Ok(Some(json!({ "imported": outcome.written.len(), "older": outcome.older, "same": outcome.same, "deleted": outcome.deleted })))
 }
 
@@ -550,9 +582,24 @@ struct SettingParams {
 /// Il paese in uso: la scelta salvata nelle Impostazioni dell'app, se è un codice di
 /// paese, altrimenti quello del dispositivo, altrimenti l'Italia.
 fn country_in_use(store: &Store, device: Option<&str>) -> Result<String> {
-    let doc = store.get(NS_APP, "settings", "main")?;
-    let choice = doc.as_ref().and_then(|d| d.data.get("country")).and_then(Value::as_str);
-    Ok(effective_country(choice, device))
+    let choice = crate::settings::read(store)?.country;
+    Ok(effective_country(choice.as_deref(), device))
+}
+
+/// Le impostazioni dell'app: il backend sa dove stanno (`settings.rs`).
+#[tauri::command]
+pub fn settings_read(state: State<'_, AppState>, token: String) -> Result<crate::settings::Settings> {
+    state.session.check(&token)?;
+    crate::settings::read(&state.store)
+}
+
+#[tauri::command]
+pub fn settings_write(app: AppHandle, state: State<'_, AppState>, token: String, patch: crate::settings::Patch) -> Result<()> {
+    state.session.check(&token)?;
+    crate::settings::write(&state.store, &patch)?;
+    notify_collection(&app, NS_APP, "settings");
+    notify_collection(&app, NS_LOCAL, "settings");
+    Ok(())
 }
 
 /// Le raccolte riservate le scrive solo l'app: una skill che ci scrivesse con `storage`
@@ -580,7 +627,7 @@ fn storage_delete(store: &Store, ns: &str, p: &StorageParams) -> Result<bool> {
 
 /// I valori delle impostazioni dichiarate nel manifest approvato: ciò che è salvato si
 /// ricontrolla, perché può arrivare da un altro dispositivo o da una versione precedente.
-fn settings_read(store: &Store, manifest: &Manifest, ns: &str) -> Result<Value> {
+fn skill_settings_read(store: &Store, manifest: &Manifest, ns: &str) -> Result<Value> {
     let doc = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?;
     Ok(Value::Object(settings::values(&manifest.settings, doc.as_ref().map(|d| &d.data))))
 }
@@ -588,7 +635,7 @@ fn settings_read(store: &Store, manifest: &Manifest, ns: &str) -> Result<Value> 
 /// Scrive una voce, se il manifest approvato la dichiara e il valore supera i controlli, e
 /// restituisce tutti i valori. Nell'archivio vanno solo le voci scelte, non i predefiniti.
 /// Chi chiama tiene `settings_lock`: tra la lettura e la scrittura non deve entrare nessuno.
-fn settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value: Value) -> Result<Value> {
+fn skill_settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value: Value) -> Result<Value> {
     let saved = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?;
     let doc = Value::Object(settings::with_value(&manifest.settings, saved.as_ref().map(|d| &d.data), id, value)?);
     store.put(ns, SETTINGS_COLLECTION, SETTINGS_DOC, &doc)?;
@@ -617,6 +664,9 @@ pub async fn skill_call(
     state.session.check(&token)?;
     let manifest = approved_manifest(&state, &skill_id)?;
     let ns = skill_ns(&skill_id);
+    // Per app/devices: il giorno in cui la skill è stata aperta l'ultima volta (non l'ora).
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    crate::sync::opened(&skill_id);
 
     match method.as_str() {
         "storage.get" => {
@@ -660,13 +710,13 @@ pub async fn skill_call(
         }
         // Nessun permesso: il riquadro vede già la lingua del sistema.
         "app.paese" => Ok(json!(country_in_use(&state.store, state.device_country.as_deref())?)),
-        "settings.get" => settings_read(&state.store, &manifest, &ns),
+        "settings.get" => skill_settings_read(&state.store, &manifest, &ns),
         "settings.set" => {
             let p: SettingParams = serde_json::from_value(params)?;
             let all = {
                 // Il mutex non custodisce dati: se un panico lo avesse «avvelenato» si può riprendere.
                 let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
-                settings_write(&state.store, &manifest, &ns, &p.id, p.value)?
+                skill_settings_write(&state.store, &manifest, &ns, &p.id, p.value)?
             };
             notify(&app, &ns, SETTINGS_COLLECTION, SETTINGS_DOC);
             Ok(all)
@@ -686,6 +736,14 @@ mod tests {
             "permissions": permissions, "net": { "allow": allow },
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn tolta_la_skill_l_avviso_parte_anche_se_la_pulizia_non_riesce() {
+        let mut avvisato = false;
+        let r = finish_uninstall(|| Err(Error::invalid("backup: cartella non leggibile")), || avvisato = true);
+        assert!(r.is_err());
+        assert!(avvisato);
     }
 
     #[test]
@@ -733,11 +791,13 @@ mod tests {
         let store = archivio();
         assert_eq!(country_in_use(&store, Some("FR")).unwrap(), "FR");
         assert_eq!(country_in_use(&store, None).unwrap(), "IT");
-        store.put(NS_APP, "settings", "main", &json!({ "accent": "#123456", "country": "ES" })).unwrap();
+        crate::settings::write(&store, &serde_json::from_value(json!({ "accent": "#123456", "country": "ES" })).unwrap()).unwrap();
         assert_eq!(country_in_use(&store, Some("FR")).unwrap(), "ES");
-        // Una scelta salvata che non è un codice di paese non vale.
+        // Una scelta salvata che non è un codice di paese non vale (scritta da un'altra versione).
+        let (ns, id) = if crate::settings::SPLIT { (NS_APP, "country") } else { (NS_APP, "main") };
         for rotta in [json!("Spagna"), json!(34), json!(null)] {
-            store.put(NS_APP, "settings", "main", &json!({ "country": rotta })).unwrap();
+            let doc = if crate::settings::SPLIT { json!({ "value": rotta }) } else { json!({ "country": rotta }) };
+            store.put(ns, "settings", id, &doc).unwrap();
             assert_eq!(country_in_use(&store, Some("FR")).unwrap(), "FR");
         }
     }
@@ -746,34 +806,34 @@ mod tests {
     fn le_impostazioni_si_leggono_e_si_scrivono_nella_raccolta_riservata() {
         let (store, m) = (archivio(), con_impostazioni());
         let ns = skill_ns("prova");
-        assert_eq!(settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
+        assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
 
-        let dopo = settings_write(&store, &m, &ns, "siti-evitati", json!(["NEGOZIOUNO"])).unwrap();
+        let dopo = skill_settings_write(&store, &m, &ns, "siti-evitati", json!(["NEGOZIOUNO"])).unwrap();
         assert_eq!(dopo, json!({ "siti-evitati": ["NEGOZIOUNO"], "soglia": 5.99 }));
-        assert_eq!(settings_read(&store, &m, &ns).unwrap(), dopo);
+        assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), dopo);
         // Nell'archivio va solo la voce scritta: la soglia mai toccata resta al predefinito del manifest.
         assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap().data, json!({ "siti-evitati": ["NEGOZIOUNO"] }));
         // Le impostazioni di una skill non toccano quelle di un'altra.
-        assert_eq!(settings_read(&store, &m, &skill_ns("altra")).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
+        assert_eq!(skill_settings_read(&store, &m, &skill_ns("altra")).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
     }
 
     #[test]
     fn una_scrittura_rifiutata_non_cambia_l_archivio() {
         let (store, m) = (archivio(), con_impostazioni());
         let ns = skill_ns("prova");
-        settings_write(&store, &m, &ns, "soglia", json!(10)).unwrap();
+        skill_settings_write(&store, &m, &ns, "soglia", json!(10)).unwrap();
         for (id, valore) in [("soglia", json!(51)), ("soglia", json!("10")), ("colore", json!("rosso")), ("siti-evitati", json!(vec!["x"; 201]))] {
-            assert!(settings_write(&store, &m, &ns, id, valore).is_err(), "{id}");
+            assert!(skill_settings_write(&store, &m, &ns, id, valore).is_err(), "{id}");
         }
-        assert_eq!(settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 10 }));
+        assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 10 }));
     }
 
     #[test]
     fn una_skill_senza_impostazioni_non_ne_puo_scrivere() {
         let (store, m) = (archivio(), manifest(&[], &[]));
         let ns = skill_ns("prova");
-        assert_eq!(settings_read(&store, &m, &ns).unwrap(), json!({}));
-        assert!(settings_write(&store, &m, &ns, "soglia", json!(1)).is_err());
+        assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), json!({}));
+        assert!(skill_settings_write(&store, &m, &ns, "soglia", json!(1)).is_err());
         assert!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().is_none());
     }
 
@@ -785,13 +845,13 @@ mod tests {
     fn storage_put_e_delete_lasciano_stare_le_impostazioni() {
         let (store, m) = (archivio(), con_impostazioni());
         let ns = skill_ns("prova");
-        settings_write(&store, &m, &ns, "soglia", json!(10)).unwrap();
+        skill_settings_write(&store, &m, &ns, "soglia", json!(10)).unwrap();
 
         let scrittura = storage_put(&store, &ns, &parametri(SETTINGS_COLLECTION, Some(json!({ "soglia": 999 })))).unwrap_err();
         assert!(matches!(scrittura, Error::Permission(_)), "{scrittura}");
         let cancellazione = storage_delete(&store, &ns, &parametri(SETTINGS_COLLECTION, None)).unwrap_err();
         assert!(matches!(cancellazione, Error::Permission(_)), "{cancellazione}");
-        assert_eq!(settings_read(&store, &m, &ns).unwrap()["soglia"], json!(10));
+        assert_eq!(skill_settings_read(&store, &m, &ns).unwrap()["soglia"], json!(10));
 
         // Le raccolte della skill si scrivono e si cancellano come prima.
         assert_eq!(storage_put(&store, &ns, &parametri("note", Some(json!({ "testo": "ciao" })))).unwrap().data["testo"], "ciao");

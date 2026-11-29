@@ -5,7 +5,7 @@ use crate::webview::WebviewCheck;
 use personal_core::catalog::Merged;
 use personal_core::installer::Installer;
 use personal_core::registry::{Registry, Source};
-use personal_core::store::{Store, NS_APP};
+use personal_core::store::Store;
 use personal_core::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -45,10 +45,44 @@ pub struct CatalogView {
     pub labels: Vec<String>,
     /// Chi cura ciascun repository, se lo dichiara.
     pub maintainers: Vec<Option<String>>,
+    /// Le provenienze arrivate da un altro dispositivo: solo un suggerimento da mostrare.
+    pub suggested: HashMap<String, String>,
+}
+
+/// Il messaggio quando un'altra istanza dell'app tiene già la cartella dei dati.
+pub const IN_USE: &str = "Personal è già aperto con questa cartella dei dati.";
+
+/// Il blocco della cartella dei dati: una sola istanza dell'app per cartella. Due istanze
+/// sullo stesso archivio avrebbero due orologi (HLC) e due fotografie delle scelte, e si
+/// contenderebbero la porta. Il blocco vale finché il file resta aperto, cioè per tutta la
+/// vita dell'app (si libera da sé anche se l'app si chiude male).
+pub struct DataLock(#[allow(dead_code)] std::fs::File);
+
+impl DataLock {
+    /// Prende il blocco di `dir` (che esiste già), o `IN_USE` se lo tiene un'altra istanza.
+    /// Solo su Linux, dove si prova: altrove `None`, come prima.
+    pub fn take(dir: &Path) -> Result<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        {
+            let f = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("personal.lock"))?;
+            match f.try_lock() {
+                Ok(()) => Ok(Some(Self(f))),
+                Err(std::fs::TryLockError::WouldBlock) => Err(personal_core::error::Error::invalid(IN_USE)),
+                Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            Ok(None)
+        }
+    }
 }
 
 pub struct AppState {
-    pub store: Store,
+    /// Tenuto, non letto: finché c'è, nessun'altra istanza apre questa cartella.
+    _lock: Option<DataLock>,
+    pub store: Arc<Store>,
     pub installer: Installer,
     pub net: reqwest::Client,
     pub session: Session,
@@ -75,12 +109,20 @@ pub struct AppState {
 
 impl AppState {
     pub fn open(data_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
+        create_private_dir(data_dir)?;
+        // Prima di aprire l'archivio e di qualunque migrazione (e prima della porta, che la
+        // sincronizzazione apre dopo).
+        let lock = DataLock::take(data_dir)?;
         let store = Store::open(&data_dir.join("data.sqlite"))?;
+        private_files(data_dir)?;
         // Le versioni precedenti tenevano le skill installate in `app`: ora sono di ogni dispositivo.
         store.migrate_installed()?;
+        // Le impostazioni in documenti separati (Linux e Android), prima di qualunque sessione
+        // di sincronizzazione.
+        crate::settings::migrate(&store)?;
         Ok(Self {
-            store,
+            _lock: lock,
+            store: Arc::new(store),
             installer: Installer::new(data_dir.join("skills"))?,
             net: personal_core::net::client()?,
             session: Session::default(),
@@ -114,8 +156,8 @@ impl AppState {
         if let Some(list) = Self::env_registries() {
             return Ok(list);
         }
-        let doc = self.store.get(NS_APP, "settings", "main")?;
-        Ok(registries_from(doc.as_ref().map(|d| &d.data)))
+        let s = crate::settings::read(&self.store)?;
+        Ok(registries_from(s.registries.map(|r| serde_json::json!({ "registries": r })).as_ref()))
     }
 
     /// Un `Registry` per ogni voce; quelli già creati vengono riusati (tengono l'ETag).
@@ -142,10 +184,80 @@ impl AppState {
     }
 }
 
+/// La cartella dei dati solo per l'utente (0700) e l'archivio con i suoi file accanto (0600):
+/// dentro ci sono la chiave privata della sincronizzazione e i dati delle skill. Anche sulle
+/// installazioni che ci sono già, a ogni avvio. Solo su Linux, dove si prova.
+#[cfg(target_os = "linux")]
+fn private_files(data_dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
+    for name in ["data.sqlite", "data.sqlite-wal", "data.sqlite-shm"] {
+        let f = data_dir.join(name);
+        if f.exists() {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn private_files(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Su un'installazione nuova la cartella nasce già solo dell'utente, prima dell'archivio.
+#[cfg(target_os = "linux")]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use personal_core::store::NS_APP;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn una_seconda_istanza_sulla_stessa_cartella_e_rifiutata() {
+        let dir = std::env::temp_dir().join(format!("personal-blocco-{}", uuid::Uuid::new_v4().simple()));
+        let altra = std::env::temp_dir().join(format!("personal-blocco-{}", uuid::Uuid::new_v4().simple()));
+        let prima = AppState::open(&dir).unwrap();
+        let seconda = AppState::open(&dir).err().expect("la seconda doveva essere rifiutata");
+        assert_eq!(seconda.to_string(), IN_USE);
+        // Un'altra cartella (le prove con due istanze) va.
+        let terza = AppState::open(&altra).unwrap();
+        // Chiusa la prima, la cartella si riapre.
+        drop(prima);
+        drop(AppState::open(&dir).unwrap());
+        drop(terza);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&altra).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cartella_e_archivio_sono_solo_dell_utente_anche_se_c_erano_gia() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("personal-perm-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("data.sqlite"), b"").unwrap();
+        std::fs::set_permissions(dir.join("data.sqlite"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(AppState::open(&dir).unwrap());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("data.sqlite")), 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn all_avvio_le_skill_installate_passano_in_local() {

@@ -3,7 +3,9 @@ import SkillIcon from "../components/SkillIcon";
 import { ACCENTS } from "../lib/color";
 import { COUNTRIES, countryInUse, countryName } from "../lib/countries";
 import type { AppInfo, Backend, Installed, Settings as SettingsData, SourceStatus } from "../lib/types";
+import Devices from "./Devices";
 import SkillSettings from "./SkillSettings";
+import SyncSkills from "./SyncSkills";
 import { useBack } from "../lib/useBack";
 
 type Props = {
@@ -22,6 +24,9 @@ const describe = (s: SourceStatus) =>
 export default function Settings({ settings, info, backend, installed, onChange }: Props) {
   // La skill di cui si stanno guardando le impostazioni, se una è aperta.
   const [openSkill, setOpenSkill] = useState<string | null>(null);
+  // «Dispositivi» o «Sincronizzazioni», se una delle due è aperta.
+  const [openSync, setOpenSync] = useState<"devices" | "skills" | null>(null);
+  useBack(openSync !== null, () => setOpenSync(null));
   const [countryError, setCountryError] = useState("");
   // Dalle impostazioni di una skill «Indietro» di Android riporta alle Impostazioni.
   useBack(openSkill !== null, () => setOpenSkill(null));
@@ -89,6 +94,8 @@ export default function Settings({ settings, info, backend, installed, onChange 
   const withSettings = installed.filter((s) => s.present && (s.manifest.settings?.length ?? 0) > 0);
   const skill = withSettings.find((s) => s.id === openSkill);
   if (skill) return <SkillSettings key={skill.id} skill={skill} backend={backend} onBack={() => setOpenSkill(null)} />;
+  if (openSync === "devices") return <Devices backend={backend} dev={import.meta.env.DEV} installed={installed} onBack={() => setOpenSync(null)} />;
+  if (openSync === "skills") return <SyncSkills backend={backend} installed={installed} onBack={() => setOpenSync(null)} />;
 
   return (
     <section className="page settings">
@@ -213,9 +220,23 @@ export default function Settings({ settings, info, backend, installed, onChange 
 
       <div className="field">
         <h2>Sincronizzazione tra dispositivi</h2>
-        <p className="help">
-          Non ancora attiva in questa versione. I dati sono già salvati in un formato pronto per essere sincronizzati.
-        </p>
+        {info.syncPages ? (
+          <>
+            <p className="help">Telefono e PC sulla stessa Wi-Fi si scambiano i dati, cifrati, senza un server.</p>
+            <div className="skill-links">
+              <button type="button" id="open-devices" className="btn" onClick={() => setOpenSync("devices")}>
+                Dispositivi
+              </button>
+              <button type="button" id="open-sync-skills" className="btn" onClick={() => setOpenSync("skills")} disabled={!info.sync}>
+                Sincronizzazioni
+              </button>
+            </div>
+          </>
+        ) : (
+          <p className="help">
+            Non ancora attiva in questa versione. I dati sono già salvati in un formato pronto per essere sincronizzati.
+          </p>
+        )}
       </div>
 
       <div className="field">

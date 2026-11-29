@@ -30,17 +30,54 @@ pub enum Source {
 
 /// La provenienza da far uscire da questa macchina (in un backup, verso un altro
 /// dispositivo): del percorso di una cartella non resta nulla (dice com'è fatta la
-/// macchina), di un indirizzo mai le credenziali.
+/// macchina), di un indirizzo mai le credenziali. Un indirizzo di questa macchina o della
+/// rete locale (`127.0.0.1`, `localhost`, gli indirizzi privati) non è portabile: su ogni
+/// macchina indica un server diverso. Solo nella build di sviluppo vale, per la prova con
+/// due istanze sulla stessa macchina.
 pub fn portable_origin(label: &str) -> Option<String> {
+    portable_origin_with(label, cfg!(debug_assertions))
+}
+
+/// `allow_local`: se gli indirizzi locali contano come portabili (solo in sviluppo).
+pub fn portable_origin_with(label: &str, allow_local: bool) -> Option<String> {
     match Source::parse(label).ok()? {
         Source::Local(_) => None,
         Source::Http(mut url) => {
+            if !allow_local && url.host().is_some_and(|h| is_local_host(&h)) {
+                return None;
+            }
             let _ = url.set_username("");
             let _ = url.set_password(None);
             Some(url.to_string())
         }
         github => Some(github.label()),
     }
+}
+
+/// Un host che indica questa macchina o la rete locale.
+fn is_local_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => is_local_domain(d),
+        url::Host::Ipv4(ip) => is_local_v4(*ip),
+        url::Host::Ipv6(ip) => {
+            let first = ip.segments()[0];
+            // Un IPv4 scritto dentro un IPv6 (::ffff:127.0.0.1) vale come l'IPv4.
+            ip.to_ipv4_mapped().is_some_and(is_local_v4) || ip.is_loopback() || ip.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_local_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    // 100.64.0.0/10: gli indirizzi condivisi dei fornitori (CGNAT) e delle reti private virtuali.
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || (a == 100 && (b & 0xc0) == 64)
+}
+
+/// Un nome di dominio che indica questa macchina o la rete di casa (con o senza il punto
+/// finale): `localhost`, `.local`, `.lan`, `.internal`, `.home.arpa`.
+pub fn is_local_domain(d: &str) -> bool {
+    let d = d.trim_end_matches('.').to_ascii_lowercase();
+    ["localhost", "local", "lan", "internal", "home.arpa"].iter().any(|s| d == *s || d.ends_with(&format!(".{s}")))
 }
 
 impl Source {
@@ -403,6 +440,40 @@ async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gli_indirizzi_locali_non_sono_portabili_fuori_dallo_sviluppo() {
+        for local in [
+            "http://127.0.0.1:8000/",
+            "http://localhost/skills/",
+            "https://192.168.1.5/skills/",
+            "https://10.0.0.2/",
+            "https://[::1]/s/",
+            "https://[fd00::1]/s/",
+            "https://nas.local/s/",
+            "https://[::ffff:127.0.0.1]/s/",
+            "https://[::ffff:192.168.1.5]/s/",
+            "https://localhost./s/",
+            "https://nas.local./s/",
+            "https://nas.lan/s/",
+            "https://git.internal/s/",
+            "https://nas.home.arpa/s/",
+            "https://100.64.0.1/s/",
+            "https://100.127.255.254/s/",
+        ] {
+            assert_eq!(portable_origin_with(local, false), None, "{local}");
+        }
+        assert_eq!(portable_origin_with("https://esempio.it/skills/", false).as_deref(), Some("https://esempio.it/skills/"));
+        // Vicini, ma pubblici: restano portabili.
+        for public in ["https://100.128.0.1/s/", "https://100.63.255.255/s/", "https://planet.lan.example.it/s/", "https://[::ffff:8.8.8.8]/s/"] {
+            assert!(portable_origin_with(public, false).is_some(), "{public}");
+        }
+        assert_eq!(portable_origin_with("WCala/personal-skills", false).as_deref(), Some("WCala/personal-skills"));
+        // Nella build di sviluppo valgono, per le prove con due istanze sulla stessa macchina.
+        assert!(portable_origin_with("http://127.0.0.1:8000/", true).is_some());
+        // E la funzione che si usa dappertutto segue la build.
+        assert_eq!(portable_origin("http://127.0.0.1:8000/").is_some(), cfg!(debug_assertions));
+    }
 
     #[test]
     fn parse_sources() {

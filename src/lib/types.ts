@@ -42,6 +42,8 @@ export type CatalogSkill = Manifest & {
   creator: string | null;
   /** La skill ha già dei dati, salvati quando arrivava da quest'altro repository. */
   originChanged: string | null;
+  /** Il repository da cui arriva su un altro dispositivo, se è diverso: solo un'indicazione. */
+  originElsewhere?: string | null;
 };
 
 export type SourceStatus = SourceRef & { ok: boolean; error?: string; name?: string | null; count: number };
@@ -78,6 +80,10 @@ export type AppInfo = {
   skillBase: string;
   /** Il repository è fissato dalla variabile PERSONAL_REGISTRY. */
   registryLocked: boolean;
+  /** Le pagine «Dispositivi» e «Sincronizzazioni» ci sono (fino alla fase 4: solo in sviluppo). */
+  syncPages?: boolean;
+  /** La sincronizzazione funziona qui (fino alla fase 4: sviluppo su Linux). */
+  sync?: boolean;
 };
 
 /** `country`: il paese scelto dall'utente; `null` = quello del dispositivo. */
@@ -121,10 +127,21 @@ export type ImportOutcome = { imported: number; older: number; same: number; del
 export type OriginConfirm = { ticket: string; fileOrigin: string; skillOrigin: string | null };
 export type ImportResult = ImportOutcome | { confirm: OriginConfirm };
 
+/** Le impostazioni come le salva il backend: ciò che manca vale il predefinito. */
+export interface StoredSettings {
+  accent: string | null;
+  country: string | null;
+  registries: string[] | null;
+}
+
 export interface Backend {
   info(): Promise<AppInfo>;
   getDoc<T>(scope: "app" | "local", collection: string, id: string): Promise<T | null>;
   putDoc(scope: "app" | "local", collection: string, id: string, data: unknown): Promise<void>;
+  /** Le impostazioni dell'app: il backend sa dove stanno (divise su Linux e Android). */
+  settings(): Promise<StoredSettings>;
+  /** Cambia solo i campi presenti; `null` toglie il valore (il paese torna quello del dispositivo). */
+  setSettings(patch: Partial<StoredSettings>): Promise<void>;
   catalog(): Promise<Catalog>;
   catalogDetail(id: string): Promise<{ readme: string; baseUrl: string | null }>;
   catalogIcon(id: string): Promise<string | null>;
@@ -138,4 +155,8 @@ export interface Backend {
   skillUrl(skill: Installed, info: AppInfo): string;
   openExternal(url: string): Promise<void>;
   onStoreChanged(cb: (change: StoreChange) => void): () => void;
+  /** Un comando della sincronizzazione (`sync_*`, vedi lib/sync.ts). */
+  syncCall<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  /** `sync-status` (rileggere lo stato) e `sync-pair-request` (solo l'id). */
+  onSyncEvent(cb: (name: "sync-status" | "sync-pair-request", id: number | null) => void): () => void;
 }

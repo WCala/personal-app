@@ -21,6 +21,8 @@
     "allow-skill-export",
     "allow-skill-import",
     "allow-skill-call",
-    "allow-open-external"
+    "allow-open-external",
+    "allow-settings-read",
+    "allow-settings-write"
   ]
 }

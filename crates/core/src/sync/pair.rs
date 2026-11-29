@@ -30,9 +30,10 @@ impl std::fmt::Debug for PairCode {
     }
 }
 
-/// Un indirizzo IPv4 di una rete privata (10/8, 172.16/12, 192.168/16).
+/// Un indirizzo IPv4 di una rete privata (10/8, 172.16/12, 192.168/16). Solo nella build di
+/// sviluppo anche 127.0.0.1, per le prove tra due istanze sulla stessa macchina.
 pub fn is_private(a: &Ipv4Addr) -> bool {
-    a.is_private()
+    a.is_private() || (cfg!(debug_assertions) && a.is_loopback())
 }
 
 fn key32(s: &str) -> Option<[u8; 32]> {

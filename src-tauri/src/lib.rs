@@ -1,15 +1,24 @@
 mod commands;
+#[cfg(debug_assertions)]
+mod dev;
 mod files;
 mod limiter;
 mod notices;
 mod protocol;
 mod session;
+mod settings;
 mod state;
+// La sincronizzazione nell'app: fino alla fase 4 solo su Linux e solo nella build di sviluppo.
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod sync;
+#[cfg(all(debug_assertions, not(target_os = "linux")))]
+mod sync_off;
 mod webview;
 
 use state::AppState;
 use tauri::webview::PageLoadEvent;
 use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 /// La pagina principale dell'app (non un riquadro di una skill).
 fn is_app_page(url: &tauri::Url) -> bool {
@@ -38,8 +47,33 @@ pub fn run() {
     builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
-            app.manage(AppState::open(&dir)?);
+            // Nelle prove con due istanze: dati e webview nella cartella data (solo sviluppo).
+            #[cfg(debug_assertions)]
+            let dir = dev::options().data_dir.clone().unwrap_or(dir);
+            let state = match AppState::open(&dir) {
+                Ok(s) => s,
+                // Un'altra istanza tiene la cartella: lo si dice in una finestra del sistema e si
+                // esce, senza toccare l'archivio né la porta.
+                Err(e) if e.to_string() == state::IN_USE => {
+                    eprintln!("{}", state::IN_USE);
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(format!("{}\n\nUsa la finestra già aperta, oppure chiudila e riapri Personal.", state::IN_USE))
+                        .title("Personal")
+                        .kind(MessageDialogKind::Warning)
+                        .show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            app.manage(state);
             app.manage(notices::Notices::start(app.handle().clone())?);
+            // Un errore della sincronizzazione non ferma l'app: senza, le pagine dicono che
+            // non è avviata.
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            if let Err(e) = sync::start(app.handle(), &dir) {
+                eprintln!("sincronizzazione non avviata: {e}");
+            }
             // La versione del webview, da un altro thread: Tauri la chiede al thread
             // principale, che qui è occupato. Finché non è nota le skill restano chiuse.
             #[cfg(target_os = "android")]
@@ -59,7 +93,7 @@ pub fn run() {
             for window in app.config().app.windows.iter().filter(|w| !w.create) {
                 let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), window)?;
                 #[cfg(target_os = "linux")]
-                let builder = builder.data_directory(app.path().app_cache_dir()?);
+                let builder = builder.data_directory(webview_dir(app)?);
                 builder.build()?;
             }
             Ok(())
@@ -87,9 +121,51 @@ pub fn run() {
             commands::skill_import,
             commands::skill_call,
             commands::open_external,
+            commands::settings_read,
+            commands::settings_write,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_status,
+            #[cfg(all(debug_assertions, not(target_os = "linux")))]
+            sync_off::sync_status,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_start,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_cancel,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_request,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_answer,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_pair_join,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_now,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_peer_rename,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_peer_remove,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_skills,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_skill_set,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_elsewhere,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_skill_source,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sync::sync_revocation_answer,
         ])
         .run(tauri::generate_context!())
         .expect("errore nell'avvio dell'applicazione");
+}
+
+/// La cartella del webview su Linux: tra le cache, o dentro `--dati` nelle prove.
+#[cfg(target_os = "linux")]
+fn webview_dir(app: &tauri::App) -> tauri::Result<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(d) = &dev::options().data_dir {
+        return Ok(d.join("webview"));
+    }
+    app.path().app_cache_dir()
 }
 
 #[cfg(test)]
@@ -110,8 +186,14 @@ mod tests {
     #[test]
     fn all_interfaccia_vanno_solo_gli_eventi_e_i_comandi_dell_app() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
-        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
-        assert_eq!(files, [dir.join("main.json")], "una capability nuova va discussa prima");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        // `dev.json`: solo la build di sviluppo (build.rs la esclude da quella di rilascio), e
+        // solo i comandi della sincronizzazione.
+        assert_eq!(files, [dir.join("dev.json"), dir.join("main.json")], "una capability nuova va discussa prima");
+        let dev: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("dev.json")).unwrap()).unwrap();
+        assert!(dev["permissions"].as_array().unwrap().iter().all(|p| p.as_str().is_some_and(|p| p.starts_with("allow-sync-"))));
+        assert!(include_str!("../build.rs").contains("capabilities_path_pattern(\"./capabilities/main.json\")"));
         for file in files {
             let capability: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             assert_eq!(capability["windows"], json!(["main"]));

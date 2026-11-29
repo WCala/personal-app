@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -182,6 +183,38 @@ pub(crate) fn upsert(tx: &Connection, ns: &str, coll: &str, id: &str, data: &str
 
 /// Cancella fisicamente un namespace dentro una transazione di chi chiama (vedi
 /// `drop_namespace`).
+/// Un documento vivo, sulla connessione di chi chiama (dentro una sua transazione).
+pub(crate) fn get_in(conn: &Connection, ns: &str, collection: &str, id: &str) -> Result<Option<Doc>> {
+    check_key(collection, id)?;
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT data, hlc FROM docs WHERE ns=?1 AND collection=?2 AND id=?3 AND deleted=0",
+            params![ns, collection, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(data, updated)| {
+        Ok(Doc { id: id.to_string(), data: serde_json::from_str(&data)?, updated })
+    })
+    .transpose()
+}
+
+pub(crate) fn ns_bytes_in(conn: &Connection, ns: &str) -> Result<u64> {
+    let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
+    Ok(bytes as u64)
+}
+
+pub(crate) fn export_ns_in(conn: &Connection, ns: &str) -> Result<Vec<StoredDoc>> {
+    let mut stmt = conn.prepare("SELECT collection, id, data, hlc FROM docs WHERE ns=?1 AND deleted=0 ORDER BY collection, id")?;
+    let rows = stmt.query_map([ns], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (collection, id, data, hlc) = row?;
+        out.push(StoredDoc { collection, id, data: serde_json::from_str(&data)?, hlc });
+    }
+    Ok(out)
+}
+
 pub(crate) fn drop_ns(conn: &Connection, ns: &str) -> rusqlite::Result<()> {
     keep_seq(conn)?;
     conn.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
@@ -203,7 +236,7 @@ fn once_done(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
 }
 
 /// Da chiamare prima di cancellare righe: mette da parte l'ultimo numero d'ordine.
-fn keep_seq(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn keep_seq(conn: &Connection) -> rusqlite::Result<()> {
     let last = last_seq(conn)?;
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('seq', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -275,7 +308,7 @@ impl Store {
         &self.device_id
     }
 
-    fn tick(&self) -> String {
+    pub(crate) fn tick(&self) -> String {
         let mut c = self.clock.lock().unwrap();
         let now = wall_ms();
         if now > c.ms {
@@ -301,19 +334,7 @@ impl Store {
     }
 
     pub fn get(&self, ns: &str, collection: &str, id: &str) -> Result<Option<Doc>> {
-        check_key(collection, id)?;
-        let conn = self.conn.lock().unwrap();
-        let row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT data, hlc FROM docs WHERE ns=?1 AND collection=?2 AND id=?3 AND deleted=0",
-                params![ns, collection, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        row.map(|(data, updated)| {
-            Ok(Doc { id: id.to_string(), data: serde_json::from_str(&data)?, updated })
-        })
-        .transpose()
+        get_in(&self.conn.lock().unwrap(), ns, collection, id)
     }
 
     pub fn put(&self, ns: &str, collection: &str, id: &str, data: &Value) -> Result<Doc> {
@@ -347,6 +368,22 @@ impl Store {
     }
 
     /// Documenti di una raccolta in ordine di id, con filtro opzionale sul prefisso dell'id.
+    /// Le provenienze delle skill (`app/origins`, campo `source`), divise: quelle scritte qui,
+    /// che legano i dati di una skill al suo repository, e quelle arrivate da un altro
+    /// dispositivo, che valgono solo come suggerimento.
+    pub fn origins(&self) -> Result<(HashMap<String, String>, HashMap<String, String>)> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, data, origin FROM docs WHERE ns=?1 AND collection='origins' AND deleted=0 ORDER BY id LIMIT 10000")?;
+        let rows = stmt.query_map([NS_APP], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let (mut here, mut elsewhere) = (HashMap::new(), HashMap::new());
+        for row in rows {
+            let (id, data, origin) = row?;
+            let Some(source) = serde_json::from_str::<Value>(&data).ok().and_then(|v| v.get("source")?.as_str().map(String::from)) else { continue };
+            if origin.is_empty() { &mut here } else { &mut elsewhere }.insert(id, source);
+        }
+        Ok((here, elsewhere))
+    }
+
     pub fn list(&self, ns: &str, collection: &str, prefix: Option<&str>, limit: Option<u32>) -> Result<Vec<Doc>> {
         if !valid_name(collection, 64) {
             return Err(Error::invalid("Nome della raccolta non valido"));
@@ -379,23 +416,13 @@ impl Store {
     /// Quanti byte occupano, come testo JSON, i documenti vivi di un namespace: per dire che
     /// sono troppi da esportare prima di caricarli tutti in memoria.
     pub fn ns_bytes(&self, ns: &str) -> Result<u64> {
-        let conn = self.conn.lock().unwrap();
-        let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
-        Ok(bytes as u64)
+        ns_bytes_in(&self.conn.lock().unwrap(), ns)
     }
 
     /// Tutti i documenti vivi di un namespace con il loro HLC, in ordine di raccolta e di id.
     /// Niente lapidi e nessun tetto: è ciò che si esporta.
     pub fn export_ns(&self, ns: &str) -> Result<Vec<StoredDoc>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT collection, id, data, hlc FROM docs WHERE ns=?1 AND deleted=0 ORDER BY collection, id")?;
-        let rows = stmt.query_map([ns], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (collection, id, data, hlc) = row?;
-            out.push(StoredDoc { collection, id, data: serde_json::from_str(&data)?, hlc });
-        }
-        Ok(out)
+        export_ns_in(&self.conn.lock().unwrap(), ns)
     }
 
     /// Scrive in un namespace i documenti di un file di backup, tutti in una transazione: se
@@ -531,26 +558,28 @@ impl Store {
         if once_done(&tx, "migrated:settings")? {
             return Ok(false);
         }
-        let main: Option<(String, i32)> = tx
+        let main: Option<(String, i32, String)> = tx
             .query_row(
-                "SELECT data, deleted FROM docs WHERE ns='app' AND collection='settings' AND id='main'",
+                "SELECT data, deleted, hlc FROM docs WHERE ns='app' AND collection='settings' AND id='main'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let old = match main {
-            Some((data, 0)) => serde_json::from_str::<Value>(&data)?,
-            _ => Value::Null,
+        let (old, hlc) = match main {
+            Some((data, 0, hlc)) => (serde_json::from_str::<Value>(&data)?, hlc),
+            _ => (Value::Null, String::new()),
         };
         for (ns, id, value) in [
             (NS_APP, "accent", old.get("accent")),
             (NS_APP, "country", old.get("country")),
-            (NS_LOCAL, "registries", old.get("registries")),
+            // Le versioni più vecchie salvavano un repository solo, in `registry`.
+            (NS_LOCAL, "registries", old.get("registries").filter(|v| !v.is_null()).or(old.get("registry")).map(|v| if v.is_string() { serde_json::json!([v]) } else { v.clone() }).as_ref()),
         ] {
+            // Solo i valori che c'erano: chi migra non crea valori predefiniti. I documenti
+            // nuovi tengono l'HLC di `main`, così l'ultimo dispositivo che migra non vince
+            // su una scelta vera fatta altrove.
             if let Some(v) = value.filter(|v| !v.is_null()) {
                 let text = serde_json::to_string(&serde_json::json!({ "value": v }))?;
-                // `tick` usa solo l'orologio, non la connessione.
-                let hlc = self.tick();
                 upsert(&tx, ns, "settings", id, &text, &hlc, false, "")?;
             }
         }

@@ -36,6 +36,8 @@ export const backend: Backend = {
   info: () => call<AppInfo>("app_info"),
   getDoc: (scope, collection, id) => call("doc_get", { scope, collection, id }),
   putDoc: (scope, collection, id, data) => call("doc_put", { scope, collection, id, data }),
+  settings: () => call("settings_read"),
+  setSettings: (patch) => call("settings_write", { patch }),
   catalog: () => call<Catalog>("catalog_list"),
   catalogDetail: (id) => call("catalog_detail", { id }),
   catalogIcon: (id) => call("catalog_icon", { id }),
@@ -59,6 +61,22 @@ export const backend: Backend = {
   skillCall: (skillId, method, params) => call("skill_call", { skillId, method, params }),
   skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,
   openExternal: (url) => call("open_external", { url }),
+
+  syncCall: (cmd, args) => call(cmd, args ?? {}),
+  onSyncEvent(cb) {
+    const stops: (() => void)[] = [];
+    let cancelled = false;
+    for (const name of ["sync-status", "sync-pair-request"] as const) {
+      listen<{ id?: number } | null>(name, (e) => cb(name, typeof e.payload?.id === "number" ? e.payload.id : null)).then((un) => {
+        if (cancelled) un();
+        else stops.push(un);
+      });
+    }
+    return () => {
+      cancelled = true;
+      stops.forEach((s) => s());
+    };
+  },
 
   onStoreChanged(cb) {
     let stop: (() => void) | undefined;

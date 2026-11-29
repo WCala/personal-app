@@ -9,7 +9,7 @@ import { useBack } from "./lib/useBack";
 import { backendReady } from "./lib/backend";
 import { applyAccent, DEFAULT_ACCENT, isHexColor } from "./lib/color";
 import { countryInUse, isCountryCode } from "./lib/countries";
-import { DEFAULT_REGISTRY, type AppInfo, type AvatarConfig, type Backend, type Installed, type Settings as SettingsData } from "./lib/types";
+import { DEFAULT_REGISTRY, type AppInfo, type AvatarConfig, type Backend, type Installed, type Settings as SettingsData, type StoredSettings } from "./lib/types";
 import Home from "./views/Home";
 import Profile from "./views/Profile";
 import Settings from "./views/Settings";
@@ -49,7 +49,7 @@ export default function App() {
       const backend = await backendReady;
       const [info, s, p, list] = await Promise.all([
         backend.info(),
-        backend.getDoc("app", "settings", "main"),
+        backend.settings(),
         backend.getDoc("app", "profile", "main"),
         backend.installed(),
       ]);
@@ -77,11 +77,12 @@ export default function App() {
     return app.backend.onStoreChanged(async (c) => {
       // Le skill installate sono di questo dispositivo: stanno in `local`, non in `app`.
       if (c.ns === "local" && c.collection === "installed") setInstalled(await app.backend.installed());
-      if (c.ns !== "app") return;
-      if (c.collection === "settings") {
-        const next = normalizeSettings(await app.backend.getDoc("app", "settings", "main"));
+      // Colore e paese in `app`, i repository in `local`: le legge il backend.
+      if (c.collection === "settings" && (c.ns === "app" || c.ns === "local")) {
+        const next = normalizeSettings(await app.backend.settings());
         setSettings((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : (applyAccent(next.accent), next)));
       }
+      if (c.ns !== "app") return;
       if (c.collection === "profile") {
         const doc = await app.backend.getDoc<{ avatar?: unknown }>("app", "profile", "main");
         const next = normalizeAvatar(doc?.avatar);
@@ -95,13 +96,18 @@ export default function App() {
       const next = { ...settings, ...patch };
       setSettings(next);
       applyAccent(next.accent);
-      // Senza una scelta il paese non si salva: ogni dispositivo usa il suo.
-      const { country, ...rest } = next;
+      // Senza una scelta il paese non si salva (null lo toglie): ogni dispositivo usa il suo.
       try {
-        await app!.backend.putDoc("app", "settings", "main", country ? next : rest);
+        // Solo i campi cambiati: gli altri documenti (colore, paese) non si riscrivono, così
+        // non coprono una scelta fatta su un altro dispositivo.
+        const changed: Partial<StoredSettings> = {};
+        if ("accent" in patch) changed.accent = next.accent;
+        if ("registries" in patch) changed.registries = next.registries;
+        if ("country" in patch) changed.country = next.country ?? null;
+        await app!.backend.setSettings(changed);
       } catch (e) {
         // Non salvato: l'interfaccia torna a ciò che c'è nell'archivio, che è ciò che vedono le skill.
-        const saved = normalizeSettings(await app!.backend.getDoc("app", "settings", "main").catch(() => null));
+        const saved = normalizeSettings(await app!.backend.settings().catch(() => null));
         setSettings(saved);
         applyAccent(saved.accent);
         throw e;
@@ -196,6 +202,7 @@ export default function App() {
           origin={menu.origin}
           initialSkill={menu.skill}
           onInstall={install}
+          sync={app.info.sync}
           onOpenSkill={(id) => {
             setMenu(null);
             setView({ name: "skill", id });

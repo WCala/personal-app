@@ -91,6 +91,19 @@ export const backend: Backend = {
   }),
   getDoc: async <T,>(scope: string, collection: string, id: string) => read<T>(scope, collection, id),
   putDoc: async (scope, collection, id, data) => void write(scope, collection, id, data),
+  // Nel finto le impostazioni restano in un documento solo, come su Windows.
+  settings: async () => {
+    const m = read<{ accent?: string; country?: string; registries?: string[] }>("app", "settings", "main") ?? {};
+    return { accent: m.accent ?? null, country: m.country ?? null, registries: m.registries ?? null };
+  },
+  setSettings: async (patch) => {
+    const next: Record<string, unknown> = { ...(read<Record<string, unknown>>("app", "settings", "main") ?? {}) };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === null) delete next[k];
+      else if (v !== undefined) next[k] = v;
+    }
+    write("app", "settings", "main", next);
+  },
   catalog: fetchCatalog,
 
   async catalogDetail(id) {
@@ -203,6 +216,13 @@ export const backend: Backend = {
 
   skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,
   openExternal: async (url) => void window.open(url, "_blank", "noopener,noreferrer"),
+
+  // Nel browser non c'è rete tra dispositivi.
+  syncCall: async <T,>(cmd: string) => {
+    if (cmd === "sync_status") return { disponibile: false } as T;
+    throw new Error("non_disponibile: non nell'anteprima");
+  },
+  onSyncEvent: () => () => {},
 
   onStoreChanged(cb) {
     listeners.add(cb);

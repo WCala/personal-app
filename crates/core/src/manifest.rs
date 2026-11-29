@@ -102,6 +102,9 @@ fn is_hidden_char(c: char) -> bool {
             c,
             '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}' | '\u{3164}' | '\u{E0000}'..='\u{E007F}'
+                // Trattino morbido, segno grafico combinante, riempitivi Hangul, Braille vuoto,
+                // selettori di variante: invisibili, o rendono due testi uguali a vederli.
+                | '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}'
         )
 }
 
@@ -212,6 +215,15 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn i_caratteri_invisibili_del_problema_noto_4_non_passano() {
+        for c in ['\u{00AD}', '\u{034F}', '\u{115F}', '\u{1160}', '\u{2800}', '\u{FE00}', '\u{FE0F}', '\u{FFA0}', '\u{202E}', '\u{2066}'] {
+            assert!(!is_shown_as_written(&format!("Nome{c}")), "U+{:04X}", c as u32);
+        }
+        // I leganti di emoji e lingue restano.
+        assert!(is_shown_as_written("👩\u{200D}💻"));
+    }
 
     fn base() -> Manifest {
         serde_json::from_value(serde_json::json!({
