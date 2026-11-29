@@ -39,6 +39,7 @@ const PEER_COLUMNS_ADDED: &[(&str, &str)] = &[
     ("network", "TEXT"),
     ("addr", "TEXT"),
     ("suspended_via", "TEXT"),
+    ("holds", "TEXT NOT NULL DEFAULT '[]'"),
 ];
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
@@ -130,9 +131,12 @@ pub struct Peer {
     /// Un altro abbinato (questo `device_id`) chiede di rimuoverlo: finché l'utente non
     /// conferma o rifiuta, con lui la sincronizzazione è sospesa.
     pub suspended_via: Option<String>,
+    /// Le generazioni che l'abbinato, nel suo ultimo hello, diceva di avere per intero: senza
+    /// quella in vigore, i suoi dati di quella skill sono a metà e non può farne da sorgente.
+    pub holds: Vec<super::message::Generation>,
 }
 
-const PEER_COLUMNS: &str = "public, device_id, name, epoch, recv_cursor, noskip_until, last_sync, skills, revoked, network, addr, suspended_via";
+const PEER_COLUMNS: &str = "public, device_id, name, epoch, recv_cursor, noskip_until, last_sync, skills, revoked, network, addr, suspended_via, holds";
 
 fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
     let skills: String = r.get(7)?;
@@ -149,6 +153,7 @@ fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
         network: r.get(9)?,
         addr: r.get(10)?,
         suspended_via: r.get(11)?,
+        holds: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
     })
 }
 

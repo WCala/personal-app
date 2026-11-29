@@ -218,6 +218,9 @@ pub struct SkillShare {
     pub locale: bool,
     /// Gli abbinati che la hanno, con il confronto.
     pub altri: Vec<(String, PeerSkill)>,
+    /// Tra gli `altri`, quelli che non hanno per intero la generazione in vigore (nel loro
+    /// ultimo hello): non si possono scegliere come sorgente.
+    pub non_pronti: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,7 +562,7 @@ impl SyncEngine {
                 let Some(_guard) = self.begin(&remote, false) else {
                     return Err(session::fail(&mut ch, "busy", "sessione già in corso", SyncError::Busy).await);
                 };
-                let report = timeout(lim.session, session::run(self, &mut ch, peer, Some(first))).await.map_err(|_| SyncError::Timeout)??;
+                let report = timeout(lim.session, session::run(self, &mut ch, peer, Some(first), &std::sync::atomic::AtomicBool::new(false))).await.map_err(|_| SyncError::Timeout)??;
                 Ok(Incoming::Synced(report))
             }
             Mode::Pair => {
@@ -659,7 +662,20 @@ impl SyncEngine {
     }
 
     /// Sincronizza con l'abbinato `device_id` sulla connessione `io` (chi chiama).
-    pub async fn sync_with<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S, device_id: &str) -> Result<SessionReport, SyncError> {
+    pub async fn sync_with<S: AsyncRead + AsyncWrite + Unpin>(&self, io: S, device_id: &str) -> Result<SessionReport, SyncError> {
+        self.sync_with_attempt(io, device_id).await.0
+    }
+
+    /// Come `sync_with`, con in più se gli hello si sono scambiati: un errore prima (handshake,
+    /// identità, connessione caduta) dice che all'indirizzo c'era qualcun altro o nessuno, e
+    /// vale la pena cercare di nuovo; uno dopo no.
+    pub async fn sync_with_attempt<S: AsyncRead + AsyncWrite + Unpin>(&self, io: S, device_id: &str) -> (Result<SessionReport, SyncError>, bool) {
+        let hello = std::sync::atomic::AtomicBool::new(false);
+        let r = self.sync_with_inner(io, device_id, &hello).await;
+        (r, hello.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    async fn sync_with_inner<S: AsyncRead + AsyncWrite + Unpin>(&self, mut io: S, device_id: &str, hello: &std::sync::atomic::AtomicBool) -> Result<SessionReport, SyncError> {
         let peer = identity::peer_by_device(&self.store.conn(), device_id)?.ok_or(SyncError::NotPaired)?;
         // Un abbinato rimosso non riceve più nulla da qui, chiunque chiami; uno sospeso nemmeno,
         // finché l'utente non decide.
@@ -677,7 +693,7 @@ impl SyncEngine {
             return Err(SyncError::Identity);
         }
         let mut ch = Channel::new(io, done.transport, lim.idle, lim.message_bytes);
-        timeout(lim.session, session::run(self, &mut ch, peer, None)).await.map_err(|_| SyncError::Timeout)?
+        timeout(lim.session, session::run(self, &mut ch, peer, None, hello)).await.map_err(|_| SyncError::Timeout)?
     }
 
     // ---- Skill ----------------------------------------------------------------
@@ -709,9 +725,21 @@ impl SyncEngine {
             (true, Sorgente::Peer(x)) => {
                 let conn = self.store.conn();
                 let mine = data::installed_info(&conn)?.remove(id).ok_or(SyncError::NotFound)?;
-                let ok = identity::peer_by_device(&conn, &x)?.is_some_and(|p| !p.revoked && p.skills.iter().any(|s| *s == mine) && mine.repository.is_some());
+                let peer = identity::peer_by_device(&conn, &x)?;
+                let ok = peer.as_ref().is_some_and(|p| !p.revoked && p.skills.iter().any(|s| *s == mine) && mine.repository.is_some());
                 if !ok {
                     return Err(SyncError::NotShared);
+                }
+                // x non ha per intero la generazione in vigore (nel suo ultimo hello): sta ancora
+                // ricevendo, i suoi dati sono a metà, e non può farne da sorgente. Quella di
+                // partenza non la «ha» nessuno: lì valgono i dati di ognuno.
+                let ns = crate::store::skill_ns(id);
+                // Se la generazione in vigore ha già x come sorgente, x la ha per definizione.
+                let current = data::switches(&conn)?.remove(id);
+                let in_force = current.as_ref().map_or(data::GENESIS, |s| s.generazione.as_str());
+                let its_own = current.as_ref().is_some_and(|s| s.sorgente.as_deref() == Some(x.as_str()));
+                if in_force != data::GENESIS && !its_own && !peer.is_some_and(|p| p.holds.iter().any(|g| g.ns == ns && g.generazione == in_force)) {
+                    return Err(SyncError::Waiting);
                 }
                 Some(x)
             }
@@ -727,8 +755,9 @@ impl SyncEngine {
             // Una scelta che chiude un conflitto discende da tutte e due le generazioni: nella
             // catena anche l'altra, così chi la aveva vede una scelta fatta dopo la sua.
             if in_conflict {
+                let known = |c: &[(String, Option<String>)], g: &str| c.iter().any(|(x, b)| x == g || b.as_deref() == Some(g));
                 for other in data::conflict_heads(&self.store.conn(), id)? {
-                    if other != in_force && !catena.iter().any(|(x, _)| *x == other) {
+                    if other != in_force && !known(&catena, &other) {
                         catena.push((other, None));
                     }
                 }
@@ -789,9 +818,21 @@ impl SyncEngine {
         let waiting: std::collections::HashSet<String> =
             data::generations(&conn)?.into_iter().filter(|(_, (_, complete))| !complete).map(|(ns, _)| ns).collect();
         let peers: Vec<Peer> = identity::peers(&conn)?.into_iter().filter(|p| !p.revoked).collect();
+        // Come in `set_skill_sync`: chi non ha per intero la generazione in vigore (salvo quella
+        // di partenza, e salvo che ne sia la sorgente) non è pronto per fare da sorgente.
+        let ready = |p: &Peer, id: &str| {
+            let ns = crate::store::skill_ns(id);
+            match switches.get(id) {
+                Some(s) if s.generazione != data::GENESIS && s.sorgente.as_deref() != Some(p.device_id.as_str()) => {
+                    p.holds.iter().any(|g| g.ns == ns && g.generazione == s.generazione)
+                }
+                _ => true,
+            }
+        };
         let mut out: Vec<SkillShare> = installed
             .values()
             .map(|mine| SkillShare {
+                non_pronti: peers.iter().filter(|p| p.skills.iter().any(|s| s.id == mine.id) && !ready(p, &mine.id)).map(|p| p.device_id.clone()).collect(),
                 id: mine.id.clone(),
                 attiva: switches.get(&mine.id).is_none_or(|s| s.attiva),
                 conflitto: conflicts.contains(&mine.id),

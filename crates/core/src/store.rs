@@ -308,7 +308,7 @@ impl Store {
         &self.device_id
     }
 
-    fn tick(&self) -> String {
+    pub(crate) fn tick(&self) -> String {
         let mut c = self.clock.lock().unwrap();
         let now = wall_ms();
         if now > c.ms {

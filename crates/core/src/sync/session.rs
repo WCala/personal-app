@@ -134,7 +134,7 @@ fn take_hello(eng: &SyncEngine, peer: &Peer, h: &Hello) -> Result<(Peer, bool), 
             rusqlite::params![last, h.epoca, peer.public],
         )?;
     }
-    conn.execute("UPDATE sync_peers SET skills = ?1 WHERE public = ?2", rusqlite::params![serde_json::to_string(&h.skills)?, peer.public])?;
+    conn.execute("UPDATE sync_peers SET skills = ?1, holds = ?2 WHERE public = ?3", rusqlite::params![serde_json::to_string(&h.skills)?, serde_json::to_string(&h.generazioni)?, peer.public])?;
     let updated = identity::peer_by_key(&conn, &peer.public)?.ok_or(SyncError::NotPaired)?;
     Ok((updated, reset))
 }
@@ -275,13 +275,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
                     return Err(here);
                 }
             };
+            // Un conflitto visto qui è già un documento che viaggia, scritto nella transazione
+            // della pagina (`apply_items`): arriva anche a chi sta dietro a questo dispositivo.
             self.touched(&applied);
-            // Un conflitto visto qui diventa un documento che viaggia: arriva anche a chi sta
-            // dietro a questo dispositivo, e sospende la skill dappertutto.
-            for (id, mine, theirs) in &applied.conflict_docs {
-                self.eng.store.put(crate::store::NS_APP, "sync_conflict", id, &serde_json::json!({ "generazioni": [mine, theirs] }))?;
-                (self.eng.notify)(crate::store::NS_APP, "sync_conflict");
-            }
             if applied.switches_changed {
                 self.reconcile()?;
                 ctx = self.ctx()?;
@@ -299,7 +295,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
 /// La sessione dopo l'handshake. `peer` è l'abbinato legato alla chiave dell'altro. Chi
 /// risponde passa il primo messaggio già letto (`first`): il posto nel registro lo prende
 /// solo dopo un messaggio che si decifra.
-pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch: &mut Channel<S>, peer: Peer, first: Option<String>) -> Result<SessionReport, SyncError> {
+pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch: &mut Channel<S>, peer: Peer, first: Option<String>, hello: &std::sync::atomic::AtomicBool) -> Result<SessionReport, SyncError> {
     let initiator = first.is_none();
     let their = match first {
         None => {
@@ -310,6 +306,8 @@ pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch:
         Some(text) => expect_hello(eng, ch, &peer, Some(text)).await?,
     };
     let (peer, reset) = take_hello(eng, &peer, &their)?;
+    // Da qui un errore non è più «non trovato»: rifare la ricerca non serve.
+    hello.store(true, std::sync::atomic::Ordering::SeqCst);
     // Chi risponde manda il suo hello dopo aver letto l'altro: un cursore azzerato vale già
     // lì. Chi chiama lo aveva mandato prima: in questa sessione non salva il cursore.
     let reset = reset && initiator;
@@ -326,6 +324,11 @@ pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(eng: &SyncEngine, ch:
     let ctx = turn.ctx()?;
     let held = data::reapply_held(&eng.store, &ctx, &turn.peer, eng.now(), &turn.lim())?;
     turn.touched(&held);
+    // Una scelta (o un conflitto) tra le voci sospese vale come in una pagina.
+    if held.switches_changed {
+        turn.reconcile()?;
+        turn.report.rerun = true;
+    }
     if initiator {
         turn.send_turn().await?;
         turn.recv_turn().await?;

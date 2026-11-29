@@ -18,6 +18,7 @@ mod webview;
 use state::AppState;
 use tauri::webview::PageLoadEvent;
 use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 /// La pagina principale dell'app (non un riquadro di una skill).
 fn is_app_page(url: &tauri::Url) -> bool {
@@ -49,7 +50,23 @@ pub fn run() {
             // Nelle prove con due istanze: dati e webview nella cartella data (solo sviluppo).
             #[cfg(debug_assertions)]
             let dir = dev::options().data_dir.clone().unwrap_or(dir);
-            app.manage(AppState::open(&dir)?);
+            let state = match AppState::open(&dir) {
+                Ok(s) => s,
+                // Un'altra istanza tiene la cartella: lo si dice in una finestra del sistema e si
+                // esce, senza toccare l'archivio né la porta.
+                Err(e) if e.to_string() == state::IN_USE => {
+                    eprintln!("{}", state::IN_USE);
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(format!("{}\n\nUsa la finestra già aperta, oppure chiudila e riapri Personal.", state::IN_USE))
+                        .title("Personal")
+                        .kind(MessageDialogKind::Warning)
+                        .show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            app.manage(state);
             app.manage(notices::Notices::start(app.handle().clone())?);
             // Un errore della sincronizzazione non ferma l'app: senza, le pagine dicono che
             // non è avviata.

@@ -146,12 +146,17 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
               ["qui", "Quelli di questo dispositivo"],
               ...choosing.skill.altri.map((d) => [d, `Quelli di ${device(d)}`]),
               ["unisci", "Unisci: per ogni elemento vince l'ultima modifica"],
-            ].map(([value, label]) => (
-              <label key={value} className="check">
-                <input type="radio" name="sorgente" value={value} checked={choosing.scelta === value} onChange={() => setChoosing({ ...choosing, scelta: value })} />
-                {label}
-              </label>
-            ))}
+            ].map(([value, label]) => {
+              // Chi sta ancora ricevendo i dati in vigore non può fare da sorgente.
+              const busy = choosing.skill.nonPronti.includes(value);
+              return (
+                <label key={value} className="check">
+                  <input type="radio" name="sorgente" value={value} disabled={busy} checked={choosing.scelta === value} onChange={() => setChoosing({ ...choosing, scelta: value })} />
+                  {label}
+                  {busy && <span className="help"> (sta ancora ricevendo i dati)</span>}
+                </label>
+              );
+            })}
           </fieldset>
           {choosing.scelta !== "unisci" && <p className="help">Chi viene sostituito fa prima un backup automatico dei suoi dati, che si può reimportare.</p>}
         </Confirm>

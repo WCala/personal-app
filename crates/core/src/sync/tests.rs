@@ -370,7 +370,8 @@ fn due_scelte_in_conflitto_non_le_decide_l_orologio() {
     let v = json!({ "attiva": true, "sorgente": theirs.sorgente, "generazione": theirs.generazione, "base": theirs.base });
     // Anche con un HLC più recente del nostro, non vince.
     let out = apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", v, "tel000000001")]);
-    assert_eq!(out.conflict_docs, [("note".to_string(), "1".repeat(32), "2".repeat(32))]);
+    assert!(out.conflicts.contains("note"));
+    assert_eq!(data::conflict_heads(&store.conn(), "note").unwrap(), ["1".repeat(32), "2".repeat(32)]);
     assert_eq!(data::switches(&store.conn()).unwrap()["note"], mine);
     // Un interruttore storto, o un conflitto storto, si rifiuta.
     let out = apply(&store, "tel000000001", vec![doc("app", "sync_skill", "note", json!({ "attiva": "sì" }), "tel000000001")]);
@@ -594,14 +595,14 @@ fn uno_spegnimento_piu_recente_non_lo_annulla_una_scelta_che_discende() {
     theirs.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() - 60_000);
     data::write_switch(&store, "note", &policy::Switch::new(false, None, g0.clone(), None)).unwrap();
     let out = apply(&store, "tel000000001", vec![theirs.clone()]);
-    assert_eq!(out.conflict_docs.len(), 1, "è un conflitto");
+    assert!(out.conflicts.contains("note"), "è un conflitto");
     assert!(!data::switches(&store.conn()).unwrap()["note"].attiva, "lo spegnimento resta");
     // Spenta prima della scelta del telefono: la scelta entra.
     let store = store_with_peer("pc0000000001", &["tel000000001"]);
     data::write_switch(&store, "note", &policy::Switch::new(false, None, g0, None)).unwrap();
     theirs.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() + 1000);
     let out = apply(&store, "tel000000001", vec![theirs]);
-    assert!(out.conflict_docs.is_empty());
+    assert!(out.conflicts.is_empty());
     assert!(data::switches(&store.conn()).unwrap()["note"].attiva);
 }
 
@@ -621,4 +622,157 @@ fn la_provenienza_di_un_altro_dispositivo_e_solo_un_suggerimento() {
     let (here, elsewhere) = store.origins().unwrap();
     assert!(!here.contains_key("note"));
     assert_eq!(elsewhere.get("note").map(String::as_str), Some("b/skills"));
+}
+
+// ---- Seconda revisione avversaria della catena: un test per correzione ----------------------
+
+fn g(c: char) -> String {
+    c.to_string().repeat(32)
+}
+
+/// Un interruttore scritto da `from` con un HLC a `ms` dall'ora di adesso.
+fn switch_doc(id: &str, v: serde_json::Value, from: &str, ms: i64) -> message::Item {
+    let mut d = doc("app", "sync_skill", id, v, from);
+    d.hlc = format!("{:012x}-0000-{from}", (crate::store::wall_ms() as i64 + ms) as u64);
+    d
+}
+
+#[test]
+fn catena_1_una_sorgente_che_sta_ancora_ricevendo_non_si_dichiara_completa() {
+    // Qui si aspetta ancora per intero la generazione Y (scelta altrove); un altro sceglie
+    // «Peer(qui)» sopra Y. Qui i dati sono a metà: nessuna completezza, ma un conflitto.
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    store.conn().execute("INSERT INTO sync_generation (ns, generation, complete) VALUES ('skill:note', ?1, 0)", [g('5')]).unwrap();
+    store.put("app", "sync_skill", "note", &json!({ "attiva": true, "sorgente": "pc0000000001", "generazione": g('6'), "base": g('5') })).unwrap();
+    data::reconcile(&store, "pc0000000001", "PC", &std::env::temp_dir(), 3, crate::store::wall_ms()).unwrap();
+    use rusqlite::OptionalExtension;
+    let complete: Option<bool> = store.conn().query_row("SELECT complete FROM sync_generation WHERE ns = 'skill:note' AND generation = ?1", [g('6')], |r| r.get(0)).optional().unwrap();
+    assert_ne!(complete, Some(true), "dati a metà dichiarati completi");
+    assert!(data::conflicts(&store.conn()).unwrap().contains("note"));
+}
+
+#[test]
+fn catena_2_una_skill_in_conflitto_non_si_sostituisce() {
+    // Dietro al PC: arriva la scelta del telefono (sorgente) e il documento del conflitto con
+    // quella del tablet. Qui i dati non devono sparire.
+    let store = store_with_peer("lap000000001", &["pc0000000001"]);
+    store.put("skill:note", "note", "mia", &json!({ "t": 1 })).unwrap();
+    store.put("app", "sync_skill", "note", &json!({ "attiva": true, "sorgente": "tel000000001", "generazione": g('1'), "base": data::GENESIS })).unwrap();
+    store.put("app", "sync_conflict", "note", &json!({ "generazioni": [g('1'), g('2')] })).unwrap();
+    let dir = std::env::temp_dir().join(format!("personal-backup-{}", uuid::Uuid::new_v4().simple()));
+    data::reconcile(&store, "lap000000001", "Portatile", &dir, 3, crate::store::wall_ms()).unwrap();
+    assert!(store.get("skill:note", "note", "mia").unwrap().is_some(), "svuotata per una scelta contestata");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catena_3_tre_scelte_divergenti_restano_tutte_nel_conflitto() {
+    // Il tablet (in vigore T) ha il conflitto [T, P]; dal portatile arriva [L, P], più recente.
+    let store = store_with_peer("tab000000001", &["pc0000000001"]);
+    data::write_switch(&store, "note", &policy::Switch::new(true, Some("tab000000001".into()), g('3'), Some(data::GENESIS.into()))).unwrap();
+    store.put("app", "sync_conflict", "note", &json!({ "generazioni": [g('3'), g('1')] })).unwrap();
+    let mut d = doc("app", "sync_conflict", "note", json!({ "generazioni": [g('4'), g('1')] }), "pc0000000001");
+    d.hlc = format!("{:012x}-0000-pc0000000001", crate::store::wall_ms() + 1000);
+    apply(&store, "pc0000000001", vec![d]);
+    assert!(data::conflicts(&store.conn()).unwrap().contains("note"), "il tablet è uscito dal conflitto senza saperlo");
+}
+
+#[test]
+fn catena_5_interruttori_e_conflitti_si_salvano_senza_campi_in_piu() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    let zavorra = "x".repeat(100_000);
+    apply(&store, "tel000000001", vec![
+        switch_doc("note", json!({ "attiva": true, "sorgente": null, "generazione": g('1'), "base": data::GENESIS, "zavorra": zavorra }), "tel000000001", 0),
+        doc("app", "sync_conflict", "lista", json!({ "generazioni": [g('1'), g('2')], "zavorra": zavorra }), "tel000000001"),
+    ]);
+    for coll in ["sync_skill", "sync_conflict"] {
+        let len: i64 = store.conn().query_row("SELECT MAX(LENGTH(data)) FROM docs WHERE collection = ?1", [coll], |r| r.get(0)).unwrap();
+        assert!(len < 2000, "{coll}: {len} byte salvati");
+    }
+}
+
+#[test]
+fn catena_6_si_decide_sull_interruttore_dell_archivio_non_sulla_fotografia() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    data::write_switch(&store, "note", &policy::Switch::new(true, None, g('0'), None)).unwrap();
+    let peer = identity::peer_by_device(&store.conn(), "tel000000001").unwrap().unwrap();
+    // La fotografia della sessione la vede accesa…
+    let ctx = data::context(&store.conn(), store.device_id(), &peer, &[], &[]).unwrap();
+    // …poi l'utente la spegne, e arriva una scelta accesa più vecchia dello spegnimento.
+    std::thread::sleep(Duration::from_millis(5));
+    data::write_switch(&store, "note", &policy::Switch::new(false, None, g('0'), None)).unwrap();
+    let theirs = switch_doc("note", json!({ "attiva": true, "sorgente": "tel000000001", "generazione": g('1'), "base": g('0') }), "tel000000001", -60_000);
+    let lim = data::Limits { skew_ms: 300_000, held_items: 10_000, held_bytes: 16 << 20 };
+    let Ok(out) = data::apply_page(&store, &ctx, &peer, &[theirs], data::Mark::Seq(None), crate::store::wall_ms(), &lim).unwrap() else { panic!() };
+    assert!(out.conflicts.contains("note"), "lo spegnimento è stato annullato");
+    assert!(!data::switches(&store.conn()).unwrap()["note"].attiva);
+}
+
+#[test]
+fn catena_7_8_un_conflitto_nelle_voci_sospese_si_scrive_nella_stessa_transazione() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    data::write_switch(&store, "note", &policy::Switch::new(true, Some("pc0000000001".into()), g('1'), Some(data::GENESIS.into()))).unwrap();
+    let peer = identity::peer_by_device(&store.conn(), "tel000000001").unwrap().unwrap();
+    // Una scelta in conflitto arrivata con l'orologio avanti: resta sospesa…
+    let theirs = switch_doc("note", json!({ "attiva": true, "sorgente": "tel000000001", "generazione": g('2'), "base": data::GENESIS }), "tel000000001", 0);
+    let futuro = crate::store::wall_ms() + 600_000;
+    store.conn().execute(
+        "INSERT INTO sync_held (peer, ns, collection, id, data, hlc, deleted) VALUES (?1, 'app', 'sync_skill', 'note', ?2, ?3, 0)",
+        rusqlite::params![peer.public, serde_json::to_string(theirs.data.as_ref().unwrap()).unwrap(), theirs.hlc],
+    ).unwrap();
+    // …e si riapplica quando la sua ora arriva: il documento del conflitto c'è già.
+    let ctx = data::context(&store.conn(), store.device_id(), &peer, &[], &[]).unwrap();
+    let lim = data::Limits { skew_ms: 300_000, held_items: 10_000, held_bytes: 16 << 20 };
+    data::reapply_held(&store, &ctx, &peer, futuro, &lim).unwrap();
+    assert!(store.get("app", "sync_conflict", "note").unwrap().is_some(), "conflitto perso");
+    assert!(data::conflicts(&store.conn()).unwrap().contains("note"));
+}
+
+#[test]
+fn catena_9_spegni_contro_unisci_senza_sorgente_e_un_conflitto() {
+    use data::{switch_fate, SwitchFate::*};
+    // Due chiusure dello stesso conflitto, su due dispositivi: una spegne, l'altra unisce.
+    let spegni = chain(false, None, &[('1', Some('0')), ('3', Some('1'))]);
+    let unisci = chain(true, None, &[('2', Some('0')), ('4', Some('2'))]);
+    assert_eq!(switch_fate(Some(&spegni), &unisci), Conflict);
+    assert_eq!(switch_fate(Some(&unisci), &spegni), Conflict);
+}
+
+#[test]
+fn catena_10_la_stessa_generazione_non_accorcia_la_catena() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    data::write_switch(&store, "note", &chain(true, None, &[('1', Some('0')), ('2', Some('1')), ('3', Some('2'))])).unwrap();
+    // Dalla versione di prima: la stessa generazione, spenta, senza catena, più recente.
+    apply(&store, "tel000000001", vec![switch_doc("note", json!({ "attiva": false, "sorgente": null, "generazione": g('3'), "base": g('2') }), "tel000000001", 1000)]);
+    let s = &data::switches(&store.conn()).unwrap()["note"];
+    assert!(!s.attiva);
+    assert_eq!(s.catena.len(), 3, "catena accorciata");
+}
+
+#[test]
+fn catena_12_chiudere_un_conflitto_non_aggiunge_anelli_che_ci_sono_gia() {
+    let pc = engine("PC", "pc0000000001");
+    // In vigore 2 (base 1); il conflitto è tra 2 e 1, e la 1 è già nella catena come base.
+    data::write_switch(&pc.store, "note", &chain(true, Some("pc0000000001"), &[('2', Some('1'))])).unwrap();
+    pc.store.put("app", "sync_conflict", "note", &json!({ "generazioni": [g('2'), g('1')] })).unwrap();
+    assert!(data::conflicts(&pc.store.conn()).unwrap().contains("note"));
+    pc.set_skill_sync("note", true, Sorgente::Unisci).unwrap();
+    let s = &data::switches(&pc.store.conn()).unwrap()["note"];
+    assert_eq!(s.catena.len(), 2, "{:?}", s.catena);
+    assert_eq!(s.base.as_deref(), Some(g('2').as_str()));
+}
+
+#[tokio::test]
+async fn catena_1_chi_sta_ancora_ricevendo_non_si_sceglie_come_sorgente() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    install(&pc, "note", "1.0.0", "a/b");
+    let skill = json!([{ "id": "note", "versione": "1.0.0", "repository": "a/b" }]).to_string();
+    pc.store.conn().execute("UPDATE sync_peers SET skills = ?1 WHERE device_id = 'tel000000001'", [&skill]).unwrap();
+    // In vigore la generazione 5, che il telefono nel suo ultimo hello non aveva per intero.
+    data::write_switch(&pc.store, "note", &policy::Switch::new(true, Some("pc0000000001".into()), g('5'), Some(data::GENESIS.into()))).unwrap();
+    assert_eq!(pc.set_skill_sync("note", true, Sorgente::Peer("tel000000001".into())).unwrap_err(), SyncError::Waiting);
+    let holds = json!([{ "ns": "skill:note", "generazione": g('5') }]).to_string();
+    pc.store.conn().execute("UPDATE sync_peers SET holds = ?1 WHERE device_id = 'tel000000001'", [&holds]).unwrap();
+    pc.set_skill_sync("note", true, Sorgente::Peer("tel000000001".into())).unwrap();
 }

@@ -24,6 +24,10 @@ pub const PORT: u16 = 47821;
 pub const MAX_INCOMING: usize = 4;
 /// Risposte alla ricerca accettate per domanda.
 pub const MAX_REPLIES: usize = 8;
+/// Per raggiungere un abbinato: la connessione a un indirizzo, poi l'attesa delle risposte
+/// alla ricerca.
+pub const CONNECT: Duration = Duration::from_millis(1500);
+pub const FIND: Duration = Duration::from_millis(1500);
 
 /// La rete su cui si è: interfaccia, indirizzo, prefisso, broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,23 +184,23 @@ pub async fn listen(ip: Ipv4Addr, preferred: Option<u16>) -> std::io::Result<(Tc
 
 /// I due socket UDP della ricerca: uno sull'indirizzo dell'interfaccia (domande all'ultimo
 /// indirizzo noto, risposte) e uno sull'indirizzo di broadcast della sottorete, che riceve
-/// le domande in broadcast. Tutti e due con SO_REUSEADDR e SO_BROADCAST prima del bind.
+/// le domande in broadcast. Con SO_BROADCAST prima del bind.
 pub fn udp_sockets(net: &Network, port: u16) -> std::io::Result<(UdpSocket, Option<UdpSocket>)> {
-    let unicast = udp(SocketAddrV4::new(net.ip, port), false)?;
+    let unicast = udp(SocketAddrV4::new(net.ip, port))?;
     let broadcast = match net.broadcast.filter(|b| *b != net.ip) {
-        Some(b) => Some(udp(SocketAddrV4::new(b, port), true)?),
+        Some(b) => Some(udp(SocketAddrV4::new(b, port))?),
         None => None,
     };
     Ok((unicast, broadcast))
 }
 
-/// SO_REUSEADDR solo sul socket del broadcast, che con quello unicast condivide la porta: in
-/// UDP non controlla l'utente, e un altro utente della macchina potrebbe prendersi le domande
-/// e le risposte rivolte all'indirizzo dell'interfaccia.
-fn udp(addr: SocketAddrV4, reuse: bool) -> std::io::Result<UdpSocket> {
+/// Senza SO_REUSEADDR: su Linux i due socket (interfaccia e broadcast) stanno sulla stessa
+/// porta anche senza, e con l'opzione un altro programma (o un altro utente della macchina)
+/// potrebbe legarsi accanto e prendersi le domande. Chi riaggancia la rete chiude prima i
+/// socket vecchi e poi apre i nuovi.
+fn udp(addr: SocketAddrV4) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    s.set_reuse_address(reuse)?;
     s.set_broadcast(true)?;
     s.set_nonblocking(true)?;
     s.bind(&SocketAddr::V4(addr).into())?;
@@ -208,10 +212,11 @@ pub enum NetEvent {
     /// Una richiesta di abbinamento: il sì o il no dell'utente va in `reply`.
     PairAsk { fingerprint: String, name: String, reply: oneshot::Sender<bool> },
     /// Com'è finito un abbinamento chiesto da qui (`Ok(None)`: l'utente ha detto no).
-    /// `fingerprint`: di quale richiesta si tratta.
-    PairDone { fingerprint: String, result: Result<Option<Peer>, SyncError> },
-    /// Una sessione in entrata, finita.
-    Synced { from: Ipv4Addr, result: Result<super::SessionReport, SyncError> },
+    /// `fingerprint`: di quale richiesta si tratta; `network`: la sottorete su cui è arrivata
+    /// la richiesta (non quella di adesso, che può essere già cambiata).
+    PairDone { fingerprint: String, network: String, result: Result<Option<Peer>, SyncError> },
+    /// Una sessione in entrata, finita, con la sua durata.
+    Synced { from: Ipv4Addr, took: Duration, result: Result<super::SessionReport, SyncError> },
 }
 
 /// Accetta connessioni finché il socket vive. Ogni connessione passa dal tetto; quelle oltre
@@ -227,7 +232,9 @@ pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gat
             continue;
         };
         let IpAddr::V4(from_v4) = from.ip() else { continue };
-        if !net.contains(from_v4) && !from_v4.is_loopback() {
+        // Loopback solo nelle prove (ascolto su loopback): sulla rete vera un altro utente della
+        // macchina occuperebbe i posti partendo da 127.0.0.x.
+        if !net.contains(from_v4) || (from_v4.is_loopback() && !net.ip.is_loopback()) {
             continue;
         }
         if known.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
@@ -239,12 +246,14 @@ pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gat
         };
         let engine = engine.clone();
         let events = events.clone();
+        let cidr = net.cidr();
         tokio::spawn(async move {
             let _permit = permit;
             let _ = stream.set_nodelay(true);
+            let start = Instant::now();
             match engine.accept(stream, from.ip()).await {
                 Ok(Incoming::Synced(report)) => {
-                    let _ = events.send(NetEvent::Synced { from: from_v4, result: Ok(report) });
+                    let _ = events.send(NetEvent::Synced { from: from_v4, took: start.elapsed(), result: Ok(report) });
                 }
                 Ok(Incoming::Pair(pending)) => {
                     let (tx, rx) = oneshot::channel();
@@ -255,12 +264,12 @@ pub async fn serve(engine: Arc<SyncEngine>, listener: TcpListener, gate: Arc<Gat
                     }
                     // Senza risposta entro la validità del codice, vale no.
                     let yes = tokio::time::timeout(engine.opts.limits.pair_valid, rx).await.ok().and_then(Result::ok).unwrap_or(false);
-                    let _ = events.send(NetEvent::PairDone { fingerprint, result: pending.answer(yes).await });
+                    let _ = events.send(NetEvent::PairDone { fingerprint, network: cidr, result: pending.answer(yes).await });
                 }
                 Err(e) => {
                     // Le connessioni rifiutate prima dell'autenticazione non si raccontano.
                     if !matches!(e, SyncError::NotPaired | SyncError::Timeout | SyncError::Disconnected | SyncError::TooSoon | SyncError::CodeExpired | SyncError::CodeInvalid | SyncError::Protocol(_)) {
-                        let _ = events.send(NetEvent::Synced { from: from_v4, result: Err(e) });
+                        let _ = events.send(NetEvent::Synced { from: from_v4, took: start.elapsed(), result: Err(e) });
                     }
                 }
             }
@@ -327,14 +336,15 @@ impl Responder {
         true
     }
 
-    /// Le chiavi di ricerca, dalla copia in memoria se ha meno di `KEYS_TTL`.
-    fn keys(&self, engine: &SyncEngine, now: Instant) -> Vec<(String, [u8; 32])> {
+    /// Le chiavi di ricerca, dalla copia in memoria se ha meno di `KEYS_TTL`; altrimenti da
+    /// `load` (l'archivio), al più una volta ogni `KEYS_TTL` qualunque sia il traffico.
+    fn keys(&self, load: impl FnOnce() -> Vec<(String, [u8; 32])>, now: Instant) -> Vec<(String, [u8; 32])> {
         if let Some((t, k)) = &self.st.lock().unwrap().keys {
             if now.duration_since(*t) < KEYS_TTL {
                 return k.clone();
             }
         }
-        let fresh: Vec<(String, [u8; 32])> = engine.search_keys().unwrap_or_default().into_iter().map(|k| (k.device_id, k.key)).collect();
+        let fresh = load();
         self.st.lock().unwrap().keys = Some((now, fresh.clone()));
         fresh
     }
@@ -349,13 +359,17 @@ impl Responder {
     }
 
     /// Che cosa fare di una domanda arrivata: `Some((device_id, chiave))` se rispondere.
-    fn decide(&self, engine: &SyncEngine, q: &Query, from: Ipv4Addr, now: Instant) -> Option<(String, [u8; 32])> {
-        if !self.admit(from, now) || self.seen(&q.nonce, now) {
-            return None;
-        }
-        let keys = self.keys(engine, now);
+    /// Prima l'etichetta, con le chiavi in memoria (al più 8 etichette per 8 abbinati: 64 MAC):
+    /// così le domande false, quante che siano, non consumano i limiti di quelle vere. Poi,
+    /// solo per le domande autenticate, una al secondo per mittente, 20 al secondo in tutto
+    /// e mai due volte lo stesso nonce.
+    pub(crate) fn decide(&self, load: impl FnOnce() -> Vec<(String, [u8; 32])>, q: &Query, from: Ipv4Addr, now: Instant) -> Option<(String, [u8; 32])> {
+        let keys = self.keys(load, now);
         let (device, key) = q.matching(&keys, from)?;
         let hit = (device.to_string(), *key);
+        if self.seen(&q.nonce, now) || !self.admit(from, now) {
+            return None;
+        }
         self.remember(q.nonce, now);
         Some(hit)
     }
@@ -377,7 +391,8 @@ pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: 
             continue;
         }
         let Some(q) = Query::parse(&buf[..n]) else { continue };
-        let Some((device, key)) = responder.decide(&engine, &q, *from.ip(), Instant::now()) else { continue };
+        let load = || engine.search_keys().unwrap_or_default().into_iter().map(|k| (k.device_id, k.key)).collect();
+        let Some((device, key)) = responder.decide(load, &q, *from.ip(), Instant::now()) else { continue };
         on_seen(&device, SocketAddrV4::new(*from.ip(), q.port));
         let reply = Reply::new(&key, &q.nonce, net.ip, tcp_port);
         let _ = sock.send_to(&reply.to_bytes(), from).await;
@@ -387,7 +402,9 @@ pub async fn answer_queries(engine: Arc<SyncEngine>, sock: Arc<UdpSocket>, net: 
 /// Cerca gli abbinati: una domanda a `targets` (gli ultimi indirizzi noti e il broadcast della
 /// sottorete), poi le risposte per `wait`. Restituisce, per device_id, l'indirizzo TCP; solo
 /// risposte autenticate e dalla stessa sottorete, al più `MAX_REPLIES`.
-pub async fn find(engine: &SyncEngine, sock: &UdpSocket, net: &Network, tcp_port: u16, targets: &[SocketAddrV4], wait: Duration) -> Result<HashMap<String, SocketAddrV4>, SyncError> {
+/// `want`: il dispositivo cercato; appena risponde lui la ricerca finisce (gli altri trovati
+/// fin lì tornano anche loro, come candidati).
+pub async fn find(engine: &SyncEngine, sock: &UdpSocket, net: &Network, tcp_port: u16, targets: &[SocketAddrV4], wait: Duration, want: Option<&str>) -> Result<HashMap<String, SocketAddrV4>, SyncError> {
     let keys: Vec<(String, [u8; 32])> = engine.search_keys()?.into_iter().map(|k| (k.device_id, k.key)).collect();
     let mut found = HashMap::new();
     if keys.is_empty() {
@@ -415,9 +432,104 @@ pub async fn find(engine: &SyncEngine, sock: &UdpSocket, net: &Network, tcp_port
         let Some(r) = Reply::parse(&buf[..n]) else { continue };
         if let Some((device, _)) = keys.iter().find(|(_, k)| r.verify(k, &nonce, *from.ip())) {
             found.insert(device.clone(), SocketAddrV4::new(*from.ip(), r.port));
+            if want.is_some_and(|w| w == device) {
+                break;
+            }
         }
     }
     Ok(found)
+}
+
+/// Per quale strada si è raggiunto un abbinato.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// L'ultimo indirizzo noto, salvato.
+    Ultimo,
+    /// Un indirizzo imparato dalla ricerca (una sua domanda, o una risposta a un'altra
+    /// ricerca), non ancora salvato.
+    Candidato,
+    /// Una ricerca fatta adesso (broadcast e ultimo indirizzo).
+    Ricerca,
+}
+
+/// Come raggiungere un abbinato da qui.
+pub struct Reach<'a> {
+    pub net: &'a Network,
+    /// La porta TCP su cui si ascolta qui (va nelle domande della ricerca).
+    pub port: u16,
+    pub candidate: Option<SocketAddrV4>,
+    /// Se cercare in rete quando gli indirizzi non bastano (non su loopback).
+    pub search: bool,
+    /// Altri indirizzi a cui mandare la domanda, oltre al broadcast e all'ultimo noto.
+    pub targets: Vec<SocketAddrV4>,
+}
+
+/// Com'è andato un tentativo di sessione con un abbinato.
+pub struct Attempt {
+    /// La strada dell'ultima connessione provata, e il suo indirizzo.
+    pub via: Option<Via>,
+    pub addr: Option<SocketAddrV4>,
+    pub result: Result<super::SessionReport, SyncError>,
+    /// Gli altri abbinati che hanno risposto alla ricerca: candidati, non salvati.
+    pub found: HashMap<String, SocketAddrV4>,
+}
+
+/// Una sessione con un abbinato: l'ultimo indirizzo noto, poi il candidato, poi la ricerca.
+/// Un indirizzo nuovo (candidato o ricerca) si salva **solo dopo una sessione riuscita**:
+/// se fallisce resta quello di prima. Si passa alla strada dopo solo se l'errore è arrivato
+/// prima degli hello (nessuno, o qualcun altro, a quell'indirizzo); dopo, no. Chi chiama tiene
+/// gli altri trovati (`Attempt::found`) come candidati.
+pub async fn sync_peer(engine: &SyncEngine, peer: &Peer, r: Reach<'_>) -> Attempt {
+    let saved: Option<SocketAddrV4> = peer.addr.as_deref().and_then(|a| a.parse().ok()).filter(|a: &SocketAddrV4| r.net.contains(*a.ip()) || a.ip().is_loopback());
+    let mut out = Attempt { via: None, addr: None, result: Err(SyncError::Disconnected), found: HashMap::new() };
+    let mut tried: Vec<SocketAddrV4> = Vec::new();
+    let routes = [(Via::Ultimo, saved), (Via::Candidato, r.candidate.filter(|c| r.net.contains(*c.ip()) || c.ip().is_loopback()))];
+    for (via, addr) in routes {
+        let Some(addr) = addr.filter(|a| !tried.contains(a)) else { continue };
+        tried.push(addr);
+        if try_at(engine, peer, via, addr, saved, &mut out).await {
+            return out;
+        }
+    }
+    if r.search {
+        if let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(r.net.ip, 0)).await {
+            let _ = sock.set_broadcast(true);
+            let mut targets: Vec<SocketAddrV4> = r.net.broadcast.map(|b| SocketAddrV4::new(b, PORT)).into_iter().collect();
+            targets.extend(saved.map(|a| SocketAddrV4::new(*a.ip(), PORT)));
+            targets.extend(r.targets.iter().copied());
+            if let Ok(mut found) = find(engine, &sock, r.net, r.port, &targets, FIND, Some(&peer.device_id)).await {
+                let mine = found.remove(&peer.device_id);
+                out.found = found;
+                if let Some(addr) = mine.filter(|a| !tried.contains(a)) {
+                    try_at(engine, peer, Via::Ricerca, addr, saved, &mut out).await;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Una sessione a `addr`. `true` se il tentativo è finito (riuscito, o fallito dopo gli
+/// hello); `false` se conviene provare la strada dopo.
+async fn try_at(engine: &SyncEngine, peer: &Peer, via: Via, addr: SocketAddrV4, saved: Option<SocketAddrV4>, out: &mut Attempt) -> bool {
+    out.via = Some(via);
+    out.addr = Some(addr);
+    let stream = match connect(addr, CONNECT).await {
+        Ok(s) => s,
+        Err(e) => {
+            out.result = Err(e);
+            return false;
+        }
+    };
+    let (result, hello) = engine.sync_with_attempt(stream, &peer.device_id).await;
+    if result.is_ok() && saved != Some(addr) {
+        let _ = engine.set_peer_network(&peer.device_id, None, Some(&addr.to_string()));
+    }
+    // Si cambia strada solo se a quell'indirizzo non c'era nessuno, o qualcun altro: la
+    // connessione cade, l'handshake non riesce o la chiave non è la sua, prima degli hello.
+    let elsewhere = !hello && matches!(result, Err(SyncError::Timeout | SyncError::Disconnected | SyncError::Protocol(_) | SyncError::Identity));
+    out.result = result;
+    !elsewhere
 }
 
 /// Apre la connessione verso un abbinato, entro `wait`.
@@ -469,6 +581,7 @@ mod tests {
             network: network.map(String::from),
             addr: None,
             suspended_via: None,
+            holds: vec![],
         }
     }
 
@@ -551,6 +664,25 @@ mod tests {
         let t3 = t2 + Duration::from_millis(1950);
         assert!(!r.admit(ip(99_999), t3), "un mittente nuovo, a mappa piena");
         assert!(r.admit(ip(1000), t3), "uno già visto, passato il secondo");
+    }
+
+    #[test]
+    fn le_domande_false_non_consumano_i_limiti_di_quelle_vere() {
+        let key = [7u8; 32];
+        let vero = Ipv4Addr::new(192, 168, 1, 30);
+        let r = responder(&[("tel", key)]);
+        let t = Instant::now();
+        let mai = || -> Vec<(String, [u8; 32])> { unreachable!("le chiavi sono in memoria") };
+        // Una raffica di domande con etichette inventate, da mittenti falsificati (anche dal
+        // suo indirizzo): nessuna risposta, e nessun limite consumato.
+        for i in 0..200u32 {
+            let falsa = Query::new(&[[9; 32]], [i as u8; 16], Ipv4Addr::from(0x0a00_0000 + i), 47821);
+            assert!(r.decide(mai, &falsa, Ipv4Addr::from(0x0a00_0000 + i), t).is_none());
+            assert!(r.decide(mai, &query(200, &[9; 32], vero), vero, t).is_none());
+        }
+        assert!(r.decide(mai, &query(1, &key, vero), vero, t).is_some(), "la domanda vera passa");
+        // La stessa, ripetuta: no.
+        assert!(r.decide(mai, &query(1, &key, vero), vero, t + Duration::from_secs(2)).is_none());
     }
 
     #[test]

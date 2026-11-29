@@ -28,9 +28,11 @@ const QUIET: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Ogni quanto si guarda se la rete è cambiata (DHCP, sospensione).
 const NET_CHECK: Duration = Duration::from_secs(5);
-/// Per trovare un abbinato: la connessione all'ultimo indirizzo noto, poi la ricerca.
-const CONNECT: Duration = Duration::from_millis(1500);
-const FIND: Duration = Duration::from_millis(1500);
+/// Quanto aspetta «Sincronizza ora» l'esito della sua sessione: poi risponde «in corso» e la
+/// sessione continua (la pagina segue lo stato del dispositivo).
+const TAP_WAIT: Duration = Duration::from_secs(30);
+/// Dopo una scelta cambiata, la sessione si rifà con chi l'ha mandata (non con tutti).
+const RERUN_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "tipo", rename_all = "snake_case")]
@@ -43,6 +45,10 @@ pub enum DeviceState {
     InCorso,
     NonRaggiungibile,
     Rifiutato,
+    /// Versioni del protocollo diverse: va aggiornato Personal (qui o lì).
+    Versione,
+    /// Un altro errore, con il codice dell'elenco chiuso.
+    Errore { codice: String },
     Orologio { minuti: u64, avanti: bool },
     Rimosso,
     /// Un altro abbinato chiede di rimuoverlo: in attesa della conferma dell'utente.
@@ -63,12 +69,27 @@ pub enum Silent {
     NessunAbbinato,
     /// La rete è quella giusta, ma non si riesce ad aprire la porta.
     AscoltoFallito,
+    /// Si ascolta, ma i socket della ricerca non si aprono: gli altri non ci trovano se
+    /// cambiamo indirizzo. Si riprova a ogni controllo della rete.
+    RicercaNonDisponibile,
 }
+
+/// Perché parte una sessione in uscita (per la riga di registro).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Motivo {
+    Avvio,
+    Calendario,
+    Modifica,
+    Tocco,
+    Rerun,
+}
+
+type Reply = oneshot::Sender<std::result::Result<(), SyncError>>;
 
 enum Poke {
     Now,
-    /// Solo con quel dispositivo.
-    One(String),
+    /// Solo con quel dispositivo; con `Reply`, chi ha toccato «Sincronizza ora» aspetta l'esito.
+    One(String, Motivo, Option<Reply>),
     Changed,
     Net,
 }
@@ -97,6 +118,11 @@ struct HubState {
     /// Chi risponde alla ricerca su questa rete: le chiavi si rileggono dopo un abbinamento
     /// o una revoca.
     responder: Option<Arc<net::Responder>>,
+    /// Indirizzi imparati dalla ricerca e non ancora provati: si salvano solo dopo una
+    /// sessione riuscita.
+    candidates: HashMap<String, SocketAddrV4>,
+    /// L'ultima sessione riuscita con ciascuno (anche se l'ultimo tentativo è fallito).
+    last_ok: HashMap<String, i64>,
     ask: Option<Ask>,
     next_ask: u64,
     join: Option<JoinView>,
@@ -275,7 +301,10 @@ impl Hub {
         let want = net.ok().filter(|_| silent.is_none());
         let same = {
             let mut st = self.st.lock().unwrap();
-            let same = st.network == want && (want.is_none() || st.listening.is_some());
+            // Sulla rete vera serve anche chi risponde alla ricerca: se i suoi socket non si
+            // erano aperti, si riprova.
+            let complete = st.listening.is_some() && (want.as_ref().is_some_and(|n| n.ip.is_loopback()) || st.responder.is_some());
+            let same = st.network == want && (want.is_none() || complete);
             if same && want.is_none() && st.silent != silent {
                 st.silent = silent;
                 drop(st);
@@ -290,12 +319,16 @@ impl Hub {
         let old: Vec<JoinHandle<()>> = {
             let mut st = self.st.lock().unwrap();
             st.listening = None;
+            st.responder = None;
             st.silent = silent;
             st.network = want.clone();
             std::mem::take(&mut st.tasks)
         };
+        // Si aspetta che i compiti vecchi siano chiusi (con i loro socket) prima di aprire i
+        // nuovi sulla stessa porta.
         for t in old {
             t.abort();
+            let _ = t.await;
         }
         let Some(net) = want else {
             self.emit();
@@ -324,10 +357,14 @@ impl Hub {
             if let Ok((unicast, broadcast)) = net::udp_sockets(&net, net::PORT) {
                 let r = net::Responder::new();
                 responder = Some(r.clone());
+                // Chi ci cerca ci dice dov'è: un candidato, che si salva solo dopo una sessione
+                // riuscita a quell'indirizzo.
                 let seen: Arc<dyn Fn(&str, SocketAddrV4) + Send + Sync> = {
-                    let eng = self.eng.clone();
+                    let hub = Arc::downgrade(self);
                     Arc::new(move |device: &str, addr: SocketAddrV4| {
-                        let _ = eng.set_peer_network(device, None, Some(&addr.to_string()));
+                        if let Some(h) = hub.upgrade() {
+                            h.st.lock().unwrap().candidates.insert(device.to_string(), addr);
+                        }
                     })
                 };
                 for sock in std::iter::once(unicast).chain(broadcast) {
@@ -338,77 +375,72 @@ impl Hub {
         {
             let mut st = self.st.lock().unwrap();
             st.listening = Some((net.ip, port));
-            st.silent = None;
+            st.silent = (responder.is_none() && !net.ip.is_loopback()).then_some(Silent::RicercaNonDisponibile);
             st.tasks = tasks;
             st.responder = responder;
         }
         self.emit();
     }
 
-    /// Trova l'indirizzo di un abbinato: l'ultimo noto, poi la ricerca sulla sottorete.
-    async fn reach(&self, peer: &Peer, net: &Network, port: u16, skip_last: bool) -> Option<tokio::net::TcpStream> {
-        let last: Option<SocketAddrV4> = peer.addr.as_deref().and_then(|a| a.parse().ok()).filter(|a: &SocketAddrV4| net.contains(*a.ip()) || a.ip().is_loopback());
-        if let Some(a) = last.filter(|_| !skip_last) {
-            if let Ok(s) = net::connect(a, CONNECT).await {
-                return Some(s);
-            }
-        }
-        if net.ip.is_loopback() {
-            return None;
-        }
-        let sock = tokio::net::UdpSocket::bind(SocketAddrV4::new(net.ip, 0)).await.ok()?;
-        sock.set_broadcast(true).ok()?;
-        let mut targets: Vec<SocketAddrV4> = net.broadcast.map(|b| SocketAddrV4::new(b, net::PORT)).into_iter().collect();
-        if let Some(a) = last {
-            targets.push(SocketAddrV4::new(*a.ip(), net::PORT));
-        }
-        let found = net::find(&self.eng, &sock, net, port, &targets, FIND).await.ok()?;
-        let a = *found.get(&peer.device_id)?;
-        let _ = self.eng.set_peer_network(&peer.device_id, None, Some(&a.to_string()));
-        net::connect(a, CONNECT).await.ok()
-    }
-
-    /// Una sessione con ogni abbinato raggiungibile da questa rete. `true`: rifarla presto.
-    async fn sync_all(self: &Arc<Self>, only: Option<&str>) -> bool {
+    /// Una sessione con ogni abbinato raggiungibile da questa rete (o solo con `only`). Per
+    /// ciascuno, l'esito; e chi ha mandato una scelta cambiata (`rerun`), da risentire presto.
+    async fn sync_all(self: &Arc<Self>, only: Option<&str>, motivo: Motivo) -> (Vec<String>, HashMap<String, std::result::Result<(), SyncError>>) {
+        let mut reruns = Vec::new();
+        let mut results = HashMap::new();
         let (net, port) = {
             let st = self.st.lock().unwrap();
             match (&st.network, st.listening) {
                 (Some(n), Some((_, p))) => (n.clone(), p),
-                _ => return false,
+                _ => return (reruns, results),
             }
         };
         let cidr = net.cidr();
-        let mut again = false;
         for peer in self.eng.peers().unwrap_or_default() {
             // Solo gli abbinati di questa rete: altrove non si cercano nemmeno.
             let here = peer.network.as_deref() == Some(cidr.as_str()) || net.ip.is_loopback();
             if peer.revoked || peer.suspended_via.is_some() || !here || only.is_some_and(|o| o != peer.device_id) {
                 continue;
             }
+            let (prev, candidate) = {
+                let st = self.st.lock().unwrap();
+                (st.devices.get(&peer.device_id).cloned(), st.candidates.get(&peer.device_id).copied())
+            };
             self.set_device(&peer.device_id, DeviceState::InCorso);
-            let mut state = DeviceState::NonRaggiungibile;
-            // Se all'ultimo indirizzo noto risponde qualcun altro (l'indirizzo è passato a
-            // un'altra macchina), si rifà la ricerca.
-            for skip_last in [false, true] {
-                let Some(stream) = self.reach(&peer, &net, port, skip_last).await else { break };
-                match self.eng.sync_with(stream, &peer.device_id).await {
-                    Ok(r) => {
-                        again |= r.rerun;
-                        state = done(&r);
-                        break;
-                    }
-                    Err(e @ (SyncError::Disconnected | SyncError::Timeout | SyncError::Protocol(_) | SyncError::Identity)) if !skip_last && !net.ip.is_loopback() => {
-                        state = state_of(&e);
-                    }
-                    Err(e) => {
-                        state = state_of(&e);
-                        break;
-                    }
+            let start = Instant::now();
+            let reach = net::Reach { net: &net, port, candidate, search: !net.ip.is_loopback(), targets: vec![] };
+            let a = net::sync_peer(&self.eng, &peer, reach).await;
+            log_line("uscita", Some(motivo), &peer.device_id, a.via, a.addr, start.elapsed(), &a.result);
+            {
+                let mut st = self.st.lock().unwrap();
+                if a.result.is_ok() {
+                    st.candidates.remove(&peer.device_id);
                 }
+                st.candidates.extend(a.found);
             }
-            self.set_device(&peer.device_id, state);
+            match &a.result {
+                Ok(r) => {
+                    if r.rerun {
+                        reruns.push(peer.device_id.clone());
+                    }
+                    self.st.lock().unwrap().last_ok.insert(peer.device_id.clone(), now_ms() as i64);
+                    self.set_device(&peer.device_id, done(r));
+                }
+                // Una sessione con lui c'è già (in entrata): lo stato resta quello di prima.
+                Err(SyncError::Busy) => self.set_device(&peer.device_id, prev.unwrap_or(DeviceState::Mai)),
+                Err(e) => self.set_device(&peer.device_id, state_of(e)),
+            }
+            results.insert(peer.device_id.clone(), a.result.map(|_| ()));
         }
-        again
+        (reruns, results)
+    }
+
+    /// Fra `RERUN_AFTER`, una sessione solo con `id`.
+    fn rerun_later(&self, id: String) {
+        let poke = self.poke.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(RERUN_AFTER).await;
+            let _ = poke.send(Poke::One(id, Motivo::Rerun, None));
+        });
     }
 
     fn on_event(self: &Arc<Self>, ev: NetEvent) {
@@ -424,7 +456,7 @@ impl Hub {
                 };
                 let _ = self.app.emit("sync-pair-request", json!({ "id": id }));
             }
-            NetEvent::PairDone { fingerprint, result } => {
+            NetEvent::PairDone { fingerprint, network, result } => {
                 {
                     // Solo la richiesta di cui si tratta: una nuova, arrivata nel frattempo, resta.
                     let mut st = self.st.lock().unwrap();
@@ -434,27 +466,47 @@ impl Hub {
                 }
                 self.forget_keys();
                 if let Ok(Some(p)) = result {
-                    // La rete di adesso: quella dell'ascolto può essere già stata azzerata
-                    // (l'offerta si chiude con il sì, e il controllo della rete può passare prima).
-                    let cidr = self.st.lock().unwrap().network.as_ref().map(Network::cidr).or_else(|| current_network().map(|n| n.cidr()));
-                    let _ = self.eng.set_peer_network(&p.device_id, cidr.as_deref(), None);
+                    // La rete su cui è arrivata la richiesta (quella di adesso può essere cambiata).
+                    let _ = self.eng.set_peer_network(&p.device_id, Some(&network), None);
                     self.set_device(&p.device_id, DeviceState::Mai);
                 }
                 self.emit();
             }
-            NetEvent::Synced { result, .. } => {
+            NetEvent::Synced { from, took, result } => {
+                let peer = result.as_ref().map(|r| r.peer.clone()).unwrap_or_default();
+                log_line("entrata", None, &peer, None, Some(SocketAddrV4::new(from, 0)), took, &result);
                 if let Ok(r) = &result {
                     if !r.peer.is_empty() {
+                        self.st.lock().unwrap().last_ok.insert(r.peer.clone(), now_ms() as i64);
                         self.set_device(&r.peer, done(r));
-                    }
-                    if r.rerun {
-                        let _ = self.poke.send(Poke::Now);
+                        // La scelta nuova si completa con chi l'ha mandata, non con tutti: gli
+                        // altri la ricevono al loro giro.
+                        if r.rerun {
+                            self.rerun_later(r.peer.clone());
+                        }
                     }
                 }
                 self.emit();
             }
         }
     }
+}
+
+/// Una riga su stderr per ogni sessione (solo nella build di sviluppo, come tutto questo
+/// modulo): chi l'ha aperta e perché, per quale strada, l'indirizzo, la durata, l'esito.
+/// Niente dati, chiavi o nomi scritti dall'altro: il dispositivo è il suo `device_id`.
+fn log_line(dir: &str, motivo: Option<Motivo>, device: &str, via: Option<net::Via>, addr: Option<SocketAddrV4>, took: Duration, result: &std::result::Result<core::SessionReport, SyncError>) {
+    let ms = now_ms();
+    // «AAAA-MM-GGTHH:MM:SS» in UTC, poi i millesimi.
+    let ora = personal_core::backup::local_time(ms / 1000, 0).map(|(t, _)| t.chars().take(19).collect::<String>()).unwrap_or_default();
+    let esito = match result {
+        Ok(r) => format!("ok mandati={} ricevuti={} applicati={}{}", r.sent, r.received, r.applied, if r.rerun { " rerun" } else { "" }),
+        Err(e) => format!("errore={}", core::code(e)),
+    };
+    let motivo = motivo.map_or("-".to_string(), |m| format!("{m:?}").to_lowercase());
+    let via = via.map_or("-".to_string(), |v| format!("{v:?}").to_lowercase());
+    let addr = addr.map_or("-".to_string(), |a| if a.port() == 0 { a.ip().to_string() } else { a.to_string() });
+    eprintln!("[sync] {ora}.{:03}Z {dir} dispositivo={} motivo={motivo} via={via} indirizzo={addr} durata={}ms {esito}", ms % 1000, if device.is_empty() { "-" } else { device }, took.as_millis());
 }
 
 /// Lo stato dopo una sessione finita: «Sincronizzato», o «in parte» con i motivi.
@@ -472,7 +524,37 @@ fn state_of(e: &SyncError) -> DeviceState {
         SyncError::Clock { minuti, avanti, .. } => DeviceState::Orologio { minuti: *minuti, avanti: *avanti },
         SyncError::Removed => DeviceState::Rimosso,
         SyncError::Refused | SyncError::NotPaired | SyncError::Identity | SyncError::Suspended => DeviceState::Rifiutato,
-        _ => DeviceState::NonRaggiungibile,
+        SyncError::Update { .. } => DeviceState::Versione,
+        SyncError::Timeout | SyncError::Disconnected | SyncError::Protocol(_) => DeviceState::NonRaggiungibile,
+        e => DeviceState::Errore { codice: core::code(e).to_string() },
+    }
+}
+
+/// Le sessioni in coda, accorpate: più tocchi sullo stesso dispositivo sono una sessione sola.
+#[derive(Default)]
+struct Batch {
+    now: bool,
+    net: bool,
+    changed: bool,
+    ones: Vec<(String, Motivo, Vec<Reply>)>,
+}
+
+impl Batch {
+    fn add(&mut self, p: Poke) {
+        match p {
+            Poke::Now => self.now = true,
+            Poke::Net => self.net = true,
+            Poke::Changed => self.changed = true,
+            Poke::One(id, motivo, reply) => match self.ones.iter_mut().find(|(i, _, _)| *i == id) {
+                Some((_, m, replies)) => {
+                    if motivo == Motivo::Tocco {
+                        *m = Motivo::Tocco;
+                    }
+                    replies.extend(reply);
+                }
+                None => self.ones.push((id, motivo, reply.into_iter().collect())),
+            },
+        }
     }
 }
 
@@ -488,6 +570,7 @@ async fn run(hub: Arc<Hub>, mut pokes: mpsc::UnboundedReceiver<Poke>) {
     });
     hub.check_network(&ev_tx).await;
     let mut next_sync = Instant::now();
+    let mut started = false;
     let mut first_change: Option<Instant> = None;
     let mut last_change = Instant::now();
     let mut net_tick = tokio::time::interval(NET_CHECK);
@@ -499,22 +582,47 @@ async fn run(hub: Arc<Hub>, mut pokes: mpsc::UnboundedReceiver<Poke>) {
         };
         tokio::select! {
             _ = tokio::time::sleep_until(due.into()) => {
+                let motivo = if !started { Motivo::Avvio } else if first_change.is_some() && due < next_sync { Motivo::Modifica } else { Motivo::Calendario };
+                started = true;
                 first_change = None;
-                let again = hub.sync_all(None).await;
-                next_sync = Instant::now() + if again { Duration::from_secs(2) } else { EVERY };
-            }
-            Some(p) = pokes.recv() => match p {
-                Poke::Now => next_sync = Instant::now(),
-                Poke::One(id) => {
-                    if hub.sync_all(Some(&id)).await {
-                        next_sync = next_sync.min(Instant::now() + Duration::from_secs(2));
-                    }
+                let (reruns, _) = hub.sync_all(None, motivo).await;
+                for id in reruns {
+                    hub.rerun_later(id);
                 }
-                Poke::Changed => {
+                next_sync = Instant::now() + EVERY;
+            }
+            Some(p) = pokes.recv() => {
+                let mut batch = Batch::default();
+                batch.add(p);
+                while let Ok(p) = pokes.try_recv() {
+                    batch.add(p);
+                }
+                if batch.changed {
                     last_change = Instant::now();
                     first_change.get_or_insert(last_change);
                 }
-                Poke::Net => hub.check_network(&ev_tx).await,
+                if batch.net {
+                    hub.check_network(&ev_tx).await;
+                }
+                if batch.now {
+                    next_sync = Instant::now();
+                }
+                for (id, motivo, replies) in batch.ones {
+                    let (reruns, mut results) = hub.sync_all(Some(&id), motivo).await;
+                    let result = results.remove(&id).unwrap_or(Err(SyncError::Disconnected));
+                    // Un tocco riuscito con l'unico abbinato attivo ha già portato le modifiche
+                    // in attesa: non serve un'altra sessione fra 5 s.
+                    let active = hub.eng.peers().unwrap_or_default().iter().filter(|p| !p.revoked && p.suspended_via.is_none()).count();
+                    if motivo == Motivo::Tocco && result.is_ok() && active == 1 {
+                        first_change = None;
+                    }
+                    for r in replies {
+                        let _ = r.send(result.clone());
+                    }
+                    for id in reruns {
+                        hub.rerun_later(id);
+                    }
+                }
             },
             _ = net_tick.tick() => hub.check_network(&ev_tx).await,
         }
@@ -527,7 +635,7 @@ fn hub() -> Result<Arc<Hub>> {
 
 // ---- Comandi ---------------------------------------------------------------------------
 
-fn device_json(p: &Peer, st: Option<&DeviceState>, store: &Store, names: &HashMap<String, String>) -> Value {
+fn device_json(p: &Peer, st: Option<&DeviceState>, last_ok: Option<i64>, store: &Store, names: &HashMap<String, String>) -> Value {
     // Scritta dall'altro: solo i valori conosciuti.
     let platform = store
         .get(NS_APP, "devices", &p.device_id)
@@ -539,7 +647,7 @@ fn device_json(p: &Peer, st: Option<&DeviceState>, store: &Store, names: &HashMa
         (Some(via), false) => DeviceState::Sospeso { da: names.get(via).cloned().unwrap_or_else(|| "Un altro dispositivo".into()) },
         (None, false) => st.cloned().unwrap_or(DeviceState::Mai),
     };
-    json!({ "id": p.device_id, "nome": p.name, "piattaforma": platform, "stato": stato })
+    json!({ "id": p.device_id, "nome": p.name, "piattaforma": platform, "stato": stato, "ultimoOk": last_ok })
 }
 
 #[tauri::command]
@@ -547,18 +655,28 @@ pub fn sync_status(state: State<'_, AppState>, token: String) -> Result<Value> {
     state.session.check(&token)?;
     let h = hub()?;
     let peers = h.eng.peers().map_err(err)?;
-    let st = h.st.lock().unwrap();
-    let names: HashMap<String, String> = peers.iter().map(|p| (p.device_id.clone(), p.name.clone())).collect();
-    let devices: Vec<Value> = peers.iter().filter(|p| !p.revoked).map(|p| device_json(p, st.devices.get(&p.device_id), &state.store, &names)).collect();
     let log: Vec<Value> = h.eng.log().map_err(err)?.into_iter().map(|e| json!({ "quando": e.quando, "tipo": e.tipo, "dispositivo": e.dispositivo, "skill": e.skill, "volte": e.volte, "via": e.via })).collect();
+    let held = h.eng.held_count().map_err(err)?;
+    // Lo stato dell'hub si copia e si lascia: le letture dell'archivio non lo tengono preso.
+    let (devices, listening, silent, ask, join) = {
+        let st = h.st.lock().unwrap();
+        (st.devices.clone(), st.listening, st.silent, st.ask.as_ref().map(|a| a.id), st.join.clone())
+    };
+    let last_ok = h.st.lock().unwrap().last_ok.clone();
+    let names: HashMap<String, String> = peers.iter().map(|p| (p.device_id.clone(), p.name.clone())).collect();
+    let devices: Vec<Value> = peers
+        .iter()
+        .filter(|p| !p.revoked)
+        .map(|p| device_json(p, devices.get(&p.device_id), last_ok.get(&p.device_id).copied().or(p.last_sync), &state.store, &names))
+        .collect();
     Ok(json!({
         "disponibile": true,
-        "ascolto": st.listening.map(|(ip, port)| json!({ "indirizzo": ip.to_string(), "porta": port })),
-        "silenzio": st.silent,
+        "ascolto": listening.map(|(ip, port)| json!({ "indirizzo": ip.to_string(), "porta": port })),
+        "silenzio": silent,
         "dispositivi": devices,
-        "richiesta": st.ask.as_ref().map(|a| a.id),
-        "unione": st.join,
-        "sospese": h.eng.held_count().map_err(err)?,
+        "richiesta": ask,
+        "unione": join,
+        "sospese": held,
         "registro": log,
     }))
 }
@@ -648,6 +766,9 @@ pub fn sync_pair_answer(state: State<'_, AppState>, token: String, id: u64, impr
 pub async fn sync_pair_join(state: State<'_, AppState>, token: String, codice: String) -> Result<Value> {
     state.session.check(&token)?;
     let h = hub()?;
+    // L'esito di un abbinamento di prima (con la sua impronta) non resta a schermo.
+    h.st.lock().unwrap().join = None;
+    h.emit();
     let code = core::PairCode::parse(&codice).ok_or_else(|| Error::invalid("codice_non_valido: codice non valido"))?;
     let addr = SocketAddrV4::new(code.addrs[0], code.port);
     let stream = net::connect(addr, Duration::from_secs(3)).await.map_err(err)?;
@@ -668,6 +789,7 @@ pub async fn sync_pair_join(state: State<'_, AppState>, token: String, codice: S
         let esito = match joining.finish().await {
             Ok(p) => {
                 let cidr = current_network().map(|n| n.cidr());
+                // L'indirizzo è quello del codice, a cui ci si è appena collegati e abbinati.
                 let _ = hub2.eng.set_peer_network(&p.device_id, cidr.as_deref(), Some(&addr.to_string()));
                 hub2.st.lock().unwrap().devices.insert(p.device_id.clone(), DeviceState::Mai);
                 hub2.forget_keys();
@@ -684,20 +806,44 @@ pub async fn sync_pair_join(state: State<'_, AppState>, token: String, codice: S
     Ok(json!({ "impronta": fp }))
 }
 
+/// «Sincronizza ora»: con un dispositivo, aspetta l'esito di quella sessione (al più
+/// `TAP_WAIT`, poi «in corso») e lo restituisce, così un tocco fallito lo dice anche se poco
+/// dopo una sessione automatica riesce. Senza dispositivo: tutti, senza aspettare.
 #[tauri::command]
-pub fn sync_now(state: State<'_, AppState>, token: String, id: Option<String>) -> Result<()> {
+pub async fn sync_now(state: State<'_, AppState>, token: String, id: Option<String>) -> Result<Value> {
     state.session.check(&token)?;
     let h = hub()?;
-    match id {
-        Some(id) => {
-            h.eng.peers().map_err(err)?.iter().find(|p| p.device_id == id && !p.revoked).ok_or_else(|| Error::invalid("non_trovato: dispositivo"))?;
-            let _ = h.poke.send(Poke::One(id));
-        }
-        None => {
-            let _ = h.poke.send(Poke::Now);
-        }
+    let (listening, network, silent) = {
+        let st = h.st.lock().unwrap();
+        (st.listening, st.network.clone(), st.silent)
+    };
+    let Some(net) = network.filter(|_| listening.is_some()) else {
+        let why = match silent {
+            Some(Silent::ReteDiversa) => "questa non è la rete dell'abbinamento",
+            Some(Silent::NonPrivato) => "questa rete non dà un indirizzo privato",
+            Some(Silent::NessunaRete) => "nessuna rete",
+            _ => "qui non si è in ascolto",
+        };
+        return Err(Error::invalid(format!("non_raggiungibile: {why}")));
+    };
+    let Some(id) = id else {
+        let _ = h.poke.send(Poke::Now);
+        return Ok(json!({ "esito": "avviata" }));
+    };
+    let peer = h.eng.peers().map_err(err)?.into_iter().find(|p| p.device_id == id && !p.revoked).ok_or_else(|| Error::invalid("non_trovato: dispositivo"))?;
+    if peer.suspended_via.is_some() {
+        return Err(err(SyncError::Suspended));
     }
-    Ok(())
+    if !net.ip.is_loopback() && peer.network.as_deref() != Some(net.cidr().as_str()) {
+        return Err(Error::invalid("non_raggiungibile: quel dispositivo è stato abbinato su un'altra rete"));
+    }
+    let (tx, rx) = oneshot::channel();
+    let _ = h.poke.send(Poke::One(id, Motivo::Tocco, Some(tx)));
+    match tokio::time::timeout(TAP_WAIT, rx).await {
+        Ok(Ok(Ok(()))) => Ok(json!({ "esito": "ok" })),
+        Ok(Ok(Err(e))) => Err(err(e)),
+        _ => Ok(json!({ "esito": "in_corso" })),
+    }
 }
 
 #[tauri::command]
@@ -718,7 +864,7 @@ pub fn sync_revocation_answer(state: State<'_, AppState>, token: String, id: Str
     h.forget_keys();
     h.set_device(&id, if si { DeviceState::Rimosso } else { DeviceState::Mai });
     if !si {
-        let _ = h.poke.send(Poke::One(id));
+        let _ = h.poke.send(Poke::One(id, Motivo::Tocco, None));
     }
     Ok(())
 }
@@ -760,7 +906,7 @@ pub fn sync_skills(state: State<'_, AppState>, token: String) -> Result<Vec<Valu
         };
         let backup = h.eng.auto_backups(&s.id).map_err(err)?.pop().map(|(f, t)| json!({ "file": f.to_string_lossy(), "quando": t }));
         let altri: Vec<&String> = s.altri.iter().filter(|(_, p)| *p == PeerSkill::Uguale).map(|(d, _)| d).collect();
-        out.push(json!({ "id": s.id, "attiva": s.attiva, "stato": stato, "altri": altri, "backup": backup, "backupPieno": s.backup_pieno }));
+        out.push(json!({ "id": s.id, "attiva": s.attiva, "stato": stato, "altri": altri, "nonPronti": s.non_pronti, "backup": backup, "backupPieno": s.backup_pieno }));
     }
     Ok(out)
 }
@@ -866,7 +1012,7 @@ mod tests {
         let casa = Network { iface: "wlp1s0".into(), ip: Ipv4Addr::new(192, 168, 1, 20), prefix: 24, broadcast: None };
         let mut tel = Peer {
             public: vec![1; 32], device_id: "tel".into(), name: "Telefono".into(), epoch: String::new(), recv_cursor: 0, noskip_until: 0,
-            last_sync: None, skills: vec![], revoked: false, network: Some("192.168.1.0/24".into()), addr: None, suspended_via: None,
+            last_sync: None, skills: vec![], revoked: false, network: Some("192.168.1.0/24".into()), addr: None, suspended_via: None, holds: vec![],
         };
         assert_eq!(silent_on(&Ok(casa.clone()), &[tel.clone()], false), None);
         assert_eq!(silent_on(&Err(Silent::NonPrivato), &[tel.clone()], false), Some(Silent::NonPrivato));
@@ -879,7 +1025,25 @@ mod tests {
     }
 
     #[test]
+    fn i_tocchi_in_coda_si_accorpano() {
+        let mut b = Batch::default();
+        let (t1, _r1) = oneshot::channel();
+        let (t2, _r2) = oneshot::channel();
+        b.add(Poke::One("tel".into(), Motivo::Rerun, None));
+        b.add(Poke::One("tel".into(), Motivo::Tocco, Some(t1)));
+        b.add(Poke::One("tel".into(), Motivo::Tocco, Some(t2)));
+        b.add(Poke::One("tab".into(), Motivo::Rerun, None));
+        b.add(Poke::Changed);
+        assert_eq!(b.ones.len(), 2, "una sessione per dispositivo");
+        let (id, motivo, replies) = &b.ones[0];
+        assert_eq!((id.as_str(), *motivo, replies.len()), ("tel", Motivo::Tocco, 2));
+        assert!(b.changed && !b.now && !b.net);
+    }
+
+    #[test]
     fn lo_stato_di_un_errore() {
+        assert_eq!(state_of(&SyncError::Update { text: "x".into() }), DeviceState::Versione);
+        assert_eq!(state_of(&SyncError::Backup { skill: "note".into() }), DeviceState::Errore { codice: "backup".into() });
         assert_eq!(state_of(&SyncError::Removed), DeviceState::Rimosso);
         assert_eq!(state_of(&SyncError::Clock { peer: "x".into(), minuti: 10, avanti: true }), DeviceState::Orologio { minuti: 10, avanti: true });
         assert_eq!(state_of(&SyncError::Timeout), DeviceState::NonRaggiungibile);

@@ -19,9 +19,12 @@ export type DeviceState =
   | { tipo: "rifiutato" }
   | { tipo: "orologio"; minuti: number; avanti: boolean }
   | { tipo: "rimosso" }
-  | { tipo: "sospeso"; da: string };
+  | { tipo: "sospeso"; da: string }
+  | { tipo: "versione" }
+  | { tipo: "errore"; codice: SyncCode };
 
-export type Device = { id: string; nome: string; piattaforma: string | null; stato: DeviceState };
+/** `ultimoOk`: l'ultima sessione riuscita, anche se l'ultimo tentativo è fallito. */
+export type Device = { id: string; nome: string; piattaforma: string | null; stato: DeviceState; ultimoOk: number | null };
 export type Sorgente = { tipo: "qui" } | { tipo: "peer"; id: string } | { tipo: "unisci" };
 
 export type SkillSync = {
@@ -36,13 +39,18 @@ export type SkillSync = {
     | { tipo: "versioni_diverse"; dispositivo: string; versione: string };
   /** Gli abbinati che hanno la stessa skill (per le scelte). */
   altri: string[];
+  /** Tra gli `altri`, quelli che non hanno ancora per intero i dati in vigore: non si possono scegliere. */
+  nonPronti: string[];
   backup: { file: string; quando: number } | null;
   /** Già 10 backup automatici recenti: una sostituzione non partirebbe. */
   backupPieno: boolean;
 };
 
 /** Perché qui non si ascolta. */
-export type Silent = "nessuna_rete" | "non_privato" | "rete_diversa" | "nessun_abbinato" | "ascolto_fallito";
+export type Silent = "nessuna_rete" | "non_privato" | "rete_diversa" | "nessun_abbinato" | "ascolto_fallito" | "ricerca_non_disponibile";
+
+/** L'esito di «Sincronizza ora» con un dispositivo (un errore arriva come eccezione). */
+export type SyncNow = { esito: "ok" | "in_corso" | "avviata" };
 
 export type LogEntry = { quando: number; tipo: string; dispositivo: string | null; skill: string | null; volte: number; via: string | null };
 

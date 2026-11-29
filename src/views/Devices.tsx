@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Confirm from "../components/Confirm";
 import Icon from "../components/Icon";
-import { minutes, syncMessage, type Device, type DeviceState, type PairOffer, type PairRequest, type Silent, type SyncStatus } from "../lib/sync";
+import { minutes, syncMessage, type Device, type DeviceState, type PairOffer, type PairRequest, type Silent, type SyncNow, type SyncStatus } from "../lib/sync";
 import type { Backend, Installed } from "../lib/types";
 
 type Props = { backend: Backend; dev: boolean; installed: Installed[]; onBack: () => void };
@@ -36,8 +36,15 @@ function describe(s: DeviceState, nome: string, skillName: (id: string) => strin
       return "Sei stato rimosso da questo dispositivo.";
     case "sospeso":
       return `${s.da} chiede di rimuoverlo. Finché non scegli, la sincronizzazione con questo dispositivo è sospesa.`;
+    case "versione":
+      return `Versioni diverse di Personal: aggiornalo qui o su ${nome}.`;
+    case "errore":
+      return `Ultimo tentativo non riuscito (${s.codice}).`;
   }
 }
+
+/** Gli stati in cui l'ultimo tentativo non è riuscito. */
+const FAILED = ["non_raggiungibile", "orologio", "rimosso", "rifiutato", "versione", "errore"];
 
 const LOG: Record<string, string> = {
   abbinamento_accettato: "Abbinamento accettato",
@@ -59,6 +66,7 @@ const SILENT: Record<Silent, string | null> = {
   non_privato: "Questa rete non dà a Personal un indirizzo privato (come 192.168…): qui non ascolta. Succede con alcune reti pubbliche e con i collegamenti del telefono.",
   rete_diversa: "Su questa rete non sei in ascolto: non è quella in cui hai abbinato i dispositivi.",
   ascolto_fallito: "Su questa rete non riesco ad ascoltare: forse un altro programma usa la porta. Riprovo da solo fra poco.",
+  ricerca_non_disponibile: "La ricerca in rete non parte (forse un altro programma usa la porta): se un dispositivo cambia indirizzo non lo ritrovo. Riprovo da solo fra poco.",
 };
 
 /** Il QR, disegnato dalla matrice dei moduli su un canvas (mai come HTML). */
@@ -198,7 +206,7 @@ export default function Devices({ backend, dev, installed, onBack }: Props) {
       <p className="help">
         I dispositivi abbinati si scambiano i dati sulla stessa rete Wi-Fi, cifrati, senza passare da un server.
       </p>
-      {status?.disponibile && !status.ascolto && status.silenzio && SILENT[status.silenzio] && (
+      {status?.disponibile && status.silenzio && SILENT[status.silenzio] && (
         <p className="help is-warn" id="sync-silent">
           {SILENT[status.silenzio]}
         </p>
@@ -220,7 +228,8 @@ export default function Devices({ backend, dev, installed, onBack }: Props) {
                 <div className="device-main">
                   <strong>{d.nome}</strong>
                   {d.piattaforma && <span className="help">{PLATFORM[d.piattaforma] ?? d.piattaforma}</span>}
-                  <span className={"help device-state" + (["non_raggiungibile", "orologio", "rimosso", "rifiutato", "sospeso", "in_parte"].includes(d.stato.tipo) ? " is-warn" : "")}>{describe(d.stato, d.nome, skillName)}</span>
+                  <span className={"help device-state" + ([...FAILED, "sospeso", "in_parte"].includes(d.stato.tipo) ? " is-warn" : "")}>{describe(d.stato, d.nome, skillName)}</span>
+                  {FAILED.includes(d.stato.tipo) && d.ultimoOk && <span className="help">Ultima sincronizzazione riuscita il {when(d.ultimoOk)}.</span>}
                   {d.stato.tipo === "non_raggiungibile" && (
                     <span className="help">Controlla che tutti e due siano sulla stessa Wi-Fi, che il firewall lasci passare Personal e che non sia una rete per ospiti.</span>
                   )}
@@ -236,8 +245,23 @@ export default function Devices({ backend, dev, installed, onBack }: Props) {
                       </button>
                     </>
                   )}
-                  <button type="button" className="btn" disabled={d.stato.tipo === "sospeso"} onClick={() => act(() => backend.syncCall("sync_now", { id: d.id }))}>
-                    Sincronizza ora
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={d.stato.tipo === "sospeso" || d.stato.tipo === "in_corso"}
+                    onClick={() =>
+                      act(async () => {
+                        // Aspetta l'esito di questa sessione: se non riesce lo dice, anche se poco
+                        // dopo ne riesce una automatica.
+                        try {
+                          await backend.syncCall<SyncNow>("sync_now", { id: d.id });
+                        } catch (e) {
+                          throw new Error(`Sincronizza ora con ${d.nome} non riuscito: ${syncMessage(e)}`);
+                        }
+                      })
+                    }
+                  >
+                    {d.stato.tipo === "in_corso" ? "In corso…" : "Sincronizza ora"}
                   </button>
                   <button type="button" className="btn btn-quiet" onClick={() => setRenaming({ id: d.id, nome: d.nome })}>
                     Rinomina
@@ -282,7 +306,10 @@ export default function Devices({ backend, dev, installed, onBack }: Props) {
           className="field"
           onSubmit={(e) => {
             e.preventDefault();
-            act(() => backend.syncCall("sync_pair_join", { codice: paste.trim() }));
+            // Il codice contiene il segreto dell'abbinamento: usato una volta, sparisce dal campo.
+            const codice = paste.trim();
+            setPaste("");
+            act(() => backend.syncCall("sync_pair_join", { codice }));
           }}
         >
           <h2>Incolla il codice</h2>
@@ -293,8 +320,13 @@ export default function Devices({ backend, dev, installed, onBack }: Props) {
           </button>
           {status?.disponibile && status.unione && (
             <div className="pair-join" aria-live="polite">
-              <p className="help">Controlla che sull'altro schermo ci sia la stessa impronta:</p>
-              <Fingerprint value={status.unione.impronta} />
+              {/* L'impronta serve solo finché l'altro deve rispondere: dopo l'esito non resta a schermo. */}
+              {status.unione.esito === "attesa" && (
+                <>
+                  <p className="help">Controlla che sull'altro schermo ci sia la stessa impronta:</p>
+                  <Fingerprint value={status.unione.impronta} />
+                </>
+              )}
               <p className="help" id="pair-join-result">
                 {status.unione.esito === "attesa"
                   ? "In attesa della risposta dell'altro dispositivo…"
