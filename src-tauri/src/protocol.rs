@@ -5,7 +5,7 @@
 //! può aprire connessioni di rete da sé: passa da `personal.net.fetch`.
 
 use crate::state::AppState;
-use personal_core::manifest::Manifest;
+use personal_core::manifest::{is_valid_id, Manifest};
 use http::{header, Response, StatusCode};
 use tauri::{Manager, Runtime, UriSchemeContext};
 
@@ -47,10 +47,31 @@ fn mime(path: &str) -> &'static str {
     }
 }
 
+/// Where a skill may load from: only its own folder, in both forms of the address
+/// (skill://localhost on Linux, http://skill.localhost on Android), plus the exact path
+/// of the SDK. Neither `'self'` nor `skill:`: in a frame without allow-same-origin
+/// `'self'` stands for the whole skill://localhost, that is every installed skill.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn own_sources(id: &str) -> String {
+    format!(
+        "skill://localhost/{id}/ http://skill.localhost/{id}/ \
+         skill://localhost/__sdk__/sdk.js http://skill.localhost/__sdk__/sdk.js"
+    )
+}
+
+/// Elsewhere (Windows) the policy stays as it was: it cannot be tested there yet
+/// (known issue 14).
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn own_sources(_id: &str) -> String {
+    "'self' skill: http://skill.localhost".into()
+}
+
 pub fn csp_for(manifest: &Manifest) -> String {
-    // 'self' più le due forme dell'indirizzo: skill://localhost (Linux, macOS)
-    // e http://skill.localhost (Windows, Android).
-    let own = "'self' skill: http://skill.localhost";
+    // The id goes into the policy as a path: only a valid one, never anything else.
+    if !is_valid_id(&manifest.id) {
+        return "default-src 'none'".into();
+    }
+    let own = own_sources(&manifest.id);
     let remote: String = if manifest.has_permission("net") {
         manifest.net.allow.iter().map(|h| format!(" https://{h}")).collect()
     } else {
@@ -128,7 +149,6 @@ mod tests {
         let csp = csp_for(&manifest(serde_json::json!({"id": "note", "name": "Note", "version": "1"})));
         assert!(!csp.contains("https://"));
         assert!(csp.contains("frame-src 'none'"));
-        assert!(csp.contains("connect-src 'self' skill: http://skill.localhost;"));
     }
 
     #[test]
@@ -137,9 +157,47 @@ mod tests {
             "id": "lista", "name": "Lista", "version": "1",
             "permissions": ["net"], "net": {"allow": ["www.allkeyshop.com", "*.example.org"]}
         })));
-        assert!(csp.contains("img-src 'self' skill: http://skill.localhost data: blob: https://www.allkeyshop.com https://*.example.org;"));
+        assert!(csp.contains(" https://www.allkeyshop.com https://*.example.org;"), "{csp}");
         // Le connessioni dirette restano chiuse anche con il permesso di rete.
-        assert!(csp.contains("connect-src 'self' skill: http://skill.localhost;"));
+        let connect = csp.split("; ").find(|d| d.starts_with("connect-src")).unwrap();
+        assert!(!connect.contains("https://"), "{connect}");
+    }
+
+    // Every directive that loads something reaches only the skill's own folder and the SDK:
+    // no 'self', no bare scheme, no other skill (known issue 14).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn csp_own_folder_only() {
+        let csp = csp_for(&manifest(serde_json::json!({
+            "id": "lista", "name": "Lista", "version": "1",
+            "permissions": ["net"], "net": {"allow": ["www.allkeyshop.com"]}
+        })));
+        let allowed = [
+            "skill://localhost/lista/",
+            "http://skill.localhost/lista/",
+            "skill://localhost/__sdk__/sdk.js",
+            "http://skill.localhost/__sdk__/sdk.js",
+        ];
+        for name in ["script-src", "style-src", "img-src", "media-src", "font-src", "connect-src", "worker-src"] {
+            let directive = csp.split("; ").find(|d| d.starts_with(name)).unwrap_or_else(|| panic!("{name} missing"));
+            let sources: Vec<&str> = directive.split_whitespace().skip(1).collect();
+            for want in allowed {
+                assert!(sources.contains(&want), "{name}: {want} missing in {directive}");
+            }
+            for source in sources {
+                let ok = allowed.contains(&source)
+                    || ["'unsafe-inline'", "'wasm-unsafe-eval'", "data:", "blob:", "https://www.allkeyshop.com"].contains(&source);
+                assert!(ok, "{name}: unexpected source {source}");
+            }
+        }
+    }
+
+    // An id that is not valid never reaches the policy.
+    #[test]
+    fn csp_invalid_id() {
+        let mut m = manifest(serde_json::json!({"id": "note", "name": "Note", "version": "1"}));
+        m.id = "note/ https://evil.example".into();
+        assert_eq!(csp_for(&m), "default-src 'none'");
     }
 
     // The block page does not let the scripts injected by wry run.
