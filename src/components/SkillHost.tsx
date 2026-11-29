@@ -78,7 +78,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   }, [backend, info.sync, skill.id]);
   const frame = useRef<HTMLIFrameElement>(null);
   // The backend knows this skill is the one shown (`skillOpen` below): only then the frame.
-  const [shown, setShown] = useState(false);
+  const [shown, setShown] = useState(() => !info.openSkillOnly);
   const bridge = useRef<BridgeHandle | null>(null);
   // «Indietro» di Android chiude la skill, come la freccia nella barra.
   useBack(true, onBack);
@@ -129,12 +129,9 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // hears before the frame exists, and hears again after the bridge above is closed (on
   // unmount, effects are cleaned up in the order they are declared).
   useEffect(() => {
-    // Only Linux and Android restrict skill:// to the open skill: elsewhere (Windows,
-    // untested) the frame appears at once, as before (known issue 14).
-    if (info.platform !== "linux" && info.platform !== "android" && info.platform !== "browser") {
-      setShown(true);
-      return;
-    }
+    // Only where skill:// serves just the open skill (Linux, Android; `app_info`). Elsewhere
+    // (Windows, untested) the frame appears at once, as before (known issue 14).
+    if (!info.openSkillOnly) return;
     let alive = true;
     let ticket: number | null = null;
     backend.skillOpen(skill.id).then(
@@ -151,7 +148,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
       if (ticket !== null) backend.skillClose(ticket).catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backend, info.platform, skill.id]);
+  }, [backend, info.openSkillOnly, skill.id]);
 
   useEffect(() => bridge.current?.setAccent(accent), [accent]);
 

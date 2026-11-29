@@ -5,7 +5,9 @@
 //! può aprire connessioni di rete da sé: passa da `personal.net.fetch`.
 
 use crate::state::AppState;
-use personal_core::manifest::{is_valid_id, Manifest};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use personal_core::manifest::is_valid_id;
+use personal_core::manifest::Manifest;
 use http::{header, Response, StatusCode};
 use tauri::{Manager, Runtime, UriSchemeContext};
 
@@ -82,6 +84,7 @@ fn own_sources(_id: &str) -> String {
 
 pub fn csp_for(manifest: &Manifest) -> String {
     // The id goes into the policy as a path: only a valid one, never anything else.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if !is_valid_id(&manifest.id) {
         return "default-src 'none'".into();
     }
@@ -224,7 +227,7 @@ mod tests {
 
     // The app page's own CSP keeps the skill frame on skill addresses: on Android it is the
     // only defence against a frame navigated to a website (threat model, defence 2c). The
-    // dev policy may add only the dev server, where the dev build serves the app page.
+    // dev policy (used by `tauri android dev`) neither: the app page is then tauri.localhost.
     #[test]
     fn app_frame_src_only_skills() {
         let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
@@ -234,14 +237,14 @@ mod tests {
             frame.split_whitespace().map(String::from).collect()
         };
         let skills = ["skill:", "http://skill.localhost"];
-        let release = sources(&security["csp"]);
-        assert!(!release.is_empty() && release.iter().all(|s| skills.contains(&s.as_str())), "csp frame-src: {release:?}");
-        let dev_url = conf["build"]["devUrl"].as_str().unwrap().trim_end_matches('/');
-        let dev = sources(&security["devCsp"]);
-        assert!(dev.iter().all(|s| skills.contains(&s.as_str()) || s == dev_url), "devCsp frame-src: {dev:?}");
+        for policy in ["csp", "devCsp"] {
+            let frame = sources(&security[policy]);
+            assert!(!frame.is_empty() && frame.iter().all(|s| skills.contains(&s.as_str())), "{policy} frame-src: {frame:?}");
+        }
     }
 
     // An id that is not valid never reaches the policy.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn csp_invalid_id() {
         let mut m = manifest(serde_json::json!({"id": "note", "name": "Note", "version": "1"}));

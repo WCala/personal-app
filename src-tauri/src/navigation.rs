@@ -1,10 +1,11 @@
 //! Linux only: where the webview may navigate, the main page and the skill's frame alike.
 //! WebKitGTK asks this for every navigation, frames included (`decide-policy`), before the
-//! request leaves. Allowed: the app's own page (its dev server in development, `tauri://`
-//! otherwise), `about:blank`, and the folder of the open skill. Everything else is refused:
-//! a skill cannot bring a website, a `data:` or `blob:` page into its frame, where that code
-//! would talk to the bridge as the skill (known issue 14), nor send data to a site through
-//! the address of a navigation, which `net.allow` would not see.
+//! request leaves. Allowed: the app's own page (its entry path only, on the dev server in
+//! development or on `tauri://` otherwise), `about:blank`, and the folder of the open skill.
+//! Everything else is refused: a skill cannot bring a website, a `data:` or `blob:` page
+//! into its frame, where that code would talk to the bridge as the skill (known issue 14),
+//! nor send data to a site through the address of a navigation, which `net.allow` would
+//! not see.
 //!
 //! On Android the app page's own CSP (`frame-src` in `tauri.conf.json`) already stops a
 //! frame from navigating outside `http://skill.localhost` (see the threat model).
@@ -27,7 +28,7 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 pub fn allowed(url: &Url, dev_url: Option<&Url>, open: Option<&OpenSkill>) -> bool {
     match url.scheme() {
         "about" => url.as_str() == "about:blank",
-        "tauri" => url.host_str() == Some("localhost"),
+        "tauri" => url.host_str() == Some("localhost") && is_entry(url),
         "skill" => {
             let Some(open) = open else { return false };
             let mut parts = url.path().trim_start_matches('/').split('/');
@@ -35,8 +36,15 @@ pub fn allowed(url: &Url, dev_url: Option<&Url>, open: Option<&OpenSkill>) -> bo
                 && parts.next().is_some_and(|id| open.is_open(id))
                 && parts.next().is_some()
         }
-        _ => dev_url.is_some_and(|dev| dev.origin() == url.origin()),
+        _ => dev_url.is_some_and(|dev| dev.origin() == url.origin()) && is_entry(url),
     }
+}
+
+/// The app has one page: on the dev server everything else is Vite's (sources, tools, the
+/// browser preview's catalog), never a place for the frame.
+fn is_entry(url: &Url) -> bool {
+    // `tauri://localhost` has an empty path: it is not a special scheme for URL parsing.
+    matches!(url.path(), "" | "/" | "/index.html")
 }
 
 #[cfg(test)]
@@ -56,7 +64,7 @@ mod tests {
             "tauri://localhost",
             "tauri://localhost/index.html",
             "http://localhost:1420/",
-            "http://localhost:1420/src/main.tsx",
+            "http://localhost:1420/index.html",
             "about:blank",
             "skill://localhost/note/index.html",
             "skill://localhost/note/altra.html?x=1",
@@ -75,6 +83,10 @@ mod tests {
             "https://example.com/",
             "http://127.0.0.1:8765/index.html",
             "http://localhost:1421/",
+            "http://localhost:1420/src/main.tsx",
+            "http://localhost:1420/demo-registry/skills/lista/index.html",
+            "http://localhost:1420/__open-in-editor?file=x",
+            "tauri://localhost/assets/x.js",
             "http://skill.localhost/note/index.html",
             "skill://localhost/lista/index.html",
             "skill://localhost/note",

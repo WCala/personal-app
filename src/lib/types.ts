@@ -80,6 +80,8 @@ export type AppInfo = {
   skillBase: string;
   /** Il repository è fissato dalla variabile PERSONAL_REGISTRY. */
   registryLocked: boolean;
+  /** skill:// serves only the skill the app opened (`skillOpen`): Linux and Android. */
+  openSkillOnly: boolean;
   /** Le pagine «Dispositivi» e «Sincronizzazioni» ci sono (fino alla fase 4: solo in sviluppo). */
   syncPages?: boolean;
   /** La sincronizzazione funziona qui (fino alla fase 4: sviluppo su Linux). */

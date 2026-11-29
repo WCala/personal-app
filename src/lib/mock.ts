@@ -88,6 +88,7 @@ export const backend: Backend = {
     deviceCountry: deviceCountry(),
     skillBase: `${REGISTRY}/skills/`,
     registryLocked: true,
+    openSkillOnly: true,
   }),
   getDoc: async <T,>(scope: string, collection: string, id: string) => read<T>(scope, collection, id),
   putDoc: async (scope, collection, id, data) => void write(scope, collection, id, data),
