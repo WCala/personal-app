@@ -222,6 +222,25 @@ mod tests {
         assert!(app_info.contains(&format!("\"{ANDROID_BASE}\"")) && app_info.contains(&format!("\"{LINUX_BASE}\"")), "skillBase in app_info");
     }
 
+    // The app page's own CSP keeps the skill frame on skill addresses: on Android it is the
+    // only defence against a frame navigated to a website (threat model, defence 2c). The
+    // dev policy may add only the dev server, where the dev build serves the app page.
+    #[test]
+    fn app_frame_src_only_skills() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let security = &conf["app"]["security"];
+        let sources = |csp: &serde_json::Value| -> Vec<String> {
+            let frame = csp["frame-src"].as_str().unwrap_or_else(|| panic!("frame-src missing in {csp}"));
+            frame.split_whitespace().map(String::from).collect()
+        };
+        let skills = ["skill:", "http://skill.localhost"];
+        let release = sources(&security["csp"]);
+        assert!(!release.is_empty() && release.iter().all(|s| skills.contains(&s.as_str())), "csp frame-src: {release:?}");
+        let dev_url = conf["build"]["devUrl"].as_str().unwrap().trim_end_matches('/');
+        let dev = sources(&security["devCsp"]);
+        assert!(dev.iter().all(|s| skills.contains(&s.as_str()) || s == dev_url), "devCsp frame-src: {dev:?}");
+    }
+
     // An id that is not valid never reaches the policy.
     #[test]
     fn csp_invalid_id() {
