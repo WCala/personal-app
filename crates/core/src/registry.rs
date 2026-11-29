@@ -441,8 +441,9 @@ async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>>
 mod tests {
     use super::*;
 
+    // Local addresses are not portable outside development.
     #[test]
-    fn gli_indirizzi_locali_non_sono_portabili_fuori_dallo_sviluppo() {
+    fn local_addresses_not_portable() {
         for local in [
             "http://127.0.0.1:8000/",
             "http://localhost/skills/",
@@ -496,8 +497,9 @@ mod tests {
         assert!(Source::parse("http://localhost:8080/cat").is_ok());
     }
 
+    // The index keeps the valid entries and reports the rest.
     #[test]
-    fn index_keeps_valid_entries_and_reports_the_rest() {
+    fn index_reports_invalid_entries() {
         let sha = "a".repeat(64);
         let json = serde_json::json!({
             "schema": 1, "generatedAt": "2026-11-26T18:00:00Z",

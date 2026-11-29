@@ -165,8 +165,9 @@ mod tests {
     const K2: [u8; 32] = [2; 32];
     const N: [u8; 16] = [7; 16];
 
+    // A query makes the round trip and is recognized only with the right key.
     #[test]
-    fn una_domanda_va_e_torna_e_si_riconosce_solo_con_la_chiave_giusta() {
+    fn query_roundtrip_right_key() {
         let io = Ipv4Addr::new(192, 168, 1, 30);
         let q = Query::new(&[K1], N, io, 47821);
         let bytes = q.to_bytes();
@@ -182,8 +183,9 @@ mod tests {
         assert_ne!(Query::new(&[K1], [8; 16], io, 47821).labels, q.labels);
     }
 
+    // The reply is shorter than the query and binds address and port.
     #[test]
-    fn la_risposta_e_piu_corta_della_domanda_e_lega_indirizzo_e_porta() {
+    fn reply_shorter_binds_address() {
         let q = Query::new(&[K1], N, Ipv4Addr::new(192, 168, 1, 30), 47821);
         let ip = Ipv4Addr::new(192, 168, 1, 20);
         let r = Reply::new(&K1, &N, ip, 47822);

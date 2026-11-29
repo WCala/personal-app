@@ -106,8 +106,9 @@ mod tests {
         }
     }
 
+    // Skills open only from version 101 on, and with a known version.
     #[test]
-    fn le_skill_si_aprono_solo_dalla_101_e_con_una_versione_nota() {
+    fn skills_open_from_101_known() {
         for aperte in ["101.0.4951.41", "113.0.5672.136", "145.0.7632.218"] {
             assert!(allows_skills(Some(aperte)), "{aperte}");
         }
@@ -120,8 +121,9 @@ mod tests {
         }
     }
 
+    // The page shown instead of the skill says what is needed and what is there.
     #[test]
-    fn la_pagina_al_posto_della_skill_dice_che_cosa_serve_e_che_cosa_c_e() {
+    fn fallback_page_needed_and_found() {
         let pagina = blocked_page(Some("83.0.4103.106"));
         assert!(pagina.contains("Le skill non si aprono su questo telefono"));
         assert!(pagina.contains("Android System WebView 101 o più recente, su questo telefono c'è la versione 83.0.4103.106."));
@@ -132,8 +134,9 @@ mod tests {
         assert!(blocked_page(Some("<img src=x onerror=alert(1)>")).contains("&lt;img src=x onerror=alert(1)&gt;"));
     }
 
+    // Whoever serves the skills waits for the version, but not forever.
     #[test]
-    fn chi_serve_le_skill_aspetta_la_versione_ma_non_per_sempre() {
+    fn skill_server_waits_bounded() {
         let check = WebviewCheck::default();
         assert_eq!(check.version(Duration::from_millis(20)), Err(()));
         std::thread::scope(|s| {

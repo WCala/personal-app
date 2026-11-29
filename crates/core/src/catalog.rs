@@ -89,8 +89,9 @@ mod tests {
         m.skills.iter().map(|s| (s.entry.manifest.id.clone(), s.source, s.entry.manifest.version.clone())).collect()
     }
 
+    // Repositories add up, and on duplicates the first one wins.
     #[test]
-    fn sums_repositories_and_first_wins_on_duplicates() {
+    fn first_repository_wins() {
         let a = ("mio/skills".to_string(), index(&[("note", "1.0.0"), ("spese", "1.0.0")]));
         let b = ("altro/skills".to_string(), index(&[("giochi", "2.0.0"), ("note", "9.9.9")]));
         let m = merge(&[a, b], &HashMap::new());
@@ -103,8 +104,9 @@ mod tests {
         assert!(m.skills.iter().all(|s| s.origin_changed.is_none()));
     }
 
+    // An installed skill stays with its repository.
     #[test]
-    fn installed_skill_stays_with_its_repository() {
+    fn installed_keeps_repository() {
         let a = ("mio/skills".to_string(), index(&[("note", "1.0.0")]));
         let b = ("altro/skills".to_string(), index(&[("note", "9.9.9")]));
         let origins = HashMap::from([("note".to_string(), "altro/skills".to_string())]);
@@ -117,8 +119,9 @@ mod tests {
         assert_eq!(ids(&m), [("note".into(), 0, "9.9.9".into())]);
     }
 
+    // Another repository cannot silently take over.
     #[test]
-    fn another_repository_cannot_silently_take_over() {
+    fn no_silent_takeover() {
         // «note» era arrivata da un repository che ora non c'è più (o non la pubblica più).
         let b = ("altro/skills".to_string(), index(&[("note", "9.9.9")]));
         let origins = HashMap::from([("note".to_string(), "mio/skills".to_string())]);
@@ -126,8 +129,9 @@ mod tests {
         assert_eq!(m.skills[0].origin_changed.as_deref(), Some("mio/skills"));
     }
 
+    // Invalid entries are reported with their repository.
     #[test]
-    fn reports_invalid_entries_with_their_repository() {
+    fn invalid_entries_reported() {
         let bad = Arc::new(Index::parse(br#"{"schema":1,"skills":[{"id":"x","name":"X","version":"1"}]}"#).unwrap());
         let m = merge(&[("mio/skills".to_string(), bad)], &HashMap::new());
         assert!(m.skills.is_empty());

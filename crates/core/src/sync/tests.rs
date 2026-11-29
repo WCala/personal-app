@@ -37,8 +37,9 @@ async fn raw_channel(from: &SyncEngine, to: &SyncEngine, io: tokio::io::DuplexSt
     Channel::new(io, done.transport, Duration::from_secs(30), 2 << 20)
 }
 
+// A hello with a device_id other than the one bound to the key closes the session.
 #[tokio::test]
-async fn un_hello_con_un_device_id_diverso_da_quello_legato_alla_chiave_chiude_la_sessione() {
+async fn hello_device_id_mismatch() {
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     // La cartella dei dati del telefono copiata su un'altra macchina, con un altro device_id:
@@ -58,8 +59,9 @@ async fn un_hello_con_un_device_id_diverso_da_quello_legato_alla_chiave_chiude_l
     assert!(matches!(ra, Err(SyncError::Remote { ref code, .. }) if code == "identity"), "{ra:?}");
 }
 
+// A hello from another version receives "Aggiorna Personal" (update Personal).
 #[tokio::test]
-async fn un_hello_di_un_altra_versione_riceve_aggiorna_personal() {
+async fn hello_other_version_update() {
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     let (x, y) = duplex(BUF);
@@ -76,8 +78,9 @@ async fn un_hello_di_un_altra_versione_riceve_aggiorna_personal() {
     assert_eq!((e.code.as_str(), e.text.as_str()), ("proto", "Aggiorna Personal su Telefono"));
 }
 
+// Replaying the first IK message has no effect.
 #[tokio::test]
-async fn il_primo_messaggio_di_ik_ripetuto_non_ha_effetti() {
+async fn replayed_ik_first_message() {
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     // Si registra ciò che manda chi chiama: il byte del modo e il primo messaggio.
@@ -110,8 +113,9 @@ async fn il_primo_messaggio_di_ik_ripetuto_non_ha_effetti() {
 
 }
 
+// A page with installed, local and other devices' entries does not get in.
 #[test]
-fn una_pagina_con_installed_local_e_dispositivi_altrui_non_entra() {
+fn page_foreign_entries_rejected() {
     let store = Store::open_in_memory("pc0000000001").unwrap();
     identity::migrate(&store.conn()).unwrap();
     identity::insert_peer(&store.conn(), &[1; 32], "tel000000001", "Telefono", &"0".repeat(32), &[0; 32], 0).unwrap();
@@ -167,8 +171,9 @@ fn le_migrazioni_si_fanno_una_volta_sola() {
     assert!(rest.iter().all(|c| !(c.collection == "settings" && c.id == "main")));
 }
 
+// An unpaired key is closed without a reply.
 #[tokio::test]
-async fn una_chiave_non_abbinata_viene_chiusa_senza_risposta() {
+async fn unpaired_key_closed() {
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     // Il PC ha tolto il telefono; il telefono no.
@@ -179,8 +184,9 @@ async fn una_chiave_non_abbinata_viene_chiusa_senza_risposta() {
     assert!(ra.is_err());
 }
 
+// Invalid page limits are rejected.
 #[test]
-fn limiti_di_pagina_non_validi_sono_rifiutati() {
+fn invalid_page_limits() {
     for (items, bytes) in [(0, 1 << 20), (message::MAX_ITEMS + 1, 1 << 20), (500, 2 << 20), (500, 1000)] {
         let mut o = Options::new("PC", std::env::temp_dir());
         o.limits.page_items = items;
@@ -201,8 +207,9 @@ async fn sync(a: &SyncEngine, b: &SyncEngine, b_id: &str) {
     assert!(matches!(rb, Ok(Incoming::Synced(_))));
 }
 
+// A store that went back in time also gets back what it had delivered itself.
 #[tokio::test]
-async fn un_archivio_tornato_indietro_riprende_anche_cio_che_aveva_consegnato_lui() {
+async fn rolled_back_store_recovers_own() {
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     for e in [&pc, &tel] {
@@ -267,8 +274,9 @@ fn doc(ns: &str, coll: &str, id: &str, data: serde_json::Value, from: &str) -> m
     message::Item { ns: ns.into(), collection: coll.into(), id: id.into(), data: Some(data), hlc }
 }
 
+// A revocation applies only against a third device.
 #[test]
-fn una_revoca_si_applica_solo_contro_un_terzo() {
+fn revocation_only_against_third() {
     let store = store_with_peer("pc0000000001", &["tel000000001", "tab000000001"]);
     // Il telefono revoca il tablet: il PC lo toglie, tiene la chiave e ne cancella il dispositivo.
     store.put("app", "devices", "tab000000001", &json!({ "name": "Tablet" })).unwrap();
@@ -306,8 +314,9 @@ fn una_revoca_si_applica_solo_contro_un_terzo() {
     assert_eq!(eng.answer_revocation("tab000000001", true).unwrap_err(), SyncError::NotFound);
 }
 
+// A rejected revocation lifts the suspension.
 #[tokio::test]
-async fn una_revoca_rifiutata_toglie_la_sospensione() {
+async fn rejected_revocation_unsuspends() {
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     pc.store.conn().execute("UPDATE sync_peers SET suspended_via = 'tab000000001'", []).unwrap();
@@ -322,8 +331,9 @@ async fn una_revoca_rifiutata_toglie_la_sospensione() {
     sync(&tel, &pc, "pc0000000001").await;
 }
 
+// A revoked paired device learns, within the session, that it was removed.
 #[tokio::test]
-async fn un_abbinato_revocato_sa_di_essere_stato_rimosso_dentro_la_sessione() {
+async fn revoked_peer_told_in_session() {
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     pc.remove_peer("tel000000001").unwrap();
@@ -367,8 +377,9 @@ fn il_destino_di_un_interruttore_arrivato() {
     assert_eq!(switch_fate(Some(&qui), &sw(true, Some("pc"), '6', Some('0'))), Newer);
 }
 
+// Two conflicting choices are not decided by the clock.
 #[test]
-fn due_scelte_in_conflitto_non_le_decide_l_orologio() {
+fn conflicting_choices_not_by_clock() {
     let store = store_with_peer("pc0000000001", &["tel000000001"]);
     let mine = sw(true, Some("pc0000000001"), '1', Some('0'));
     data::write_switch(&store, "note", &mine).unwrap();
@@ -400,8 +411,9 @@ fn due_scelte_in_conflitto_non_le_decide_l_orologio() {
     assert_eq!(data::switches(&store.conn()).unwrap()["note"].generazione, "4".repeat(32));
 }
 
+// Automatic backups stay in their folder.
 #[test]
-fn i_backup_automatici_restano_nella_loro_cartella() {
+fn auto_backups_stay_in_folder() {
     let root = std::env::temp_dir().join(format!("personal-backup-{}", uuid::Uuid::new_v4().simple()));
     let dir = root.join("backup");
     let store = Store::open_in_memory("pc0000000001").unwrap();
@@ -428,8 +440,9 @@ fn i_backup_automatici_restano_nella_loro_cartella() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+// Backups younger than 7 days are kept up to 10, then the replacement does not start.
 #[test]
-fn i_backup_di_meno_di_7_giorni_restano_fino_a_10_poi_la_sostituzione_non_parte() {
+fn recent_backups_cap_blocks_replace() {
     let root = std::env::temp_dir().join(format!("personal-backup-{}", uuid::Uuid::new_v4().simple()));
     let dir = root.join("backup");
     let store = Store::open_in_memory("pc0000000001").unwrap();
@@ -449,8 +462,9 @@ fn i_backup_di_meno_di_7_giorni_restano_fino_a_10_poi_la_sostituzione_non_parte(
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+// The settings migration keeps the HLC of main.
 #[test]
-fn la_migrazione_delle_impostazioni_tiene_l_hlc_di_main() {
+fn settings_migration_keeps_hlc() {
     let store = Store::open_in_memory("pc0000000001").unwrap();
     store.put("app", "settings", "main", &json!({ "accent": "#123456" })).unwrap();
     let hlc_of = |s: &Store, id: &str| -> String { s.conn().query_row("SELECT hlc FROM docs WHERE collection = 'settings' AND id = ?1", [id], |r| r.get(0)).unwrap() };
@@ -462,8 +476,9 @@ fn la_migrazione_delle_impostazioni_tiene_l_hlc_di_main() {
     assert!(store.get(NS_LOCAL, "settings", "registries").unwrap().is_none());
 }
 
+// Identity and paired devices never end up in a backup.
 #[tokio::test]
-async fn identita_e_abbinati_non_finiscono_mai_in_un_backup() {
+async fn identity_never_in_backup() {
     let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
     pair(&pc, &tel).await;
     pc.store.put("skill:note", "note", "a", &json!({ "t": 1 })).unwrap();
@@ -486,8 +501,9 @@ async fn identita_e_abbinati_non_finiscono_mai_in_un_backup() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// A revocation applies only to the pairing its writer knew.
 #[test]
-fn una_revoca_vale_solo_per_l_abbinamento_che_conosceva_chi_l_ha_scritta() {
+fn revocation_scoped_to_known_pairing() {
     let store = store_with_peer("pc0000000001", &["tel000000001", "tab000000001"]);
     let tab_key: String = [2u8; 32].iter().map(|b| format!("{b:02x}")).collect();
     let paired: i64 = store.conn().query_row("SELECT paired_at FROM sync_peers WHERE device_id = 'tab000000001'", [], |r| r.get(0)).unwrap();
@@ -538,8 +554,9 @@ async fn due_con_note() -> (SyncEngine, SyncEngine) {
     (pc, tel)
 }
 
+// The chain travels with the kind of each choice and is checked.
 #[test]
-fn la_catena_viaggia_con_il_tipo_di_ogni_scelta_ed_e_controllata() {
+fn chain_carries_choice_kinds() {
     let ok = |catena: serde_json::Value, attiva: bool, sorgente: Option<&str>| data::parse_switch(&json!({ "attiva": attiva, "sorgente": sorgente, "generazione": g('2'), "base": g('1'), "catena": catena }));
     let a1 = json!({ "generazione": g('1'), "base": null, "tipo": "unisci", "sorgente": null });
     assert!(ok(json!([a1, { "generazione": g('2'), "base": g('1'), "tipo": "qui", "sorgente": "tel000000001" }]), true, Some("tel000000001")).is_some());
@@ -572,8 +589,9 @@ fn il_conflitto_solo_tra_sorgenti_diverse() {
     assert_eq!(switch_fate(Some(&spegni), &unisci), Newer);
 }
 
+// Three divergent choices all stay in the conflict, and the one in force never goes out.
 #[test]
-fn tre_scelte_divergenti_restano_tutte_nel_conflitto_e_quella_in_vigore_non_esce_mai() {
+fn three_divergent_choices() {
     let store = store_with_peer("tab000000001", &["pc0000000001"]);
     data::write_switch(&store, "note", &policy::Switch::new(true, Some("tab000000001".into()), g('3'), Some(data::GENESIS.into()))).unwrap();
     store.put("app", "sync_conflict", "note", &json!({ "generazioni": [g('3'), g('1')] })).unwrap();
@@ -593,8 +611,9 @@ fn tre_scelte_divergenti_restano_tutte_nel_conflitto_e_quella_in_vigore_non_esce
     assert!(data::conflict_heads(&store.conn(), "note").unwrap().contains(&g('3')));
 }
 
+// Switches and conflicts are saved in the form they were read, even if they stay pending.
 #[test]
-fn interruttori_e_conflitti_si_salvano_nella_forma_letta_anche_se_restano_sospesi() {
+fn switches_conflicts_saved_as_read() {
     let store = store_with_peer("pc0000000001", &["tel000000001"]);
     let zavorra = "x".repeat(100_000);
     let futuro = 200_000;
@@ -609,8 +628,9 @@ fn interruttori_e_conflitti_si_salvano_nella_forma_letta_anche_se_restano_sospes
     }
 }
 
+// A "Qui" (here) choice made elsewhere is received into staging, and the data here stays intact.
 #[tokio::test]
-async fn una_scelta_qui_altrove_si_riceve_nell_appoggio_e_i_dati_di_qui_restano_interi() {
+async fn choice_elsewhere_staged() {
     let (pc, tel) = due_con_note().await;
     pc.store.put("skill:note", "note", "p", &json!({ "t": "pc" })).unwrap();
     tel.store.put("skill:note", "note", "t", &json!({ "t": "tel" })).unwrap();
@@ -628,8 +648,9 @@ async fn una_scelta_qui_altrove_si_riceve_nell_appoggio_e_i_dati_di_qui_restano_
     assert!(std::fs::read_to_string(file).unwrap().contains("\"p\""), "i dati di prima nel backup");
 }
 
+// "Aggiorna tutto" (update all) during a reception does not bring back what N had removed.
 #[tokio::test]
-async fn aggiorna_tutto_durante_la_ricezione_non_fa_tornare_cio_che_n_aveva_tolto() {
+async fn update_all_during_receive() {
     let (pc, tel) = due_con_note().await;
     for id in ["a", "b", "c"] {
         pc.store.put("skill:note", "note", id, &json!({ "v": 1 })).unwrap();
@@ -654,8 +675,9 @@ async fn aggiorna_tutto_durante_la_ricezione_non_fa_tornare_cio_che_n_aveva_tolt
     assert!(pc.log().unwrap().iter().any(|e| e.tipo == "scritture_scartate" && e.volte == 1));
 }
 
+// A finished reception restarts the normal pages from the start of the reception.
 #[test]
-fn una_ricezione_finita_fa_ripartire_le_pagine_normali_dall_inizio_della_ricezione() {
+fn receive_end_restarts_pages() {
     let store = store_with_peer("pc0000000001", &["tel000000001"]);
     store.put(NS_LOCAL, "installed", "note", &json!({ "id": "note", "version": "1.0.0" })).unwrap();
     store.put("app", "origins", "note", &json!({ "source": "a/b" })).unwrap();
@@ -700,8 +722,9 @@ fn riga_store(store: &Store) -> stato::Fase {
     data::riga(&store.conn(), "skill:note").unwrap().fase
 }
 
+// A change on the source between two sessions arrives.
 #[tokio::test]
-async fn una_modifica_sulla_sorgente_tra_due_sessioni_arriva() {
+async fn source_change_between_sessions() {
     let (pc, tel) = due_con_note().await;
     tel.store.put("skill:note", "note", "t", &json!({ "v": 1 })).unwrap();
     tel.set_skill_sync("note", true, Sorgente::Qui).unwrap();
@@ -735,8 +758,9 @@ async fn ogni_scelta_crea_una_generazione() {
     assert_eq!(b.catena.iter().map(|x| x.tipo).collect::<Vec<_>>(), [policy::Tipo::Spegni, policy::Tipo::Unisci]);
 }
 
+// Deleting the data on the source cancels the choice, and the others keep theirs.
 #[tokio::test]
-async fn eliminare_i_dati_sulla_sorgente_annulla_la_scelta_e_gli_altri_tengono_i_loro() {
+async fn source_data_deleted_cancels() {
     let (pc, tel) = due_con_note().await;
     pc.store.put("skill:note", "note", "p", &json!({ "v": 1 })).unwrap();
     tel.store.put("skill:note", "note", "t", &json!({ "v": 1 })).unwrap();
@@ -757,8 +781,9 @@ async fn eliminare_i_dati_sulla_sorgente_annulla_la_scelta_e_gli_altri_tengono_i
     assert!(tel.auto_backups("note").unwrap().is_empty());
 }
 
+// With the source removed, the page says so and "Unisci" (merge) is offered.
 #[tokio::test]
-async fn con_la_sorgente_rimossa_la_pagina_lo_dice_e_unisci_esce() {
+async fn removed_source_offers_merge() {
     let (pc, tel) = due_con_note().await;
     tel.store.put("skill:note", "note", "t", &json!({ "v": 1 })).unwrap();
     pc.store.put("skill:note", "note", "p", &json!({ "v": 1 })).unwrap();
@@ -774,8 +799,9 @@ async fn con_la_sorgente_rimossa_la_pagina_lo_dice_e_unisci_esce() {
     assert_eq!(ids(&pc), ["p"]);
 }
 
+// Reinstalled after a choice made elsewhere, the skill does not resurrect documents.
 #[tokio::test]
-async fn reinstallata_dopo_una_scelta_altrove_non_fa_risorgere_documenti() {
+async fn reinstall_no_resurrection() {
     let (pc, tel) = due_con_note().await;
     for id in ["a", "b"] {
         tel.store.put("skill:note", "note", id, &json!({ "v": 1 })).unwrap();
@@ -798,8 +824,9 @@ async fn reinstallata_dopo_una_scelta_altrove_non_fa_risorgere_documenti() {
     assert_eq!(ids(&tel), ["a"]);
 }
 
+// What a skill writes while a reception is ending is not lost.
 #[test]
-fn cio_che_una_skill_scrive_durante_la_fine_di_una_ricezione_non_va_perso() {
+fn writes_during_receive_end() {
     // La fine (backup, sostituzione, scritture rimesse sopra) tiene la connessione: una
     // scrittura della skill in mezzo aspetta, e dopo è nei dati.
     let store = Arc::new(store_with_peer("pc0000000001", &["tel000000001"]));
@@ -867,8 +894,9 @@ fn pc_in_ricezione() -> (Store, Peer, policy::Ctx, data::Limits) {
     (store, peer, ctx, data::Limits { skew_ms: 300_000, held_items: 10_000, held_bytes: 16 << 20 })
 }
 
+// When the staging space runs out, nothing is replaced and it starts over.
 #[test]
-fn con_lo_spazio_dell_appoggio_finito_nulla_si_sostituisce_e_si_ricomincia_da_capo() {
+fn staging_full_restarts() {
     let (store, peer, ctx, lim) = pc_in_ricezione();
     store.put("skill:note", "note", "qui", &json!({ "v": 1 })).unwrap();
     // Un'altra skill occupa quasi tutto lo spazio comune.
@@ -891,8 +919,9 @@ fn ids_store(store: &Store) -> Vec<String> {
     store.list("skill:note", "note", None, None).unwrap().into_iter().map(|d| d.id).collect()
 }
 
+// What goes into staging moves the local clock forward.
 #[test]
-fn cio_che_va_nell_appoggio_sposta_l_orologio_di_qui() {
+fn staging_advances_clock() {
     let (store, peer, ctx, lim) = pc_in_ricezione();
     let avanti = crate::store::wall_ms() + 240_000;
     let mut it = doc("skill:note", "note", "a", json!({ "v": 1 }), "tel000000001");
@@ -905,8 +934,9 @@ fn cio_che_va_nell_appoggio_sposta_l_orologio_di_qui() {
     assert!(store.tick() > it.hlc);
 }
 
+// "Aggiorna tutto" (update all) followed by idle staging does not bring back what N had removed.
 #[tokio::test]
-async fn aggiorna_tutto_e_poi_l_appoggio_fermo_non_fa_tornare_cio_che_n_aveva_tolto() {
+async fn update_all_then_idle_staging() {
     let (pc, tel) = due_con_note().await;
     for id in ["a", "b", "c"] {
         pc.store.put("skill:note", "note", id, &json!({ "v": 1 })).unwrap();
@@ -933,8 +963,9 @@ async fn aggiorna_tutto_e_poi_l_appoggio_fermo_non_fa_tornare_cio_che_n_aveva_to
     assert_eq!(riga(&pc, "note").nota.as_deref(), Some("scartate:1"));
 }
 
+// A reception towards another generation keeps the writes made since it started.
 #[tokio::test]
-async fn una_ricezione_verso_un_altra_generazione_tiene_le_scritture_fatte_dall_inizio() {
+async fn receive_other_generation_keeps_writes() {
     // G3: in R(M→N) si crea «x»; poi arriva N' (un altro «Qui» sulla stessa linea): «x» non
     // c'era in M né in N', ed è stata scritta qui durante la ricezione: resta.
     let (pc, tel) = due_con_note().await;
@@ -969,8 +1000,9 @@ fn con_ora(it: message::Item, ms: u64) -> message::Item {
     message::Item { hlc: format!("{ms:012x}-0000-tel000000001"), ..it }
 }
 
+// Writes put back on top have a higher HLC than N's documents.
 #[test]
-fn le_scritture_rimesse_sopra_hanno_un_hlc_piu_alto_dei_documenti_di_n() {
+fn reapplied_writes_higher_hlc() {
     // 1: il mittente ha l'orologio avanti di 30 s; la sua «a» arriva con la fine nella stessa
     // pagina. La «a» scritta qui durante la ricezione resta sopra, e deve vincere anche lì.
     let (store, peer, ctx, lim) = pc_in_ricezione();
@@ -983,8 +1015,9 @@ fn le_scritture_rimesse_sopra_hanno_un_hlc_piu_alto_dei_documenti_di_n() {
     assert!(hlc > it.hlc, "{hlc} <= {}", it.hlc);
 }
 
+// N's pending entries stay after the replacement and come in at their time.
 #[test]
-fn le_voci_sospese_di_n_restano_dopo_la_sostituzione_e_entrano_alla_loro_ora() {
+fn pending_entries_survive_replace() {
     // 2: un documento di N con l'ora oltre lo scarto resta sospeso; la sostituzione non lo
     // butta, e alla sua ora entra.
     let (store, peer, ctx, lim) = pc_in_ricezione();
@@ -999,8 +1032,9 @@ fn le_voci_sospese_di_n_restano_dopo_la_sostituzione_e_entrano_alla_loro_ora() {
     assert!(store.get("skill:note", "note", "f").unwrap().is_some());
 }
 
+// Discarding staging makes the normal pages that ended up in it be sent again.
 #[test]
-fn buttare_l_appoggio_fa_rimandare_le_pagine_normali_finite_dentro() {
+fn discard_staging_resends_pages() {
     // 3: pagine normali di chi ha N finite nell'appoggio (il suo cursore è andato avanti); poi
     // l'appoggio fermo da 24 ore si butta: le sue pagine normali devono tornare.
     let (store, peer, ctx, lim) = pc_in_ricezione();
@@ -1016,8 +1050,9 @@ fn buttare_l_appoggio_fa_rimandare_le_pagine_normali_finite_dentro() {
     assert_eq!(r, Some(0));
 }
 
+// With only the skill's settings, the replacement still makes the backup.
 #[test]
-fn con_le_sole_impostazioni_della_skill_la_sostituzione_fa_il_backup() {
+fn settings_only_replace_backs_up() {
     // 4: per la conferma di «Qui» le impostazioni non contano come dati; per il backup sì,
     // perché la sostituzione le cancella.
     let (store, peer, ctx, lim) = pc_in_ricezione();
@@ -1029,8 +1064,9 @@ fn con_le_sole_impostazioni_della_skill_la_sostituzione_fa_il_backup() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+// A backup that never succeeds stops the reception at the third attempt.
 #[test]
-fn un_backup_che_non_riesce_mai_ferma_la_ricezione_al_terzo_tentativo() {
+fn backup_failure_stops_third_try() {
     // 5: la cartella dei backup non si può creare. Ogni «fine» fallisce; al terzo l'appoggio si
     // butta, la riga lo dice, e non si chiede più nulla finché non si sceglie di nuovo.
     let (store, peer, ctx, lim) = pc_in_ricezione();
@@ -1051,8 +1087,9 @@ fn un_backup_che_non_riesce_mai_ferma_la_ricezione_al_terzo_tentativo() {
     assert_eq!(ids_store(&store), ["qui"]);
 }
 
+// A rejected middle page stops the following pages and the end.
 #[test]
-fn una_pagina_centrale_rifiutata_ferma_le_altre_e_la_fine() {
+fn rejected_middle_page_stops() {
     // G1 dentro una sessione: la seconda pagina non parte dal punto salvato (come la tiene
     // `recv_turn`, anche le pagine dopo restano spostate): nulla entra, la fine non sostituisce.
     let (store, peer, ctx, lim) = pc_in_ricezione();
@@ -1072,8 +1109,9 @@ fn una_pagina_centrale_rifiutata_ferma_le_altre_e_la_fine() {
     assert_eq!(ids_store(&store), ["a", "b", "qui"]);
 }
 
+// When the device that was sending M's snapshot is removed, M stays.
 #[test]
-fn rimosso_chi_mandava_la_fotografia_di_m_resta() {
+fn removed_sender_keeps_m() {
     // G4 per la strada di «Rimuovi»: l'appoggio si butta, ma M resta quella dell'inizio.
     let (store, peer, ctx, lim) = pc_in_ricezione();
     store.conn().execute("INSERT INTO sync_appoggio_m (ns, collection, id) VALUES ('skill:note', 'note', 'c')", []).unwrap();
@@ -1091,8 +1129,9 @@ fn rimosso_chi_mandava_la_fotografia_di_m_resta() {
     assert_eq!(m, 1);
 }
 
+// In a conflict over a reception, the page knows that merging brings back the earlier data.
 #[tokio::test]
-async fn in_conflitto_sopra_una_ricezione_la_pagina_sa_che_unire_riporta_i_dati_di_prima() {
+async fn conflict_over_receive_merge_hint() {
     // 7: da un conflitto (o dalla sorgente persa) sopra una ricezione, «Unisci» unisce i dati
     // di qui, di prima della scelta: la pagina lo deve dire prima della conferma.
     let (pc, tel) = due_con_note().await;

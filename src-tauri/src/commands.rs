@@ -738,23 +738,26 @@ mod tests {
         .unwrap()
     }
 
+    // Once the skill is removed, the notice goes out even if the cleanup fails.
     #[test]
-    fn tolta_la_skill_l_avviso_parte_anche_se_la_pulizia_non_riesce() {
+    fn uninstall_notice_despite_cleanup() {
         let mut avvisato = false;
         let r = finish_uninstall(|| Err(Error::invalid("backup: cartella non leggibile")), || avvisato = true);
         assert!(r.is_err());
         assert!(avvisato);
     }
 
+    // A skill opens only https links to its own hosts.
     #[test]
-    fn una_skill_apre_solo_link_https_verso_i_suoi_host() {
+    fn open_external_own_https_hosts() {
         let m = manifest(&["net"], &["www.allkeyshop.com"]);
         let url = external_url(&m, "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS").unwrap();
         assert_eq!(url.as_str(), "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS");
     }
 
+    // Links outside the declared hosts are rejected.
     #[test]
-    fn link_fuori_dagli_host_dichiarati_sono_rifiutati() {
+    fn open_external_undeclared_host() {
         let m = manifest(&["net"], &["www.allkeyshop.com"]);
         for bad in [
             "http://www.allkeyshop.com/",
@@ -786,8 +789,9 @@ mod tests {
         .unwrap()
     }
 
+    // The country in use is the saved choice, or else the device's.
     #[test]
-    fn il_paese_in_uso_e_la_scelta_salvata_o_quello_del_dispositivo() {
+    fn country_saved_or_device() {
         let store = archivio();
         assert_eq!(country_in_use(&store, Some("FR")).unwrap(), "FR");
         assert_eq!(country_in_use(&store, None).unwrap(), "IT");
@@ -802,8 +806,9 @@ mod tests {
         }
     }
 
+    // Settings are read and written in the reserved collection.
     #[test]
-    fn le_impostazioni_si_leggono_e_si_scrivono_nella_raccolta_riservata() {
+    fn settings_in_reserved_collection() {
         let (store, m) = (archivio(), con_impostazioni());
         let ns = skill_ns("prova");
         assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
@@ -817,8 +822,9 @@ mod tests {
         assert_eq!(skill_settings_read(&store, &m, &skill_ns("altra")).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
     }
 
+    // A rejected write does not change the store.
     #[test]
-    fn una_scrittura_rifiutata_non_cambia_l_archivio() {
+    fn rejected_write_store_unchanged() {
         let (store, m) = (archivio(), con_impostazioni());
         let ns = skill_ns("prova");
         skill_settings_write(&store, &m, &ns, "soglia", json!(10)).unwrap();
@@ -828,8 +834,9 @@ mod tests {
         assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 10 }));
     }
 
+    // A skill without settings cannot write any.
     #[test]
-    fn una_skill_senza_impostazioni_non_ne_puo_scrivere() {
+    fn settings_write_without_declaration() {
         let (store, m) = (archivio(), manifest(&[], &[]));
         let ns = skill_ns("prova");
         assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), json!({}));
@@ -841,8 +848,9 @@ mod tests {
         StorageParams { collection: collection.into(), id: Some("main".into()), data, prefix: None, limit: None }
     }
 
+    // storage put and delete leave the settings alone.
     #[test]
-    fn storage_put_e_delete_lasciano_stare_le_impostazioni() {
+    fn storage_spares_settings() {
         let (store, m) = (archivio(), con_impostazioni());
         let ns = skill_ns("prova");
         skill_settings_write(&store, &m, &ns, "soglia", json!(10)).unwrap();
@@ -859,8 +867,9 @@ mod tests {
         assert!(!storage_delete(&store, &ns, &parametri("note", None)).unwrap());
     }
 
+    // Through storage, a skill does not write to reserved collections.
     #[test]
-    fn con_storage_una_skill_non_scrive_nelle_raccolte_riservate() {
+    fn storage_reserved_collections() {
         for riservata in ["_impostazioni", "_", "_altro"] {
             let errore = writable_collection(riservata).unwrap_err();
             assert!(matches!(errore, Error::Permission(_)), "{riservata}: {errore}");
@@ -870,8 +879,9 @@ mod tests {
         }
     }
 
+    // The interface neither reads nor writes the list of installed skills.
     #[test]
-    fn l_interfaccia_non_legge_ne_scrive_l_elenco_delle_installate() {
+    fn ui_cannot_touch_installed() {
         for (scope, collection) in [("local", "installed"), ("app", "installed"), ("app", "origins"), ("skill:prova", "note")] {
             assert!(matches!(app_scope(scope, collection), Err(Error::Permission(_))), "{scope}/{collection}");
         }
@@ -884,8 +894,9 @@ mod tests {
         store.changes_since(0, 1000).unwrap().0.iter().filter(|c| c.ns == ns).count()
     }
 
+    // Uninstalling with the data leaves no rows of the skill.
     #[test]
-    fn disinstallare_con_i_dati_non_lascia_righe_della_skill() {
+    fn uninstall_with_data() {
         let store = archivio();
         let ns = skill_ns("prova");
         store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova" })).unwrap();
@@ -902,8 +913,9 @@ mod tests {
         assert_eq!(rimaste(&store, &skill_ns("altra")), 1);
     }
 
+    // Uninstalling without the data leaves the data where it is.
     #[test]
-    fn disinstallare_senza_i_dati_li_lascia_dove_sono() {
+    fn uninstall_keeps_data() {
         let store = archivio();
         let ns = skill_ns("prova");
         store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova" })).unwrap();
@@ -921,8 +933,9 @@ mod tests {
         store.put(NS_LOCAL, "installed", "prova", &record).unwrap();
     }
 
+    // The export contains only that skill's data.
     #[test]
-    fn l_esportazione_contiene_solo_i_dati_di_quella_skill() {
+    fn export_only_that_skill() {
         let store = archivio();
         installata(&store);
         store.put(&skill_ns("prova"), "note", "a", &json!({ "testo": "uno" })).unwrap();
@@ -943,8 +956,9 @@ mod tests {
         }
     }
 
+    // A skill that is not installed is not exported, nor with an impossible time zone offset.
     #[test]
-    fn non_si_esporta_una_skill_non_installata_ne_con_un_fuso_impossibile() {
+    fn export_not_installed_or_bad_offset() {
         let store = archivio();
         store.put(&skill_ns("prova"), "note", "a", &json!(1)).unwrap();
         assert!(matches!(export_backup(&store, "prova", "PC Linux", 0, 0), Err(Error::NotFound(_))));
@@ -976,8 +990,9 @@ mod tests {
         }
     }
 
+    // A backup from another origin does not get in without confirmation.
     #[test]
-    fn un_backup_di_un_altra_provenienza_non_entra_senza_conferma() {
+    fn other_origin_needs_confirmation() {
         let store = archivio();
         installata(&store); // da `un_utente/skills`
         let ns = skill_ns("prova");
@@ -1001,8 +1016,9 @@ mod tests {
         assert_eq!(out.written, [("note".to_string(), "a".to_string())]);
     }
 
+    // The same origin, or none, asks for no confirmation.
     #[test]
-    fn la_stessa_provenienza_o_nessuna_non_chiedono_conferma() {
+    fn same_or_no_origin_no_confirmation() {
         let now = wall_ms();
         for provenienza in [json!("un_utente/skills"), Value::Null] {
             let store = archivio();
@@ -1012,8 +1028,9 @@ mod tests {
         }
     }
 
+    // A skill that came from a folder asks for confirmation for a backup with an origin.
     #[test]
-    fn una_skill_arrivata_da_una_cartella_chiede_conferma_per_un_backup_con_provenienza() {
+    fn folder_skill_confirms_origin() {
         // Di una cartella nel file non resta nulla (`portable_origin`): se il file una
         // provenienza ce l'ha, non è la stessa.
         let store = archivio();
@@ -1025,8 +1042,9 @@ mod tests {
         assert!(store.export_ns(&skill_ns("prova")).unwrap().is_empty());
     }
 
+    // An invalid file is rejected before the confirmation is asked.
     #[test]
-    fn un_file_non_valido_e_rifiutato_prima_di_chiedere_la_conferma() {
+    fn invalid_file_before_confirmation() {
         let store = archivio();
         installata(&store);
         let now = wall_ms();
@@ -1035,8 +1053,9 @@ mod tests {
         assert!(error.contains("oltre 24 ore nel futuro"), "{error}");
     }
 
+    // Exported data comes back after it has been deleted.
     #[test]
-    fn i_dati_esportati_tornano_dopo_averli_eliminati() {
+    fn export_delete_import() {
         let store = archivio();
         installata(&store);
         let ns = skill_ns("prova");
@@ -1082,8 +1101,9 @@ mod tests {
         assert!(next < format!("{:012x}", now + MAX_FUTURE_MS), "{next}");
     }
 
+    // Nothing is imported into a skill that is not installed.
     #[test]
-    fn non_si_importa_in_una_skill_che_non_e_installata() {
+    fn import_not_installed() {
         // Succede se la si disinstalla mentre la finestra dei file è ancora aperta.
         let store = archivio();
         let bytes = file_di_backup("prova", wall_ms());
@@ -1093,8 +1113,9 @@ mod tests {
         assert!(store.export_ns(&skill_ns("prova")).unwrap().is_empty());
     }
 
+    // Restore also accepts a file with a date in the future.
     #[test]
-    fn ripristina_accetta_anche_un_file_con_la_data_nel_futuro() {
+    fn restore_accepts_future_date() {
         let store = archivio();
         installata(&store);
         let now = wall_ms();
@@ -1106,8 +1127,9 @@ mod tests {
         assert!(doc.updated.ends_with("-prova") && doc.updated < format!("{:012x}", now + MAX_FUTURE_MS), "{}", doc.updated);
     }
 
+    // In the backup, the origin carries neither paths nor credentials.
     #[test]
-    fn nel_backup_la_provenienza_non_porta_percorsi_ne_credenziali() {
+    fn backup_origin_no_paths_or_credentials() {
         assert_eq!(portable_origin("un_utente/skills").as_deref(), Some("un_utente/skills"));
         assert_eq!(portable_origin("un_utente/skills@prova").as_deref(), Some("un_utente/skills@prova"));
         assert_eq!(portable_origin("https://nome:segreto@esempio.it/catalogo/").as_deref(), Some("https://esempio.it/catalogo/"));
@@ -1123,8 +1145,9 @@ mod tests {
         assert!(!String::from_utf8(bytes).unwrap().contains("qualcuno"));
     }
 
+    // Data that is too large is rejected before it is loaded.
     #[test]
-    fn dati_troppo_grandi_si_rifiutano_prima_di_caricarli() {
+    fn oversized_data_before_loading() {
         let store = archivio();
         installata(&store);
         let big = json!("x".repeat(250 * 1024));
@@ -1135,8 +1158,9 @@ mod tests {
         assert!(error.contains("non si possono esportare"), "{error}");
     }
 
+    // After an import, one event per collection, not per document.
     #[test]
-    fn dopo_un_importazione_un_evento_per_raccolta_non_per_documento() {
+    fn import_event_per_collection() {
         let written: Vec<(String, String)> =
             (0..50_000).map(|i| (if i % 2 == 0 { "note" } else { SETTINGS_COLLECTION }.to_string(), format!("n{i}"))).collect();
         assert_eq!(changed_collections(&written).into_iter().collect::<Vec<_>>(), [SETTINGS_COLLECTION, "note"]);
@@ -1152,8 +1176,9 @@ mod tests {
         }
     }
 
+    // The device name comes from the platform.
     #[test]
-    fn il_nome_del_dispositivo_viene_dalla_piattaforma() {
+    fn device_name_from_platform() {
         assert_eq!(device_label("linux"), "PC Linux");
         assert_eq!(device_label("windows"), "PC Windows");
         assert_eq!(device_label("android"), "Telefono Android");

@@ -327,8 +327,9 @@ mod tests {
         assert_eq!(format!("{s:?}"), "Secret(…)");
     }
 
+    // The fingerprint has four groups of four digits.
     #[test]
-    fn l_impronta_ha_quattro_gruppi_di_quattro_cifre() {
+    fn fingerprint_format() {
         let f = fingerprint(&[0xff; 32]);
         assert_eq!(f.len(), 19);
         assert!(f.split(' ').all(|g| g.len() == 4 && g.bytes().all(|c| c.is_ascii_digit())));

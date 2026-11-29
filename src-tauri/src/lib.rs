@@ -183,8 +183,9 @@ mod tests {
     /// aggiunto per una sola piattaforma) e per la configurazione, che potrebbe dichiararne
     /// altre: con `tauri-plugin-fs` registrato su Android, è ciò che tiene chiusi i comandi
     /// che leggono e scrivono file.
+    // Only the app's events and commands go to the interface.
     #[test]
-    fn all_interfaccia_vanno_solo_gli_eventi_e_i_comandi_dell_app() {
+    fn ui_gets_only_app_events_commands() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
         files.sort();
@@ -215,8 +216,9 @@ mod tests {
     /// tauri.linux.conf.json sostituisce l'elenco delle finestre, non lo completa: una voce
     /// cambiata in tauri.conf.json va ripetuta lì, altrimenti su Linux resta quella vecchia.
     /// E non deve cambiare altro: il resto della configurazione (la CSP, per dire) è comune.
+    // The Linux window repeats the common one.
     #[test]
-    fn la_finestra_di_linux_ripete_quella_comune() {
+    fn linux_window_matches_common() {
         let base: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let mut linux: Value = serde_json::from_str(include_str!("../tauri.linux.conf.json")).unwrap();
         let create = linux["app"]["windows"][0].as_object_mut().unwrap().remove("create");

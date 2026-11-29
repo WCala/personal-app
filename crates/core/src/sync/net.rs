@@ -821,8 +821,9 @@ mod tests {
         Network { iface: "wlp1s0".into(), ip: Ipv4Addr::from(ip), prefix, broadcast: None }
     }
 
+    // The default route is the one with the lowest metric that is up.
     #[test]
-    fn la_rotta_predefinita_e_quella_con_la_metrica_piu_bassa_e_accesa() {
+    fn default_route_lowest_metric() {
         let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
             enp3s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
             wlp1s0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
@@ -859,8 +860,9 @@ mod tests {
         }
     }
 
+    // Listening happens only on the network of a pairing, or during a pairing.
     #[test]
-    fn si_ascolta_solo_sulla_rete_di_un_abbinamento_o_durante_un_abbinamento() {
+    fn listen_only_on_paired_network() {
         let casa = rete([192, 168, 1, 20], 24);
         let bar = rete([10, 0, 0, 7], 24);
         let peers = [peer(Some("192.168.1.0/24"), false)];
@@ -915,8 +917,9 @@ mod tests {
         r
     }
 
+    // Discovery has one limit for everyone and drops new senders when it is full.
     #[test]
-    fn la_ricerca_ha_un_tetto_per_tutti_e_scarta_i_mittenti_nuovi_quando_e_piena() {
+    fn discovery_global_limit() {
         let r = responder(&[]);
         let t = Instant::now();
         let ip = |i: u32| Ipv4Addr::from(0x0a00_0000 + i);
@@ -940,8 +943,9 @@ mod tests {
         assert!(r.admit(ip(1000), t3), "uno già visto, passato il secondo");
     }
 
+    // Fake queries do not use up the limits of the real ones.
     #[test]
-    fn le_domande_false_non_consumano_i_limiti_di_quelle_vere() {
+    fn fake_queries_spare_limits() {
         let key = [7u8; 32];
         let vero = Ipv4Addr::new(192, 168, 1, 30);
         let r = responder(&[("tel", key)]);
@@ -959,8 +963,9 @@ mod tests {
         assert_eq!(r.decide(mai, &query(1, &key, vero), vero, t + Duration::from_secs(2)).unwrap_err(), NoAnswer::Nonce);
     }
 
+    // Three queries with the same nonce: one reply, and the limits stay those of one query.
     #[test]
-    fn tre_domande_con_lo_stesso_nonce_una_risposta_e_i_limiti_restano_quelli_di_una() {
+    fn repeated_nonce_one_reply() {
         // La ricerca rimanda la domanda a 0, 0,5 e 1 s con lo stesso nonce: chi risponde
         // risponde alla prima, le altre due non consumano né il limite per mittente né quello
         // di tutti.
@@ -993,8 +998,9 @@ mod tests {
         assert_eq!(strade_testo(&[]), "-");
     }
 
+    // Keys are read again after 30 seconds or after a pairing.
     #[test]
-    fn le_chiavi_si_rileggono_dopo_30_secondi_o_dopo_un_abbinamento() {
+    fn keys_reload() {
         let r = responder(&[("tel", [7; 32])]);
         {
             let st = r.st.lock().unwrap();
@@ -1004,8 +1010,9 @@ mod tests {
         assert!(r.st.lock().unwrap().keys.is_none());
     }
 
+    // A query already seen gets no reply and changes nothing for anyone.
     #[test]
-    fn una_domanda_gia_vista_non_riceve_risposta_e_non_sposta_nessuno() {
+    fn seen_query_ignored() {
         let key = [7u8; 32];
         let from = Ipv4Addr::new(192, 168, 1, 30);
         let r = responder(&[("tel", key)]);

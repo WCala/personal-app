@@ -142,8 +142,9 @@ mod tests {
         assert!(csp.contains("connect-src 'self' skill: http://skill.localhost;"));
     }
 
+    // The block page does not let the scripts injected by wry run.
     #[test]
-    fn la_pagina_di_blocco_non_lascia_girare_gli_script_inseriti_da_wry() {
+    fn block_page_blocks_wry_scripts() {
         // wry accoda «script-src 'sha256-…'» o lo inserisce in un script-src esistente.
         assert!(BLOCKED_CSP.starts_with("default-src 'none';"));
         assert!(!BLOCKED_CSP.contains("script-src"));

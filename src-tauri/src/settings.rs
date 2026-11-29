@@ -129,8 +129,9 @@ pub fn write(store: &Store, p: &Patch) -> Result<()> {
 mod tests {
     use super::*;
 
+    // What is written is read back, and a change touches only its own fields.
     #[test]
-    fn si_legge_cio_che_si_scrive_e_una_modifica_tocca_solo_i_suoi_campi() {
+    fn write_read_partial_update() {
         let store = Store::open_in_memory("pc0000000001").unwrap();
         write(&store, &serde_json::from_value(json!({ "accent": "#123456", "country": "ES", "registries": ["a/b"] })).unwrap()).unwrap();
         write(&store, &serde_json::from_value(json!({ "country": null })).unwrap()).unwrap();
@@ -140,9 +141,10 @@ mod tests {
         }
     }
 
+    // On Linux the settings are kept split, and the old ones are migrated.
     #[cfg(target_os = "linux")]
     #[test]
-    fn su_linux_le_impostazioni_stanno_divise_e_quelle_di_prima_si_migrano() {
+    fn linux_split_and_migration() {
         let store = Store::open_in_memory("pc0000000001").unwrap();
         store.put(NS_APP, "settings", "main", &json!({ "accent": "#abcdef", "registries": ["x/y"] })).unwrap();
         migrate(&store).unwrap();

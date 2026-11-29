@@ -216,8 +216,9 @@ impl Manifest {
 mod tests {
     use super::*;
 
+    // The invisible characters of known issue 4 do not pass.
     #[test]
-    fn i_caratteri_invisibili_del_problema_noto_4_non_passano() {
+    fn known_issue_4_hidden_chars() {
         for c in ['\u{00AD}', '\u{034F}', '\u{115F}', '\u{1160}', '\u{2800}', '\u{FE00}', '\u{FE0F}', '\u{FFA0}', '\u{202E}', '\u{2066}'] {
             assert!(!is_shown_as_written(&format!("Nome{c}")), "U+{:04X}", c as u32);
         }

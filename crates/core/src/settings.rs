@@ -218,8 +218,9 @@ mod tests {
         assert_eq!(m.settings[1].max, Some(50.0));
     }
 
+    // Without settings, the manifest stays as it was.
     #[test]
-    fn senza_impostazioni_il_manifest_resta_com_era() {
+    fn no_settings_manifest_unchanged() {
         let m: Manifest = serde_json::from_value(json!({ "id": "prova", "name": "Prova", "version": "1.0.0" })).unwrap();
         m.validate().unwrap();
         assert!(m.settings.is_empty());
@@ -287,8 +288,9 @@ mod tests {
         assert!(numero(json!({ "options": [] })).is_ok(), "un elenco di scelte vuoto vale come assente");
     }
 
+    // The limits of the declarations are inclusive.
     #[test]
-    fn i_limiti_delle_dichiarazioni_sono_compresi() {
+    fn declaration_limits_inclusive() {
         let scelte = |n: usize| -> Vec<Value> { (0..n).map(|i| json!({ "value": format!("v{i}"), "label": "x".repeat(60) })).collect() };
         manifest(json!([
             { "id": "voce", "type": "text", "label": "x".repeat(60), "default": "" },
@@ -297,8 +299,9 @@ mod tests {
         .unwrap();
     }
 
+    // Defaults cannot fill up the store.
     #[test]
-    fn i_predefiniti_non_possono_riempire_l_archivio() {
+    fn defaults_cannot_fill_store() {
         // Tutte le impostazioni di una skill stanno in un documento: predefiniti enormi lo renderebbero inscrivibile.
         let elenco = |id: &str| json!({ "id": id, "type": "list", "label": "Elenco", "default": vec!["x".repeat(200); 200] });
         let errore = manifest(json!([elenco("uno"), elenco("due")])).unwrap_err();
@@ -328,16 +331,18 @@ mod tests {
         manifest(una_per_tipo()).unwrap().settings
     }
 
+    // Without saved values, the defaults apply.
     #[test]
-    fn senza_valori_salvati_valgono_i_predefiniti() {
+    fn defaults_without_saved_values() {
         let attesi = json!({ "avvisi": true, "soglia": 5.99, "saluto": "ciao", "ordine": "prezzo", "siti-evitati": [] });
         assert_eq!(Value::Object(values(&voci(), None)), attesi);
         // Un documento che non è un oggetto vale come nessun documento.
         assert_eq!(Value::Object(values(&voci(), Some(&json!("rotto")))), attesi);
     }
 
+    // An invalid saved value falls back to the default.
     #[test]
-    fn un_valore_salvato_non_valido_torna_al_predefinito() {
+    fn invalid_saved_value_resets() {
         // L'archivio può arrivare da un altro dispositivo o da una versione precedente della skill.
         let salvato = json!({
             "avvisi": "si", "soglia": 12, "saluto": "x".repeat(201), "ordine": "colore",
@@ -353,8 +358,9 @@ mod tests {
         assert_eq!(fuori["siti-evitati"], json!([]));
     }
 
+    // A valid write changes only that entry.
     #[test]
-    fn una_scrittura_valida_cambia_solo_quella_voce() {
+    fn valid_write_changes_one_entry() {
         let salvato = json!({ "saluto": "salve", "voce-di-una-volta": 1, "ordine": "colore" });
         let documento = Value::Object(with_value(&voci(), Some(&salvato), "siti-evitati", json!(["NEGOZIOUNO", "NEGOZIODUE"])).unwrap());
         // Nel documento restano solo le voci scelte: quelle mai toccate non si fissano al
@@ -366,8 +372,9 @@ mod tests {
         );
     }
 
+    // Rejecting a text with a line break says why.
     #[test]
-    fn il_rifiuto_di_un_testo_con_un_a_capo_dice_perche() {
+    fn newline_rejection_reason() {
         let errore = with_value(&voci(), None, "saluto", json!("riga1\nriga2")).unwrap_err();
         assert!(errore.to_string().contains("a capo"), "{errore}");
         assert!(with_value(&voci(), None, "siti-evitati", json!(["NEGOZIOUNO\u{202E}"])).is_err());

@@ -188,8 +188,9 @@ mod tests {
         invio.await.unwrap();
     }
 
+    // A message over the maximum is rejected by the receiver.
     #[tokio::test]
-    async fn un_messaggio_oltre_il_massimo_e_rifiutato_da_chi_riceve() {
+    async fn oversized_message_rejected() {
         let (mut a, mut b) = canali(1000);
         // Chi manda lo rifiuta già; qui lo si manda a mano, a pezzi da 600.
         let invio = tokio::spawn(async move {

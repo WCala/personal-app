@@ -173,8 +173,9 @@ mod tests {
         assert!(!installer.is_present("prova", "1.2.0"));
     }
 
+    // A tampered file aborts the install and keeps the previous version.
     #[tokio::test]
-    async fn tampered_file_aborts_and_keeps_previous_version() {
+    async fn tampered_file_keeps_previous() {
         let repo = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let installer = Installer::new(data.path().join("skills")).unwrap();
