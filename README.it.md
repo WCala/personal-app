@@ -109,15 +109,15 @@ Le skill sono codice scaricato, quindi l'app non si fida:
    ha un'origine tutta sua, non vede la pagina dell'app, non ha `localStorage` e non può
    cambiare pagina alla finestra.
 2. **Niente rete diretta.** I file della skill arrivano con una Content-Security-Policy che
-   blocca ogni connessione. La skill chiede all'app (`personal.net.fetch`) e il backend
+   blocca ogni connessione, tranne immagini e media dagli host del manifest. La skill chiede all'app (`personal.net.fetch`) e il backend
    accetta solo https verso gli host elencati nel manifest, reindirizzamenti compresi.
    Anche per aprire una pagina nel browser la skill deve chiedere all'app
    (`personal.app.openExternal`): vale solo per gli stessi host, e ogni volta l'app ti
    chiede conferma mostrando l'indirizzo.
 3. **Permessi dal manifest approvato.** All'installazione l'app salva il manifest del catalogo;
    i controlli si fanno su quello, non su ciò che la skill dichiara mentre gira.
-4. **Chiave di sessione.** Ogni comando del backend chiede una chiave consegnata una sola volta
-   alla pagina principale. Il motore web non sempre distingue le richieste di un riquadro da
+4. **Chiave di sessione.** I comandi del backend che leggono o cambiano dati chiedono una
+   chiave consegnata una sola volta alla pagina principale. Il motore web non sempre distingue le richieste di un riquadro da
    quelle della pagina (su Linux e sui sistemi Android meno recenti non lo fa), e questa
    chiave è ciò che tiene comunque fuori le skill.
 5. **File verificati.** Ogni file scaricato deve corrispondere per dimensione e sha256 a

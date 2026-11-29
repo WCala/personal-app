@@ -110,7 +110,7 @@ Skills are downloaded code, so the app does not trust them:
    it has an origin of its own, does not see the app's page, has no `localStorage` and
    cannot change the window's page.
 2. **No direct network.** The skill's files arrive with a Content-Security-Policy that
-   blocks every connection. The skill asks the app (`personal.net.fetch`) and the backend
+   blocks every connection, except images and media from the hosts in the manifest. The skill asks the app (`personal.net.fetch`) and the backend
    accepts only https to the hosts listed in the manifest, redirects included. To open a
    page in the browser, too, the skill has to ask the app (`personal.app.openExternal`): it
    works only for the same hosts, and every time the app asks you for confirmation,
@@ -118,8 +118,8 @@ Skills are downloaded code, so the app does not trust them:
 3. **Permissions from the approved manifest.** At installation the app saves the catalog's
    manifest; the checks are made on that one, not on what the skill declares while it
    runs.
-4. **Session key.** Every backend command requires a key handed out only once to the main
-   page. The web engine does not always tell a frame's requests from the page's (on Linux
+4. **Session key.** The backend commands that read or change data require a key handed
+   out only once to the main page. The web engine does not always tell a frame's requests from the page's (on Linux
    and on less recent Android systems it does not), and this key is what keeps the skills
    out anyway.
 5. **Verified files.** Every downloaded file must match `index.json` in size and sha256;
