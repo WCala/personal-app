@@ -38,7 +38,7 @@ impl Switch {
 
 /// Ciò che serve per decidere, fotografato all'inizio della sessione (e dopo una pagina che
 /// cambia un interruttore).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Ctx {
     /// Il `device_id` di questo archivio.
     pub me: String,

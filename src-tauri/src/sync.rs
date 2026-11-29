@@ -897,6 +897,8 @@ pub fn sync_skills(state: State<'_, AppState>, token: String) -> Result<Vec<Valu
             json!({ "tipo": "catalogo_locale" })
         } else if s.conflitto {
             json!({ "tipo": "conflitto" })
+        } else if s.sorgente_persa {
+            json!({ "tipo": "sorgente_persa" })
         } else if let Some(d) = diverso {
             d
         } else if s.in_attesa {

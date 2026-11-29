@@ -52,7 +52,7 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
   const toggle = (s: SkillSync) => {
     if (s.attiva) return set(s.id, false, { tipo: "unisci" });
     // Con i dati anche altrove si sceglie che cosa tenere; da soli, si riaccende e basta.
-    if (s.altri.length > 0) setChoosing({ skill: s, scelta: "qui" });
+    if (s.altri.length > 0) setChoosing({ skill: s, scelta: partial(s) ? "unisci" : "qui" });
     else set(s.id, true, { tipo: "unisci" });
   };
 
@@ -67,6 +67,8 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
         return "Scelte diverse fatte su due dispositivi: nulla passa finché non scegli di nuovo qui.";
       case "in_attesa":
         return "In attesa dei dati dal dispositivo scelto.";
+      case "sorgente_persa":
+        return "Il dispositivo scelto per i dati è stato rimosso, e nessun altro li ha per intero: qui sono a metà. Scegli di nuovo da dove prenderli.";
       case "repository_diverso":
         return `Repository diverso su ${device(s.stato.dispositivo)}: i dati non passano.`;
       case "versioni_diverse":
@@ -77,7 +79,9 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
   };
 
   // Accesa, ma i suoi dati non vanno da nessuna parte: lo si dice prima del motivo.
-  const idle = (s: SkillSync) => s.attiva && s.stato.tipo !== "conflitto" && (s.stato.tipo === "catalogo_locale" || s.stato.tipo === "in_attesa" || s.altri.length === 0);
+  const idle = (s: SkillSync) => s.attiva && s.stato.tipo !== "conflitto" && (s.stato.tipo === "catalogo_locale" || s.stato.tipo === "in_attesa" || s.stato.tipo === "sorgente_persa" || s.altri.length === 0);
+  // Qui i dati sono a metà: «quelli di questo dispositivo» non si può scegliere.
+  const partial = (s: SkillSync) => s.stato.tipo === "in_attesa" || s.stato.tipo === "sorgente_persa";
 
   return (
     <section className="page settings sync-skills" aria-busy={skills === null}>
@@ -110,7 +114,7 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
               {note(s)}
             </p>
           )}
-          {s.stato.tipo === "conflitto" && (
+          {(s.stato.tipo === "conflitto" || s.stato.tipo === "sorgente_persa") && (
             <button type="button" className="btn" onClick={() => setChoosing({ skill: s, scelta: "unisci" })}>
               Scegli di nuovo
             </button>
@@ -147,8 +151,8 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
               ...choosing.skill.altri.map((d) => [d, `Quelli di ${device(d)}`]),
               ["unisci", "Unisci: per ogni elemento vince l'ultima modifica"],
             ].map(([value, label]) => {
-              // Chi sta ancora ricevendo i dati in vigore non può fare da sorgente.
-              const busy = choosing.skill.nonPronti.includes(value);
+              // Chi sta ancora ricevendo i dati in vigore non può fare da sorgente (qui compreso).
+              const busy = choosing.skill.nonPronti.includes(value) || (value === "qui" && partial(choosing.skill));
               return (
                 <label key={value} className="check">
                   <input type="radio" name="sorgente" value={value} disabled={busy} checked={choosing.scelta === value} onChange={() => setChoosing({ ...choosing, scelta: value })} />

@@ -34,6 +34,7 @@ export type SkillSync = {
     | { tipo: "ok" }
     | { tipo: "catalogo_locale" }
     | { tipo: "conflitto" }
+    | { tipo: "sorgente_persa" }
     | { tipo: "in_attesa" }
     | { tipo: "repository_diverso"; dispositivo: string }
     | { tipo: "versioni_diverse"; dispositivo: string; versione: string };

@@ -219,8 +219,12 @@ pub(crate) fn write_conflict(conn: &Connection, store: &Store, id: &str, gens: &
             all.push(x.clone());
         }
     }
-    if all.len() > CONFLICT_MAX {
-        all.drain(..all.len() - CONFLICT_MAX);
+    // Oltre il tetto si tolgono le più vecchie, mai quella in vigore qui: senza, il conflitto
+    // sparirebbe da qui.
+    let in_force = switch_now(conn, id)?.map(|(s, _)| s.generazione);
+    while all.len() > CONFLICT_MAX {
+        let Some(pos) = all.iter().position(|g| Some(g) != in_force.as_ref()) else { break };
+        all.remove(pos);
     }
     if all == existing || all.len() < 2 {
         return Ok(false);
@@ -236,6 +240,47 @@ fn switch_now(conn: &Connection, id: &str) -> Result<Option<(Switch, String)>> {
         .query_row("SELECT data, hlc FROM docs WHERE ns = ?1 AND collection = 'sync_skill' AND id = ?2 AND deleted = 0", params![NS_APP, id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     Ok(row.and_then(|(d, h)| serde_json::from_str::<Value>(&d).ok().as_ref().and_then(parse_switch).map(|s| (s, h))))
+}
+
+/// Se `peer` può fare da sorgente di `id`: ha per intero (nel suo ultimo hello) la
+/// generazione in vigore qui, oppure ne è già la sorgente, oppure è quella di partenza (che
+/// non «ha» nessuno). Durante un conflitto va bene anche una generazione dell'altro ramo:
+/// una della nostra catena o una delle teste del conflitto.
+pub(crate) fn source_ready(conn: &Connection, id: &str, peer: &Peer) -> Result<bool> {
+    let Some((s, _)) = switch_now(conn, id)? else { return Ok(true) };
+    if s.generazione == GENESIS || s.sorgente.as_deref() == Some(peer.device_id.as_str()) {
+        return Ok(true);
+    }
+    let ns = crate::store::skill_ns(id);
+    let mut good = vec![s.generazione.clone()];
+    if conflicts(conn)?.contains(id) {
+        good.extend(s.catena.iter().map(|(g, _)| g.clone()));
+        good.extend(conflict_heads(conn, id)?);
+    }
+    Ok(peer.holds.iter().any(|h| h.ns == ns && good.contains(&h.generazione)))
+}
+
+/// Si aspetta per intero una generazione la cui sorgente è un abbinato rimosso, e nessun
+/// altro abbinato (non rimosso) la ha: l'attesa non finirebbe mai.
+pub(crate) fn orphaned(conn: &Connection, id: &str) -> Result<bool> {
+    let ns = crate::store::skill_ns(id);
+    let Some((g, false)) = generations(conn)?.remove(&ns) else { return Ok(false) };
+    let Some(src) = switch_now(conn, id)?.and_then(|(s, _)| s.sorgente) else { return Ok(false) };
+    let peers = super::identity::peers(conn)?;
+    let gone = peers.iter().any(|p| p.device_id == src && p.revoked);
+    let someone = peers.iter().any(|p| !p.revoked && p.holds.iter().any(|h| h.ns == ns && h.generazione == g));
+    Ok(gone && !someone)
+}
+
+/// Il contesto rifatto se nel frattempo è cambiato un interruttore (una scelta fatta qui
+/// durante la sessione): le pagine che seguono valgono con la scelta nuova.
+fn fresh_ctx(conn: &Connection, ctx: &Ctx) -> Result<Option<Ctx>> {
+    let now = switches(conn)?;
+    if now == ctx.switches {
+        return Ok(None);
+    }
+    let waiting = generations(conn)?.into_iter().filter(|(_, (_, complete))| !complete).map(|(ns, (g, _))| (ns, g)).collect();
+    Ok(Some(Ctx { switches: now, conflicts: conflicts(conn)?, waiting, ..ctx.clone() }))
 }
 
 /// La forma di un interruttore che si salva e si manda: solo i campi noti, la catena al più
@@ -494,8 +539,11 @@ fn apply_items(conn: &Connection, store: &Store, ctx: &Ctx, peer: &Peer, items: 
             };
             // Un insieme che si unisce, non un documento che si sostituisce: con tre scelte
             // divergenti nessuno deve uscire dal conflitto perché l'ultimo ne nomina altre due.
+            // Si unisce ogni volta che i due insiemi sono diversi (anche se il loro è più grande ma
+            // ha un HLC più vecchio): una generazione in più non si perde per l'orologio.
             let mine = conflict_heads(conn, &it.id)?;
-            if !mine.is_empty() && !mine.iter().all(|g| theirs.contains(g)) {
+            let same = mine.len() == theirs.len() && mine.iter().all(|g| theirs.contains(g));
+            if !mine.is_empty() && !same {
                 store.observe(&it.hlc);
                 if write_conflict(conn, store, &it.id, &theirs)? {
                     out.applied += 1;
@@ -601,6 +649,8 @@ pub(crate) fn apply_page(store: &Store, ctx: &Ctx, peer: &Peer, items: &[Item], 
         let mut conn = store.conn();
         let tx = conn.transaction()?;
         let full = matches!(mark, Mark::Full { .. });
+        let refreshed = fresh_ctx(&tx, ctx)?;
+        let ctx = refreshed.as_ref().unwrap_or(ctx);
         apply_items(&tx, store, ctx, peer, items, full, now_ms, lim, &mut out)?;
         let (count, bytes): (i64, i64) = tx.query_row(
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM sync_held WHERE peer = ?1",
@@ -628,7 +678,12 @@ pub(crate) fn apply_page(store: &Store, ctx: &Ctx, peer: &Peer, items: &[Item], 
                 // namespace torna normale, e le ricezioni complete del vecchio non servono.
                 if let Some(g) = ctx.waiting.get(ns).filter(|g| ctx.peer_holds.contains(&(ns.to_string(), (*g).clone()))) {
                     tx.execute("UPDATE sync_generation SET complete = 1 WHERE ns = ?1 AND generation = ?2", params![ns, g])?;
-                    tx.execute("DELETE FROM sync_full WHERE ns = ?1", [ns])?;
+                    // Con una sorgente le altre ricezioni complete non servono più; con «Unisci»
+                    // (nessuna sorgente) sì: si unisce ciò che ha ognuno.
+                    let sourced = super::message::skill_id_of(ns).and_then(|id| ctx.switches.get(id)).is_some_and(|s| s.sorgente.is_some());
+                    if sourced {
+                        tx.execute("DELETE FROM sync_full WHERE ns = ?1", [ns])?;
+                    }
                     // Il contesto della sessione va rifatto: le pagine normali che seguono, di
                     // questo namespace, ora entrano.
                     out.switches_changed = true;
@@ -668,6 +723,8 @@ pub(crate) fn reapply_held(store: &Store, ctx: &Ctx, peer: &Peer, now_ms: u64, l
         for it in &ready {
             tx.execute("DELETE FROM sync_held WHERE peer = ?1 AND ns = ?2 AND collection = ?3 AND id = ?4", params![peer.public, it.ns, it.collection, it.id])?;
         }
+        let refreshed = fresh_ctx(&tx, ctx)?;
+        let ctx = refreshed.as_ref().unwrap_or(ctx);
         apply_items(&tx, store, ctx, peer, &ready, false, now_ms, lim, &mut out)?;
         tx.commit()?;
     }
@@ -812,6 +869,12 @@ pub(crate) struct Reconciled {
     pub failed: Vec<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Solo nei test: qualcosa che cambia l'archivio tra la fotografia e la transazione.
+    pub(crate) static RECONCILE_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&Store)>>> = std::cell::RefCell::new(None);
+}
+
 /// Allinea questo archivio agli interruttori. Per ogni generazione nuova con una sorgente
 /// che non è questo dispositivo: backup automatico (se ci sono dati veri), poi il namespace
 /// si svuota e si aspetta per intero da chi ha quella generazione. Un interruttore senza
@@ -826,9 +889,10 @@ pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Pa
         let ns = crate::store::skill_ns(&id);
         let waiting = gens.get(&ns).filter(|(_, complete)| !complete);
         let Some(src) = s.sorgente.as_ref().filter(|_| s.attiva) else {
-            if waiting.is_some() {
-                store.conn().execute("DELETE FROM sync_generation WHERE ns = ?1 AND complete = 0", [&ns])?;
-            }
+            // I dati a metà (una generazione attesa e non arrivata per intero) restano a metà:
+            // né spegnere né «Unisci» li rendono completi. Qui non si cancella l'attesa, e la
+            // generazione senza sorgente la eredita (si completa quando la manda chi la ha).
+            let partial = waiting.is_some();
             // Riaccesa senza sorgente («Unisci»), o una generazione nuova senza sorgente (una
             // scelta che chiude un conflitto): si chiede tutto a tutti, e l'ultima modifica vince
             // documento per documento. Così torna anche ciò che non è passato mentre era spenta
@@ -843,7 +907,7 @@ pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Pa
                 let mut conn = store.conn();
                 let tx = conn.transaction()?;
                 tx.execute("DELETE FROM meta WHERE key = ?1", [&key])?;
-                tx.execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, 1)", params![ns, s.generazione])?;
+                tx.execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES (?1, ?2, ?3)", params![ns, s.generazione, !partial])?;
                 if installed.contains(&id) {
                     tx.execute("DELETE FROM sync_full WHERE ns = ?1", [&ns])?;
                     want_full(&tx, &ns)?;
@@ -886,12 +950,22 @@ pub(crate) fn reconcile(store: &Store, me: &str, device_name: &str, backups: &Pa
         // Una connessione sola, e una transazione, dal controllo dei dati allo svuotamento:
         // una scrittura della skill in mezzo aspetta la fine, e poi va nella generazione nuova
         // (come se fosse arrivata un attimo dopo), invece di sparire senza essere nel backup.
+        #[cfg(test)]
+        RECONCILE_HOOK.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(store)
+            }
+        });
         let mut conn = store.conn();
-        // Immediata: dalla lettura alla fine nessun altro scrive. Si ricontrolla la generazione,
-        // che un'altra sessione può aver già applicato dopo la fotografia di sopra.
+        // Immediata: dalla lettura alla fine nessun altro scrive. Si rileggono qui la
+        // generazione, l'interruttore e i conflitti: la fotografia di sopra può essere vecchia
+        // (un'altra sessione, una pagina arrivata nel frattempo).
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let already: Option<String> = tx.query_row("SELECT generation FROM sync_generation WHERE ns = ?1", [&ns], |r| r.get(0)).optional()?;
         if already.as_deref() == Some(s.generazione.as_str()) {
+            continue;
+        }
+        if switch_now(&tx, &id)?.is_none_or(|(now, _)| now.generazione != s.generazione || now.sorgente != s.sorgente) || conflicts(&tx)?.contains(&id) {
             continue;
         }
         let (has_rows, local_rows, collections): (bool, bool, Vec<String>) = {

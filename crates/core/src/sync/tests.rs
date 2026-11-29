@@ -776,3 +776,130 @@ async fn catena_1_chi_sta_ancora_ricevendo_non_si_sceglie_come_sorgente() {
     pc.store.conn().execute("UPDATE sync_peers SET holds = ?1 WHERE device_id = 'tel000000001'", [&holds]).unwrap();
     pc.set_skill_sync("note", true, Sorgente::Peer("tel000000001".into())).unwrap();
 }
+
+// ---- Parere dell'altro modello sulla catena corretta (A–H) -----------------------------------
+
+fn waiting_for(store: &Store, gen: char) {
+    store.conn().execute("INSERT OR REPLACE INTO sync_generation (ns, generation, complete) VALUES ('skill:note', ?1, 0)", [g(gen)]).unwrap();
+}
+
+#[tokio::test]
+async fn parere_a_spegnere_non_cancella_l_attesa_a_meta() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    install(&pc, "note", "1.0.0", "a/b");
+    // Qui si aspetta per intero la 2, scelta con il telefono come sorgente.
+    data::write_switch(&pc.store, "note", &policy::Switch::new(true, Some("tel000000001".into()), g('2'), Some(data::GENESIS.into()))).unwrap();
+    waiting_for(&pc.store, '2');
+    pc.set_skill_sync("note", false, Sorgente::Unisci).unwrap();
+    assert_eq!(pc.set_skill_sync("note", true, Sorgente::Qui).unwrap_err(), SyncError::Waiting, "dati a metà diventati sorgente");
+}
+
+#[tokio::test]
+async fn parere_a_unisci_su_dati_a_meta_non_li_annuncia_completi() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    install(&pc, "note", "1.0.0", "a/b");
+    data::write_switch(&pc.store, "note", &policy::Switch::new(true, Some("tel000000001".into()), g('2'), Some(data::GENESIS.into()))).unwrap();
+    waiting_for(&pc.store, '2');
+    pc.set_skill_sync("note", false, Sorgente::Unisci).unwrap();
+    pc.set_skill_sync("note", true, Sorgente::Unisci).unwrap();
+    assert!(data::held_generations(&pc.store.conn()).unwrap().iter().all(|h| h.ns != "skill:note"), "annunciata per intero");
+}
+
+#[test]
+fn parere_b_elimina_i_dati_toglie_la_generazione_per_intero() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    store.conn().execute("INSERT INTO sync_generation (ns, generation, complete) VALUES ('skill:note', ?1, 1)", [g('2')]).unwrap();
+    store.put("skill:note", "note", "a", &json!({ "t": 1 })).unwrap();
+    store.drop_namespace("skill:note").unwrap();
+    assert!(data::held_generations(&store.conn()).unwrap().is_empty(), "dati vuoti annunciati come la generazione intera");
+}
+
+#[tokio::test]
+async fn parere_c_durante_un_conflitto_si_sceglie_chi_sta_sull_altro_ramo() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    install(&pc, "note", "1.0.0", "a/b");
+    let skill = json!([{ "id": "note", "versione": "1.0.0", "repository": "a/b" }]).to_string();
+    // Qui in vigore la 1; il telefono ha per intero la 3, l'altro ramo del conflitto.
+    let holds = json!([{ "ns": "skill:note", "generazione": g('3') }]).to_string();
+    pc.store.conn().execute("UPDATE sync_peers SET skills = ?1, holds = ?2 WHERE device_id = 'tel000000001'", [&skill, &holds]).unwrap();
+    data::write_switch(&pc.store, "note", &policy::Switch::new(true, Some("pc0000000001".into()), g('1'), Some(data::GENESIS.into()))).unwrap();
+    pc.store.put("app", "sync_conflict", "note", &json!({ "generazioni": [g('1'), g('3')] })).unwrap();
+    pc.set_skill_sync("note", true, Sorgente::Peer("tel000000001".into())).unwrap();
+}
+
+#[test]
+fn parere_d_un_conflitto_piu_completo_ma_piu_vecchio_si_unisce() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    data::write_switch(&store, "note", &policy::Switch::new(true, None, g('1'), Some(data::GENESIS.into()))).unwrap();
+    store.put("app", "sync_conflict", "note", &json!({ "generazioni": [g('1'), g('2')] })).unwrap();
+    let mut d = doc("app", "sync_conflict", "note", json!({ "generazioni": [g('1'), g('2'), g('3')] }), "tel000000001");
+    d.hlc = format!("{:012x}-0000-tel000000001", crate::store::wall_ms() - 60_000);
+    apply(&store, "tel000000001", vec![d]);
+    assert!(data::conflict_heads(&store.conn(), "note").unwrap().contains(&g('3')), "la terza generazione persa");
+}
+
+#[test]
+fn parere_e_il_troncamento_non_toglie_mai_la_generazione_in_vigore() {
+    let store = store_with_peer("pc0000000001", &["tel000000001"]);
+    data::write_switch(&store, "note", &policy::Switch::new(true, None, g('1'), Some(data::GENESIS.into()))).unwrap();
+    let otto: Vec<String> = "12345678".chars().map(g).collect();
+    store.put("app", "sync_conflict", "note", &json!({ "generazioni": otto })).unwrap();
+    data::write_conflict(&store.conn(), &store, "note", &[g('9')]).unwrap();
+    let heads = data::conflict_heads(&store.conn(), "note").unwrap();
+    assert!(heads.contains(&g('1')), "{heads:?}");
+    assert!(data::conflicts(&store.conn()).unwrap().contains("note"));
+}
+
+#[test]
+fn parere_f_il_riallineamento_rilegge_l_interruttore_nella_transazione() {
+    let store = store_with_peer("lap000000001", &["pc0000000001"]);
+    store.put("skill:note", "note", "mia", &json!({ "t": 1 })).unwrap();
+    store.put("app", "sync_skill", "note", &json!({ "attiva": true, "sorgente": "tel000000001", "generazione": g('1'), "base": data::GENESIS })).unwrap();
+    // Tra la fotografia e la transazione arriva il conflitto su quella scelta.
+    data::RECONCILE_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|s: &Store| {
+            s.put("app", "sync_conflict", "note", &json!({ "generazioni": [g('1'), g('2')] })).unwrap();
+        }))
+    });
+    let dir = std::env::temp_dir().join(format!("personal-backup-{}", uuid::Uuid::new_v4().simple()));
+    data::reconcile(&store, "lap000000001", "Portatile", &dir, 3, crate::store::wall_ms()).unwrap();
+    data::RECONCILE_HOOK.with(|h| *h.borrow_mut() = None);
+    assert!(store.get("skill:note", "note", "mia").unwrap().is_some(), "svuotata per una scelta già contestata");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn parere_g_una_scelta_qui_durante_la_sessione_vale_per_le_pagine_dopo() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    install(&pc, "note", "1.0.0", "a/b");
+    let skill = json!([{ "id": "note", "versione": "1.0.0", "repository": "a/b" }]);
+    let peer = identity::peer_by_device(&pc.store.conn(), "tel000000001").unwrap().unwrap();
+    let skills: Vec<message::SkillInfo> = serde_json::from_value(skill).unwrap();
+    let ctx = data::context(&pc.store.conn(), pc.store.device_id(), &peer, &skills, &[]).unwrap();
+    // Durante la sessione l'utente sceglie «tieni quelli di qui».
+    pc.set_skill_sync("note", true, Sorgente::Qui).unwrap();
+    let lim = data::Limits { skew_ms: 300_000, held_items: 10_000, held_bytes: 16 << 20 };
+    let d = doc("skill:note", "note", "del-telefono", json!({ "t": 1 }), "tel000000001");
+    let Ok(out) = data::apply_page(&pc.store, &ctx, &peer, &[d], data::Mark::Seq(None), crate::store::wall_ms(), &lim).unwrap() else { panic!() };
+    assert_eq!(out.applied, 0, "un dato dell'altro è entrato nella generazione scelta «qui»");
+}
+
+#[tokio::test]
+async fn parere_h_revocata_l_unica_sorgente_l_attesa_lo_dice_e_si_sceglie_di_nuovo() {
+    let (pc, tel) = (engine("PC", "pc0000000001"), engine("Telefono", "tel000000001"));
+    pair(&pc, &tel).await;
+    install(&pc, "note", "1.0.0", "a/b");
+    data::write_switch(&pc.store, "note", &policy::Switch::new(true, Some("tel000000001".into()), g('2'), Some(data::GENESIS.into()))).unwrap();
+    waiting_for(&pc.store, '2');
+    pc.remove_peer("tel000000001").unwrap();
+    let share = pc.skill_shares().unwrap().remove(0);
+    assert!(share.sorgente_persa, "nessun messaggio");
+    pc.set_skill_sync("note", true, Sorgente::Unisci).unwrap();
+    let s = &data::switches(&pc.store.conn()).unwrap()["note"];
+    assert_ne!(s.generazione, g('2'), "l'attesa resta per sempre");
+    assert!(!pc.skill_shares().unwrap()[0].sorgente_persa);
+}

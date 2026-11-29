@@ -221,6 +221,9 @@ pub struct SkillShare {
     /// Tra gli `altri`, quelli che non hanno per intero la generazione in vigore (nel loro
     /// ultimo hello): non si possono scegliere come sorgente.
     pub non_pronti: Vec<String>,
+    /// Si aspetta una generazione la cui sorgente non c'è più (rimossa) e che nessun altro
+    /// abbinato ha per intero: l'attesa non finirebbe. Si sceglie di nuovo.
+    pub sorgente_persa: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -731,14 +734,8 @@ impl SyncEngine {
                     return Err(SyncError::NotShared);
                 }
                 // x non ha per intero la generazione in vigore (nel suo ultimo hello): sta ancora
-                // ricevendo, i suoi dati sono a metà, e non può farne da sorgente. Quella di
-                // partenza non la «ha» nessuno: lì valgono i dati di ognuno.
-                let ns = crate::store::skill_ns(id);
-                // Se la generazione in vigore ha già x come sorgente, x la ha per definizione.
-                let current = data::switches(&conn)?.remove(id);
-                let in_force = current.as_ref().map_or(data::GENESIS, |s| s.generazione.as_str());
-                let its_own = current.as_ref().is_some_and(|s| s.sorgente.as_deref() == Some(x.as_str()));
-                if in_force != data::GENESIS && !its_own && !peer.is_some_and(|p| p.holds.iter().any(|g| g.ns == ns && g.generazione == in_force)) {
+                // ricevendo, i suoi dati sono a metà, e non può farne da sorgente.
+                if !peer.as_ref().map(|p| data::source_ready(&conn, id, p)).transpose()?.unwrap_or(false) {
                     return Err(SyncError::Waiting);
                 }
                 Some(x)
@@ -748,9 +745,12 @@ impl SyncEngine {
         // la base: quella in vigore). Spegnere e «Unisci» cambiano solo `attiva` e `sorgente`.
         let current = data::switches(&self.store.conn())?.remove(id);
         let in_conflict = data::conflicts(&self.store.conn())?.contains(id);
+        // La sorgente attesa è stata rimossa e nessuno ha la generazione: come in un conflitto,
+        // la scelta nuova crea una generazione (e l'attesa vecchia finisce).
+        let orphan = data::orphaned(&self.store.conn(), id)?;
         let in_force = current.as_ref().map_or(data::GENESIS.to_string(), |s| s.generazione.clone());
         let mut catena = current.as_ref().map_or_else(Vec::new, |s| s.catena.clone());
-        let (generazione, base) = if sorgente.is_some() || in_conflict {
+        let (generazione, base) = if sorgente.is_some() || in_conflict || orphan {
             let g = identity::random_token()?;
             // Una scelta che chiude un conflitto discende da tutte e due le generazioni: nella
             // catena anche l'altra, così chi la aveva vede una scelta fatta dopo la sua.
@@ -818,20 +818,13 @@ impl SyncEngine {
         let waiting: std::collections::HashSet<String> =
             data::generations(&conn)?.into_iter().filter(|(_, (_, complete))| !complete).map(|(ns, _)| ns).collect();
         let peers: Vec<Peer> = identity::peers(&conn)?.into_iter().filter(|p| !p.revoked).collect();
-        // Come in `set_skill_sync`: chi non ha per intero la generazione in vigore (salvo quella
-        // di partenza, e salvo che ne sia la sorgente) non è pronto per fare da sorgente.
-        let ready = |p: &Peer, id: &str| {
-            let ns = crate::store::skill_ns(id);
-            match switches.get(id) {
-                Some(s) if s.generazione != data::GENESIS && s.sorgente.as_deref() != Some(p.device_id.as_str()) => {
-                    p.holds.iter().any(|g| g.ns == ns && g.generazione == s.generazione)
-                }
-                _ => true,
-            }
-        };
+        // Come in `set_skill_sync`: chi non ha per intero la generazione in vigore non è pronto
+        // per fare da sorgente.
+        let ready = |p: &Peer, id: &str| data::source_ready(&conn, id, p).unwrap_or(false);
         let mut out: Vec<SkillShare> = installed
             .values()
             .map(|mine| SkillShare {
+                sorgente_persa: data::orphaned(&conn, &mine.id).unwrap_or(false),
                 non_pronti: peers.iter().filter(|p| p.skills.iter().any(|s| s.id == mine.id) && !ready(p, &mine.id)).map(|p| p.device_id.clone()).collect(),
                 id: mine.id.clone(),
                 attiva: switches.get(&mine.id).is_none_or(|s| s.attiva),
