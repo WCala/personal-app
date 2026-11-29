@@ -215,6 +215,9 @@ pub struct SkillShare {
     pub fase: String,
     /// Scelte diverse fatte su due dispositivi: non viaggia finché l'utente non sceglie.
     pub conflitto: bool,
+    /// Sotto (anche sotto un conflitto) si sta ricevendo: i dati di qui sono di prima della
+    /// scelta in vigore, e «Unisci» li riporterebbe a tutti, con gli elementi che N aveva tolto.
+    pub in_ricezione: bool,
     /// In ricezione: il dispositivo da cui arrivano i dati (o la sorgente scelta), e quanti
     /// documenti sono già nell'appoggio.
     pub ricevo_da: Option<String>,
@@ -227,7 +230,9 @@ pub struct SkillShare {
     /// Da mostrare: `annullata` (la sorgente ha eliminato i dati), `scartate:n` (modifiche
     /// fatte durante la ricezione che non sono entrate).
     pub nota: Option<String>,
-    /// `backup` (il backup automatico della fine non è riuscito), `spazio` (appoggio pieno).
+    /// `backup:<n>` (il backup automatico della fine non è riuscito n volte di fila),
+    /// `backup_fermo` (non è riuscito tre volte: la ricezione è ferma), `spazio` (appoggio pieno:
+    /// si ricomincia da capo).
     pub errore: Option<String>,
     /// Ci sono già 10 backup automatici recenti: una sostituzione non partirebbe.
     pub backup_pieno: bool,
@@ -864,6 +869,7 @@ impl SyncEngine {
                 attiva: sw.is_none_or(|s| s.attiva),
                 fase: r.fase_vista().nome().to_string(),
                 conflitto: r.sospesa || conflicts.contains(&mine.id),
+                in_ricezione: r.fase == stato::Fase::Ricezione,
                 ricevo_da,
                 ricevuti,
                 manca,

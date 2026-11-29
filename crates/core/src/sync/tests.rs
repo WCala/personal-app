@@ -952,3 +952,164 @@ async fn una_ricezione_verso_un_altra_generazione_tiene_le_scritture_fatte_dall_
     assert!(ids(&pc).contains(&"x".to_string()), "{:?}", ids(&pc));
     assert!(ids(&tel).contains(&"x".to_string()));
 }
+
+// ---- Secondo parere sulle correzioni (29/11/2026) ---------------------------------------
+
+fn pagina_completa(store: &Store, env: &data::Ambiente, peer: &Peer, ctx: &policy::Ctx, lim: &data::Limits, items: &[message::Item], partenza: Option<&str>, fine: bool) -> data::Applied {
+    let gen = g('2');
+    // Una pagina vuota (una «fine» rimandata) finisce dove comincia.
+    let dopo = ("note".to_string(), items.last().map(|i| i.id.clone()).or(partenza.map(String::from)).unwrap_or("z".to_string()));
+    let partenza = partenza.map(|p| ("note".to_string(), p.to_string()));
+    let mark = data::Mark::Full { ns: "skill:note", partenza: partenza.as_ref(), dopo: Some(&dopo), fine, generazione: &gen, inizio: Some(1) };
+    let _ = store;
+    data::apply_page(env, ctx, peer, items, mark, crate::store::wall_ms(), lim).unwrap().unwrap()
+}
+
+fn con_ora(it: message::Item, ms: u64) -> message::Item {
+    message::Item { hlc: format!("{ms:012x}-0000-tel000000001"), ..it }
+}
+
+#[test]
+fn le_scritture_rimesse_sopra_hanno_un_hlc_piu_alto_dei_documenti_di_n() {
+    // 1: il mittente ha l'orologio avanti di 30 s; la sua «a» arriva con la fine nella stessa
+    // pagina. La «a» scritta qui durante la ricezione resta sopra, e deve vincere anche lì.
+    let (store, peer, ctx, lim) = pc_in_ricezione();
+    store.put("skill:note", "note", "a", &json!({ "v": "qui" })).unwrap();
+    let it = con_ora(doc("skill:note", "note", "a", json!({ "v": "n" }), "tel000000001"), crate::store::wall_ms() + 30_000);
+    pagina_completa(&store, &amb(&store), &peer, &ctx, &lim, &[it.clone()], None, true);
+    let d = store.get("skill:note", "note", "a").unwrap().unwrap();
+    assert_eq!(d.data["v"], "qui");
+    let hlc: String = store.conn().query_row("SELECT hlc FROM docs WHERE ns = 'skill:note' AND id = 'a'", [], |r| r.get(0)).unwrap();
+    assert!(hlc > it.hlc, "{hlc} <= {}", it.hlc);
+}
+
+#[test]
+fn le_voci_sospese_di_n_restano_dopo_la_sostituzione_e_entrano_alla_loro_ora() {
+    // 2: un documento di N con l'ora oltre lo scarto resta sospeso; la sostituzione non lo
+    // butta, e alla sua ora entra.
+    let (store, peer, ctx, lim) = pc_in_ricezione();
+    let ora = crate::store::wall_ms();
+    let a = doc("skill:note", "note", "a", json!({ "v": 1 }), "tel000000001");
+    let f = con_ora(doc("skill:note", "note", "f", json!({ "v": 1 }), "tel000000001"), ora + 10 * 60 * 1000);
+    let out = pagina_completa(&store, &amb(&store), &peer, &ctx, &lim, &[a, f], None, true);
+    assert_eq!(out.held, 1);
+    assert_eq!(data::riga(&store.conn(), "skill:note").unwrap().fase, stato::Fase::Completo);
+    assert_eq!(data::held_count(&store.conn()).unwrap(), 1, "la voce sospesa di N resta");
+    data::reapply_held(&amb(&store), &ctx, &peer, ora + 11 * 60 * 1000, &lim).unwrap();
+    assert!(store.get("skill:note", "note", "f").unwrap().is_some());
+}
+
+#[test]
+fn buttare_l_appoggio_fa_rimandare_le_pagine_normali_finite_dentro() {
+    // 3: pagine normali di chi ha N finite nell'appoggio (il suo cursore è andato avanti); poi
+    // l'appoggio fermo da 24 ore si butta: le sue pagine normali devono tornare.
+    let (store, peer, ctx, lim) = pc_in_ricezione();
+    store.conn().execute("UPDATE sync_peers SET recv_cursor = 50", []).unwrap();
+    let items = vec![doc("skill:note", "note", "a", json!({ "v": 1 }), "tel000000001")];
+    data::apply_page(&amb(&store), &ctx, &peer, &items, data::Mark::Seq(Some(60)), crate::store::wall_ms(), &lim).unwrap().unwrap();
+    assert_eq!(stato::peso_appoggio(&store.conn(), Some("skill:note")).unwrap().0, 1, "nell'appoggio");
+    let mut env = amb(&store);
+    env.ora += 25 * 60 * 60 * 1000;
+    data::per_tutte(&env, &stato::Evento::Tempo).unwrap();
+    assert_eq!(stato::peso_appoggio(&store.conn(), Some("skill:note")).unwrap().0, 0, "buttato");
+    let r: Option<i64> = store.conn().query_row("SELECT riprendi FROM sync_peers", [], |r| r.get(0)).unwrap();
+    assert_eq!(r, Some(0));
+}
+
+#[test]
+fn con_le_sole_impostazioni_della_skill_la_sostituzione_fa_il_backup() {
+    // 4: per la conferma di «Qui» le impostazioni non contano come dati; per il backup sì,
+    // perché la sostituzione le cancella.
+    let (store, peer, ctx, lim) = pc_in_ricezione();
+    store.put("skill:note", "_impostazioni", "main", &json!({ "tema": "scuro" })).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let env = data::Ambiente { store: &store, me: store.device_id(), nome: "PC", backups: dir.path(), keep: 3, ora: crate::store::wall_ms() };
+    pagina_completa(&store, &env, &peer, &ctx, &lim, &[doc("skill:note", "note", "a", json!({ "v": 1 }), "tel000000001")], None, true);
+    assert_eq!(data::riga(&store.conn(), "skill:note").unwrap().fase, stato::Fase::Completo);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn un_backup_che_non_riesce_mai_ferma_la_ricezione_al_terzo_tentativo() {
+    // 5: la cartella dei backup non si può creare. Ogni «fine» fallisce; al terzo l'appoggio si
+    // butta, la riga lo dice, e non si chiede più nulla finché non si sceglie di nuovo.
+    let (store, peer, ctx, lim) = pc_in_ricezione();
+    store.put("skill:note", "note", "qui", &json!({ "v": 1 })).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let env = data::Ambiente { store: &store, me: store.device_id(), nome: "PC", backups: file.path(), keep: 3, ora: crate::store::wall_ms() };
+    let a = || vec![doc("skill:note", "note", "a", json!({ "v": 1 }), "tel000000001")];
+    pagina_completa(&store, &env, &peer, &ctx, &lim, &a(), None, true);
+    assert_eq!(data::riga(&store.conn(), "skill:note").unwrap().errore.as_deref(), Some("backup:1"));
+    for _ in 0..2 {
+        // Chi manda rimanda la «fine» dal punto salvato.
+        pagina_completa(&store, &env, &peer, &ctx, &lim, &[], Some("a"), true);
+    }
+    let r = data::riga(&store.conn(), "skill:note").unwrap();
+    assert_eq!((r.fase, r.errore.as_deref()), (stato::Fase::Ricezione, Some("backup_fermo")));
+    assert_eq!(stato::peso_appoggio(&store.conn(), Some("skill:note")).unwrap().0, 0, "l'appoggio non resta occupato");
+    assert!(data::full_requests(&store.conn(), &peer).unwrap().is_empty(), "non si chiede più nulla");
+    assert_eq!(ids_store(&store), ["qui"]);
+}
+
+#[test]
+fn una_pagina_centrale_rifiutata_ferma_le_altre_e_la_fine() {
+    // G1 dentro una sessione: la seconda pagina non parte dal punto salvato (come la tiene
+    // `recv_turn`, anche le pagine dopo restano spostate): nulla entra, la fine non sostituisce.
+    let (store, peer, ctx, lim) = pc_in_ricezione();
+    store.put("skill:note", "note", "qui", &json!({ "v": 1 })).unwrap();
+    let env = amb(&store);
+    let p = |id: &str| vec![doc("skill:note", "note", id, json!({ "v": 1 }), "tel000000001")];
+    pagina_completa(&store, &env, &peer, &ctx, &lim, &p("a"), None, false);
+    pagina_completa(&store, &env, &peer, &ctx, &lim, &p("c"), Some("b"), false);
+    pagina_completa(&store, &env, &peer, &ctx, &lim, &p("d"), Some("c"), true);
+    let r = data::riga(&store.conn(), "skill:note").unwrap();
+    assert_eq!(r.fase, stato::Fase::Ricezione);
+    assert_eq!(stato::peso_appoggio(&store.conn(), Some("skill:note")).unwrap().0, 1, "solo la prima pagina");
+    assert_eq!(ids_store(&store), ["qui"]);
+    // La sessione dopo riparte da «a». «qui», scritta durante la ricezione (né in M né in N),
+    // resta sopra.
+    pagina_completa(&store, &env, &peer, &ctx, &lim, &p("b"), Some("a"), true);
+    assert_eq!(ids_store(&store), ["a", "b", "qui"]);
+}
+
+#[test]
+fn rimosso_chi_mandava_la_fotografia_di_m_resta() {
+    // G4 per la strada di «Rimuovi»: l'appoggio si butta, ma M resta quella dell'inizio.
+    let (store, peer, ctx, lim) = pc_in_ricezione();
+    store.conn().execute("INSERT INTO sync_appoggio_m (ns, collection, id) VALUES ('skill:note', 'note', 'c')", []).unwrap();
+    pagina_completa(&store, &amb(&store), &peer, &ctx, &lim, &[doc("skill:note", "note", "a", json!({ "v": 1 }), "tel000000001")], None, false);
+    let tel = data::hex(&peer.public);
+    {
+        let env = amb(&store);
+        let mut conn = store.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        data::passo(&tx, &env, "skill:note", &stato::Evento::Rimosso { da: &tel }).unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(stato::peso_appoggio(&store.conn(), Some("skill:note")).unwrap().0, 0, "buttato");
+    let m: i64 = store.conn().query_row("SELECT COUNT(*) FROM sync_appoggio_m WHERE ns = 'skill:note'", [], |r| r.get(0)).unwrap();
+    assert_eq!(m, 1);
+}
+
+#[tokio::test]
+async fn in_conflitto_sopra_una_ricezione_la_pagina_sa_che_unire_riporta_i_dati_di_prima() {
+    // 7: da un conflitto (o dalla sorgente persa) sopra una ricezione, «Unisci» unisce i dati
+    // di qui, di prima della scelta: la pagina lo deve dire prima della conferma.
+    let (pc, tel) = due_con_note().await;
+    pc.store.put("skill:note", "note", "p", &json!({ "v": 1 })).unwrap();
+    tel.store.put("skill:note", "note", "t", &json!({ "v": 1 })).unwrap();
+    tel.set_skill_sync("note", true, Sorgente::Qui).unwrap();
+    sync(&pc, &tel, "tel000000001").await;
+    assert!(pc.skill_shares().unwrap()[0].in_ricezione);
+    // Un conflitto sopra: il segno resta, la fase vista è «sospesa».
+    {
+        let mut conn = pc.store.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        data::passo(&tx, &pc.ambiente(), "skill:note", &stato::Evento::Conflitto).unwrap();
+        tx.commit().unwrap();
+    }
+    let s = &pc.skill_shares().unwrap()[0];
+    assert!(s.in_ricezione && s.fase == "sospesa", "{s:?}");
+    pc.set_skill_sync("note", true, Sorgente::Unisci).unwrap();
+    assert!(!pc.skill_shares().unwrap()[0].in_ricezione);
+}

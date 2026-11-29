@@ -535,7 +535,7 @@ fn apply_items(conn: &Connection, env: &Ambiente, ctx: &Ctx, peer: &Peer, items:
                 Err(()) => {
                     // Lo spazio è finito: l'appoggio avrebbe dei buchi. Si butta, e il resto
                     // della pagina (e la sua fine) non entra.
-                    stato::spazio_finito(conn, &it.ns, now_ms)?;
+                    passo(conn, env, &it.ns, &Evento::SpazioFinito)?;
                     rotte.insert(it.ns.clone(), Verdetto::Rifiuta);
                     out.rejected += 1;
                 }
@@ -742,7 +742,8 @@ pub(crate) fn full_requests(conn: &Connection, peer: &Peer) -> Result<Vec<FullRe
     let installed = installed_skills(conn)?;
     let mut out = Vec::new();
     for r in stato::righe(conn)? {
-        if r.sospesa || !skill_id_of(&r.ns).is_some_and(|id| installed.contains(id)) {
+        // Sospesa, non installata, o ferma dopo i backup non riusciti: non si chiede nulla.
+        if r.sospesa || r.errore.as_deref() == Some("backup_fermo") || !skill_id_of(&r.ns).is_some_and(|id| installed.contains(id)) {
             continue;
         }
         let generazione = match r.fase {
@@ -969,11 +970,16 @@ pub(crate) fn passo(conn: &Connection, env: &Ambiente, ns: &str, e: &Evento<'_>)
             Azione::Sostituisci { .. } => {
                 // Prima il backup automatico dei dati di qui: se non riesce, nulla si sostituisce
                 // e la riga resta in ricezione, con l'errore da mostrare.
-                if ha_dati && auto_backup(conn, id, env.nome, env.backups, env.keep, env.ora).is_err() {
+                // Qualunque documento, anche delle raccolte dell'app: la sostituzione li cancella.
+                let ha_documenti: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM docs WHERE ns = ?1 AND deleted = 0)", [ns], |r| r.get(0))?;
+                if ha_documenti && auto_backup(conn, id, env.nome, env.backups, env.keep, env.ora).is_err() {
                     let fallito = stato::next(&prima, &Evento::BackupFallito, &f);
                     for a in &fallito.azioni {
-                        if let Azione::Registro(k) = a {
-                            identity::log(conn, env.ora, k, dispositivo.as_deref(), Some(id))?;
+                        match a {
+                            Azione::Registro(k) => identity::log(conn, env.ora, k, dispositivo.as_deref(), Some(id))?,
+                            Azione::ButtaAppoggio => stato::butta_appoggio(conn, ns)?,
+                            // La cella 20 non ha altre azioni (lo controlla `c20_ricezione_terzo`).
+                            _ => {}
                         }
                     }
                     if let Some(r) = &fallito.riga {
@@ -992,7 +998,18 @@ pub(crate) fn passo(conn: &Connection, env: &Ambiente, ns: &str, e: &Evento<'_>)
                 // Le voci sospese di questa skill non dicono di quale generazione erano: con un
                 // orologio avanti, una di prima batterebbe una lapide di N (documento risorto).
                 // Quelle di chi ha mandato N tornano con il riavvolgimento delle sue pagine.
-                let sospese = conn.execute("DELETE FROM sync_held WHERE ns = ?1", [ns])?;
+                // Si tengono quelle di chi poteva mandare N (sono di N, o più recenti: il suo HLC
+                // cresce sempre), e si applicano alla loro ora.
+                let tenere: HashSet<String> = prima.da.keys().cloned().collect();
+                let peers: Vec<Vec<u8>> = {
+                    let mut stmt = conn.prepare("SELECT DISTINCT peer FROM sync_held WHERE ns = ?1")?;
+                    let rows = stmt.query_map([ns], |r| r.get(0))?;
+                    rows.collect::<rusqlite::Result<_>>()?
+                };
+                let mut sospese = 0;
+                for p in peers.iter().filter(|p| !tenere.contains(&hex(p))) {
+                    sospese += conn.execute("DELETE FROM sync_held WHERE ns = ?1 AND peer = ?2", params![ns, p])?;
+                }
                 if sospese > 0 {
                     identity::log_count(conn, env.ora, "sospese_scartate", dispositivo.as_deref(), Some(id), sospese as i64)?;
                 }

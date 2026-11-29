@@ -46,8 +46,11 @@ export type SkillSync = {
   altri: string[];
   /** `annullata` (la sorgente ha eliminato i dati), `scartate:n` (modifiche fatte durante una ricezione che non sono entrate). */
   nota: string | null;
-  /** `backup` (il backup automatico non è riuscito: nulla sostituito), `spazio` (area di ricezione piena). */
+  /** `backup:<n>` (il backup automatico non è riuscito n volte: nulla sostituito), `backup_fermo`
+   * (non è riuscito tre volte: la ricezione è ferma), `spazio` (area di ricezione piena). */
   errore: string | null;
+  /** Sotto, anche sotto un conflitto, si sta ricevendo: i dati di qui sono di prima della scelta. */
+  inRicezione: boolean;
   backup: { file: string; quando: number } | null;
   /** Già 10 backup automatici recenti: una sostituzione non partirebbe. */
   backupPieno: boolean;
@@ -79,6 +82,12 @@ export type Elsewhere = { id: string; versione: string; repository: string | nul
 
 export type PairOffer = { codice: string; qr: { lato: number; moduli: string }; scade: number };
 export type PairRequest = { id: number; impronta: string; nome: string };
+
+/** «Unisci» qui riporterebbe a tutti i dati di prima della scelta che si stava ricevendo, anche gli
+ * elementi che l'altro dispositivo aveva tolto: la pagina lo dice prima della conferma. */
+export function unisciRiporta(s: SkillSync): boolean {
+  return s.inRicezione;
+}
 
 /** Il codice di un errore del backend («codice: testo»), se è nell'elenco. */
 export function syncCode(e: unknown): SyncCode | null {

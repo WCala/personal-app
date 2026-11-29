@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Confirm from "../components/Confirm";
 import Icon from "../components/Icon";
-import { syncCode, syncMessage, type SkillSync, type Sorgente, type SyncStatus } from "../lib/sync";
+import { syncCode, syncMessage, unisciRiporta, type SkillSync, type Sorgente, type SyncStatus } from "../lib/sync";
 import type { Backend, Installed } from "../lib/types";
 
 type Props = { backend: Backend; installed: Installed[]; onBack: () => void };
@@ -89,8 +89,10 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
     if (s.nota === "annullata") out.push("Il dispositivo scelto ha eliminato i dati che aveva deciso di tenere: la scelta è annullata, e si uniscono i dati di tutti.");
     const scartate = s.nota?.startsWith("scartate:") ? Number(s.nota.slice(9)) : 0;
     if (scartate > 0) out.push(`${scartate === 1 ? "Una modifica fatta" : `${scartate} modifiche fatte`} durante la ricezione non ${scartate === 1 ? "è entrata" : "sono entrate"}: riguardava${scartate === 1 ? "" : "no"} elementi che l'altro dispositivo aveva tolto.`);
-    if (s.errore === "backup") out.push("Il backup automatico non è riuscito: i dati di questo dispositivo non sono stati sostituiti. Si riprova alla prossima sincronizzazione.");
-    if (s.errore === "spazio") out.push("Lo spazio per ricevere i dati è finito (50 MB per skill, 100 MB in tutto): la ricezione è ferma.");
+    if (s.errore?.startsWith("backup:")) out.push("Il backup automatico non è riuscito: i dati di questo dispositivo non sono stati sostituiti. Si riprova alla prossima sincronizzazione.");
+    if (s.errore === "backup_fermo")
+      out.push("Il backup automatico non è riuscito tre volte di fila (spazio sul disco, o troppi backup nella cartella): la ricezione è ferma e i dati di questo dispositivo restano quelli di prima. Libera spazio, poi scegli di nuovo.");
+    if (s.errore === "spazio") out.push("Lo spazio per ricevere i dati è finito (50 MB per skill, 100 MB in tutto): nulla è stato sostituito, e la ricezione ricomincia da capo alla prossima sincronizzazione.");
     return out;
   };
 
@@ -178,6 +180,12 @@ export default function SyncSkills({ backend, installed, onBack }: Props) {
             ))}
           </fieldset>
           <p className="help">Per tenere quelli di un altro dispositivo, fai questa scelta su quel dispositivo.</p>
+          {choosing.scelta === "unisci" && unisciRiporta(choosing.skill) && (
+            <p className="help is-warn">
+              Questo dispositivo stava ricevendo i dati scelti altrove: i suoi sono di prima di quella scelta. Unendo, tornano su tutti i dispositivi, anche gli
+              elementi che nel frattempo erano stati tolti.
+            </p>
+          )}
           {choosing.scelta === "qui" && <p className="help">Gli altri dispositivi fanno prima un backup automatico dei loro dati, che si può reimportare.</p>}
         </Confirm>
       )}

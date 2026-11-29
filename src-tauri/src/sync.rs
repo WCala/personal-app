@@ -919,7 +919,7 @@ pub fn sync_skills(state: State<'_, AppState>, token: String) -> Result<Vec<Valu
         let altri: Vec<&String> = s.altri.iter().filter(|(_, p)| *p == PeerSkill::Uguale).map(|(d, _)| d).collect();
         out.push(json!({
             "id": s.id, "attiva": s.attiva, "stato": stato, "altri": altri, "backup": backup, "backupPieno": s.backup_pieno,
-            "nota": s.nota, "errore": s.errore,
+            "nota": s.nota, "errore": s.errore, "inRicezione": s.in_ricezione,
         }));
     }
     Ok(out)

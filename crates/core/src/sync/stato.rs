@@ -27,6 +27,8 @@ pub(crate) const APPOGGIO_MAX: u64 = crate::backup::MAX_BACKUP_BYTES;
 pub(crate) const APPOGGIO_TOTALE: u64 = 100 * 1024 * 1024;
 /// Un appoggio fermo da tanto si butta (i dati di qui sono interi comunque).
 pub(crate) const APPOGGIO_FERMO_MS: u64 = 24 * 60 * 60 * 1000;
+/// I backup automatici non riusciti di fila dopo i quali una ricezione si ferma.
+pub(crate) const BACKUP_TENTATIVI: u32 = 3;
 /// Un abbinato in `da` di un'unione che non si vede da tanto non la tiene aperta.
 pub(crate) const ASSENTE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -236,6 +238,8 @@ pub(crate) enum Evento<'a> {
     Richiesta { da: &'a str, generazione: Option<&'a str> },
     /// 22.
     Tempo,
+    /// 24: lo spazio dell'appoggio è finito mentre entrava una pagina.
+    SpazioFinito,
     /// 23: l'hello di P mostra per la prima volta la stessa skill di qui (prima aveva un'altra
     /// versione o un altro repository, o non la aveva), dopo almeno una sessione con lui.
     DiventaUguale { da: &'a str },
@@ -567,6 +571,14 @@ pub(crate) fn next(r: &Riga, e: &Evento<'_>, f: &Fatti<'_>) -> Esito {
         },
         (Completo | Spento | Sospesa, Evento::Hello { .. }) => Esito::uguale(r),
 
+        // 24: l'appoggio avrebbe dei buchi. Si butta, i punti ripartono da capo, e la fine non
+        // sostituisce finché una ricezione ricominciata da capo non entra per intero (R×10, R×11).
+        (Ricezione, Evento::SpazioFinito) => {
+            let riga = Riga { errore: Some("spazio".into()), da: r.da.keys().map(|k| (k.clone(), Attesa::default())).collect(), appoggio_dal: Some(f.ora), ..r.clone() };
+            Esito { verdetto: Some(Verdetto::Rifiuta), ..Esito::con(riga, vec![Azione::ButtaAppoggio]) }
+        }
+        (Completo | Unione | Spento | Sospesa, Evento::SpazioFinito) => Esito::uguale(r),
+
         // 23: ciò che P ha scritto mentre la skill era diversa non è passato (il cursore delle
         // sue pagine normali è andato oltre): se P è sulla stessa linea, un'unione con lui.
         (Completo | Unione, Evento::DiventaUguale { da }) => match (f.abbinato(da), r.dati.as_deref()) {
@@ -644,8 +656,16 @@ pub(crate) fn next(r: &Riga, e: &Evento<'_>, f: &Fatti<'_>) -> Esito {
         (Completo | Unione | Ricezione | Spento | Sospesa, Evento::Scrittura | Evento::Riavvio) => Esito::uguale(r),
 
         // 20.
+        // Al terzo backup non riuscito di fila (dati oltre il tetto, disco pieno) la ricezione si
+        // ferma: l'appoggio non resta occupato e non si chiede più nulla finché non si sceglie di
+        // nuovo (o arriva un'altra generazione, o si reinstalla).
         (Ricezione, Evento::BackupFallito) => {
-            Esito::con(Riga { errore: Some("backup".into()), ..r.clone() }, vec![Azione::Registro("backup_non_riuscito")])
+            let n = r.errore.as_deref().and_then(|e| e.strip_prefix("backup:")).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0) + 1;
+            if n >= BACKUP_TENTATIVI {
+                let riga = Riga { errore: Some("backup_fermo".into()), da: r.da.keys().map(|k| (k.clone(), Attesa::default())).collect(), ..r.clone() };
+                return Esito::con(riga, vec![Azione::ButtaAppoggio, Azione::Registro("backup_non_riuscito"), Azione::Registro("ricezione_fermata")]);
+            }
+            Esito::con(Riga { errore: Some(format!("backup:{n}")), ..r.clone() }, vec![Azione::Registro("backup_non_riuscito")])
         }
         (Completo | Unione | Spento | Sospesa, Evento::BackupFallito) => Esito::uguale(r),
 
@@ -739,6 +759,13 @@ pub(crate) fn righe(conn: &Connection) -> Result<Vec<Riga>> {
 /// `data::passo` quando la riga esce dalla ricezione): serve alla fine per decidere quali
 /// scritture fatte qui si rimettono sopra.
 pub(crate) fn butta_appoggio(conn: &Connection, ns: &str) -> Result<()> {
+    // Le pagine normali finite qui dentro (da chi ha N) non torneranno da sole: il cursore di
+    // chi le ha mandate è già oltre. Le sue pagine normali ripartono da capo (si applica a fine
+    // sessione, o all'inizio della prossima: `session::riavvolgi`).
+    conn.execute(
+        "UPDATE sync_peers SET riprendi = 0 WHERE device_id IN (SELECT DISTINCT peer FROM sync_appoggio WHERE ns = ?1)",
+        [ns],
+    )?;
     conn.execute("DELETE FROM sync_appoggio WHERE ns = ?1", [ns])?;
     Ok(())
 }
@@ -792,22 +819,6 @@ pub(crate) struct Pesi {
     per_ns: std::collections::HashMap<String, i64>,
 }
 
-/// Lo spazio dell'appoggio è finito: ciò che è arrivato si butta (avrebbe dei buchi) e i punti
-/// ripartono da capo; la riga resta in ricezione con `errore = 'spazio'`, e la fine non
-/// sostituisce nulla finché una ricezione ricominciata da capo non entra per intero.
-pub(crate) fn spazio_finito(conn: &Connection, ns: &str, ora: u64) -> Result<()> {
-    if let Some(mut r) = carica(conn, ns)? {
-        if r.fase == Fase::Ricezione {
-            butta_appoggio(conn, ns)?;
-            r.da = r.da.keys().map(|k| (k.clone(), Attesa::default())).collect();
-            r.errore = Some("spazio".into());
-            r.appoggio_dal = Some(ora);
-            salva(conn, &r)?;
-        }
-    }
-    Ok(())
-}
-
 /// All'ingresso in ricezione: le chiavi dei dati di qui (vivi).
 pub(crate) fn fotografa_m(conn: &Connection, ns: &str) -> Result<()> {
     conn.execute("DELETE FROM sync_appoggio_m WHERE ns = ?1", [ns])?;
@@ -829,6 +840,12 @@ pub(crate) struct Sostituzione {
 pub(crate) fn sostituisci(conn: &Connection, store: &crate::store::Store, r: &Riga) -> Result<Sostituzione> {
     let ns = r.ns.as_str();
     let dal = r.dal_seq.unwrap_or(i64::MAX);
+    // Le scritture rimesse sopra prendono un HLC più alto di ogni documento di N: l'orologio
+    // vede l'appoggio prima (anche quello arrivato in sessioni di prima, o prima di un riavvio).
+    let massimo: Option<String> = conn.query_row("SELECT MAX(hlc) FROM sync_appoggio WHERE ns = ?1", [ns], |x| x.get(0))?;
+    if let Some(h) = massimo {
+        store.observe(&h);
+    }
     // Le scritture di qui durante la ricezione.
     let locali: Vec<(String, String, String, bool)> = {
         let mut stmt = conn.prepare("SELECT collection, id, data, deleted FROM docs WHERE ns = ?1 AND origin = '' AND seq > ?2")?;
@@ -864,7 +881,8 @@ pub(crate) fn sostituisci(conn: &Connection, store: &crate::store::Store, r: &Ri
             out.scartate += 1;
         }
     }
-    butta_appoggio(conn, ns)?;
+    // Consumato, non buttato: nessun cursore da riavvolgere.
+    conn.execute("DELETE FROM sync_appoggio WHERE ns = ?1", [ns])?;
     Ok(out)
 }
 
@@ -1503,8 +1521,31 @@ mod tests {
     cella!(c20_ricezione, Fase::Ricezione, |c| {}, Evento::BackupFallito, |e| {
         assert!(ha(&e, &Azione::Registro("backup_non_riuscito")));
         let r = e.riga.unwrap();
-        assert_eq!((r.fase, r.errore.as_deref()), (Fase::Ricezione, Some("backup")));
+        assert_eq!((r.fase, r.errore.as_deref()), (Fase::Ricezione, Some("backup:1")));
     });
+    cella!(c20_ricezione_terzo, Fase::Ricezione, |c| { c.r.errore = Some("backup:2".into()); }, Evento::BackupFallito, |e| {
+        assert!(ha(&e, &Azione::ButtaAppoggio));
+        // `data::passo` esegue di questa cella solo «butta» e il registro.
+        assert!(e.azioni.iter().all(|a| matches!(a, Azione::ButtaAppoggio | Azione::Registro(_))));
+        let r = e.riga.unwrap();
+        assert_eq!((r.fase, r.errore.as_deref()), (Fase::Ricezione, Some("backup_fermo")));
+        assert!(r.da.values().all(|a| a.punto.is_none()));
+    });
+    // ---- 24 spazio finito ----
+    cella!(c24_ricezione, Fase::Ricezione, |c| {}, Evento::SpazioFinito, |e| {
+        assert!(ha(&e, &Azione::ButtaAppoggio));
+        assert_eq!(e.verdetto, Some(Verdetto::Rifiuta));
+        let r = e.riga.unwrap();
+        assert_eq!(r.errore.as_deref(), Some("spazio"));
+        assert!(r.da.values().all(|a| a.punto.is_none()), "si ricomincia da capo");
+    });
+    #[test]
+    fn c24_nelle_altre_fasi_nulla_cambia() {
+        for f in [Fase::Completo, Fase::Unione, Fase::Spento, Fase::Sospesa] {
+            let c = Caso::new(f);
+            assert!(uguale(&c, &c.next(&Evento::SpazioFinito)), "{f:?}");
+        }
+    }
     #[test]
     fn c20_nelle_altre_fasi_nulla_cambia() {
         for f in [Fase::Completo, Fase::Unione, Fase::Spento, Fase::Sospesa] {
@@ -1597,6 +1638,7 @@ mod tests {
             Evento::Richiesta { da: P, generazione: None },
             Evento::Tempo,
             Evento::DiventaUguale { da: P },
+            Evento::SpazioFinito,
         ];
         for f in FASI {
             for e in &ev {
