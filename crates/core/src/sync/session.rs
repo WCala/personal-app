@@ -135,11 +135,25 @@ fn take_hello(eng: &SyncEngine, peer: &Peer, h: &Hello) -> Result<(Peer, bool), 
             rusqlite::params![last, h.epoca, peer.public],
         )?;
     }
+    // Le skill che con questo hello diventano uguali a quelle di qui (prima no). Dopo la prima
+    // sessione: in quella il cursore parte da zero e porta già tutto.
+    let diventate: Vec<String> = match peer.last_sync {
+        None => vec![],
+        Some(_) => data::installed_info(&conn)?
+            .into_values()
+            .filter(|mine| mine.repository.is_some() && !peer.skills.contains(mine) && h.skills.contains(mine))
+            .map(|mine| mine.id)
+            .collect(),
+    };
     conn.execute("UPDATE sync_peers SET skills = ?1, stati = ?2 WHERE public = ?3", rusqlite::params![serde_json::to_string(&h.skills)?, serde_json::to_string(&h.stati)?, peer.public])?;
     let updated = identity::peer_by_key(&conn, &peer.public)?.ok_or(SyncError::NotPaired)?;
     drop(conn);
     // Ciò che il suo hello cambia per le skill (un'unione che non lo aspetta più).
-    data::per_tutte(&eng.ambiente(), &Evento::Hello { da: &data::hex(&peer.public) })?;
+    let chiave = data::hex(&peer.public);
+    data::per_tutte(&eng.ambiente(), &Evento::Hello { da: &chiave })?;
+    for id in diventate {
+        eng.evento(&id, &Evento::DiventaUguale { da: &chiave })?;
+    }
     Ok((updated, reset))
 }
 

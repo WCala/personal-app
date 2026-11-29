@@ -721,7 +721,7 @@ impl SyncEngine {
     }
 
     /// Un evento per una skill, in una transazione immediata (`stato`, ADR 0005).
-    fn evento(&self, id: &str, e: &stato::Evento<'_>) -> Result<data::Passo, SyncError> {
+    pub(crate) fn evento(&self, id: &str, e: &stato::Evento<'_>) -> Result<data::Passo, SyncError> {
         if !crate::manifest::is_valid_id(id) {
             return Err(SyncError::NotFound);
         }

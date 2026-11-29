@@ -236,6 +236,9 @@ pub(crate) enum Evento<'a> {
     Richiesta { da: &'a str, generazione: Option<&'a str> },
     /// 22.
     Tempo,
+    /// 23: l'hello di P mostra per la prima volta la stessa skill di qui (prima aveva un'altra
+    /// versione o un altro repository, o non la aveva), dopo almeno una sessione con lui.
+    DiventaUguale { da: &'a str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,6 +566,20 @@ pub(crate) fn next(r: &Riga, e: &Evento<'_>, f: &Fatti<'_>) -> Esito {
             _ => Esito::uguale(r),
         },
         (Completo | Spento | Sospesa, Evento::Hello { .. }) => Esito::uguale(r),
+
+        // 23: ciò che P ha scritto mentre la skill era diversa non è passato (il cursore delle
+        // sue pagine normali è andato oltre): se P è sulla stessa linea, un'unione con lui.
+        (Completo | Unione, Evento::DiventaUguale { da }) => match (f.abbinato(da), r.dati.as_deref()) {
+            (Some(a), Some(d)) if a.stessa_skill && a.ha(d) && !r.da.contains_key(*da) => {
+                let mut riga = r.clone();
+                riga.fase = Unione;
+                riga.da.insert(da.to_string(), Attesa::default());
+                Esito::con(riga, vec![])
+            }
+            _ => Esito::uguale(r),
+        },
+        // In ricezione chi ha N entra in `da` con l'hello (R×13); spenta o sospesa nulla passa.
+        (Ricezione | Spento | Sospesa, Evento::DiventaUguale { .. }) => Esito::uguale(r),
 
         // 14.
         (Unione, Evento::Rimosso { da }) => Esito::con(fuori_da(r, da), vec![]),
@@ -1356,6 +1373,25 @@ mod tests {
     }, Evento::Hello { da: &"q".repeat(64) }, |e| {
         assert!(e.riga.unwrap().da.contains_key(&"q".repeat(64)), "aggiorna chi ha N");
     });
+    // ---- 23 la skill diventa uguale su P ----
+    cella!(c23_completo, Fase::Completo, |c| {}, Evento::DiventaUguale { da: P }, |e| {
+        let r = e.riga.unwrap();
+        assert_eq!((r.fase, r.dati), (Fase::Unione, Some(g('1'))), "un'unione con P, sulla stessa linea");
+        assert_eq!(r.da.keys().cloned().collect::<Vec<_>>(), [P.to_string()]);
+    });
+    cella!(c23_completo_altra_linea, Fase::Completo, |c| { c.ab = vec![p(Some(ns_stato('7', "completo")))]; }, Evento::DiventaUguale { da: P }, |e| {
+        assert!(uguale(&c, &e), "su un'altra generazione decidono gli interruttori");
+    });
+    cella!(c23_unione, Fase::Unione, |c| { c.r.da.clear(); c.r.da.insert("q".repeat(64), Attesa::default()); }, Evento::DiventaUguale { da: P }, |e| {
+        assert!(e.riga.unwrap().da.contains_key(P));
+    });
+    #[test]
+    fn c23_nelle_altre_fasi_nulla_cambia() {
+        for f in [Fase::Ricezione, Fase::Spento, Fase::Sospesa] {
+            let c = Caso::new(f);
+            assert!(uguale(&c, &c.next(&Evento::DiventaUguale { da: P })), "{f:?}");
+        }
+    }
     cella!(c13_unione, Fase::Unione, |c| { c.ab[0].stessa_skill = false; }, Evento::Hello { da: P }, |e| {
         assert_eq!(fase(&e), Some(Fase::Completo), "non ha più la stessa skill: non la si aspetta");
     });
@@ -1560,6 +1596,7 @@ mod tests {
             Evento::BackupFallito,
             Evento::Richiesta { da: P, generazione: None },
             Evento::Tempo,
+            Evento::DiventaUguale { da: P },
         ];
         for f in FASI {
             for e in &ev {

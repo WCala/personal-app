@@ -938,7 +938,7 @@ pub(crate) fn passo(conn: &Connection, env: &Ambiente, ns: &str, e: &Evento<'_>)
     let esito = stato::next(&prima, e, &f);
     // Nel registro, il dispositivo da cui viene l'evento (se ne viene uno).
     let da = match e {
-        Evento::PaginaCompleta { da, .. } | Evento::Fine { da, .. } | Evento::Hello { da } | Evento::Rimosso { da } | Evento::Richiesta { da, .. } => Some(*da),
+        Evento::PaginaCompleta { da, .. } | Evento::Fine { da, .. } | Evento::Hello { da } | Evento::Rimosso { da } | Evento::Richiesta { da, .. } | Evento::DiventaUguale { da } => Some(*da),
         _ => None,
     };
     let dispositivo: Option<String> = match da {
