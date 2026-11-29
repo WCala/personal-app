@@ -24,10 +24,16 @@ use tauri::Manager;
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 /// La pagina principale dell'app (non un riquadro di una skill).
+/// `dev_url`: the dev server from the configuration, only under `tauri dev` (`tauri::is_dev`).
 fn is_app_page(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
     let skill = url.scheme() == protocol::SCHEME || url.host_str() == Some("skill.localhost");
     if skill {
         return false;
+    }
+    if cfg!(all(debug_assertions, not(any(target_os = "linux", target_os = "android")))) {
+        // Elsewhere (Windows, untested) as before: in development any http or https page.
+        let _ = dev_url;
+        return matches!(url.scheme(), "tauri" | "http" | "https");
     }
     if cfg!(debug_assertions) {
         // In development only the dev server from the configuration, or the two addresses
@@ -111,8 +117,9 @@ pub fn run() {
         })
         .register_uri_scheme_protocol(protocol::SCHEME, protocol::handle)
         .on_page_load(|webview, payload| {
-            let dev_url = webview.config().build.dev_url.clone();
-            if payload.event() == PageLoadEvent::Started && is_app_page(payload.url(), dev_url.as_ref()) {
+            let config = webview.config();
+            let dev_url = if tauri::is_dev() { config.build.dev_url.as_ref() } else { None };
+            if payload.event() == PageLoadEvent::Started && is_app_page(payload.url(), dev_url) {
                 if let Some(state) = webview.try_state::<AppState>() {
                     state.page_reloaded();
                 }
@@ -187,7 +194,8 @@ mod tests {
 
     // In the development build only the dev server from the configuration, tauri://localhost
     // and http://tauri.localhost are the app page: a load of anything else does not reset the
-    // session key (known issue 14, threat model defence 3).
+    // session key (known issue 14, threat model defence 3). Linux and Android only.
+    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "android")))]
     #[test]
     fn app_page_dev_build() {
         let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
@@ -196,9 +204,23 @@ mod tests {
         for yes in [dev.as_str(), "tauri://localhost", "http://tauri.localhost/"] {
             assert!(page(yes), "{yes}");
         }
-        for no in ["http://127.0.0.1:8765/", "https://example.com/", "http://localhost:1421/", "tauri://evil/", "skill://localhost/note/index.html", "http://skill.localhost/note/index.html"] {
+        for no in [
+            "http://127.0.0.1:8765/",
+            "https://example.com/",
+            "http://localhost:1421/",
+            "http://127.0.0.1:1420/",
+            "https://localhost:1420/",
+            "https://tauri.localhost/",
+            "tauri://evil/",
+            "skill://localhost/note/index.html",
+            "http://skill.localhost/note/index.html",
+        ] {
             assert!(!page(no), "{no}");
         }
+        // Without a dev server (a debug APK, a build with the app inside): only Tauri's own.
+        let bundled_only = |s: &str| super::is_app_page(&tauri::Url::parse(s).unwrap(), None);
+        assert!(bundled_only("http://tauri.localhost/") && bundled_only("tauri://localhost"));
+        assert!(!bundled_only(dev.as_str()));
     }
 
     /// I comandi dei plugin non chiedono la chiave di sessione: li ferma solo la capability, e
