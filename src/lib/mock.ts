@@ -162,6 +162,12 @@ export const backend: Backend = {
     throw new Error("Disponibile solo nell'app");
   },
 
+  // In the browser preview Vite serves the skills' files: there is nothing to restrict.
+  async skillOpen() {
+    return 1;
+  },
+  async skillClose() {},
+
   async skillCall(skillId, method, params) {
     const ns = `skill:${skillId}`;
     const p = params as { collection: string; id?: string; data?: unknown; prefix?: string; limit?: number };

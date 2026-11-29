@@ -127,6 +127,12 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: http::Request<V
         return respond(StatusCode::OK, mime(path), None, SDK_JS.as_bytes().to_vec());
     }
     let Some((id, file)) = path.split_once('/') else { return not_found() };
+    // Only the files of the skill the app is showing: a skill that brings another skill's
+    // page, or files, into its frame gets "Non trovato" (known issue 14).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !state.open_skill.is_open(id) {
+        return not_found();
+    }
     // Il manifest serve sia a sapere che la skill esiste, sia a costruire la CSP.
     let Ok(manifest) = state.installer.manifest(id) else { return not_found() };
     let Ok(disk) = state.installer.resolve(id, file) else { return not_found() };

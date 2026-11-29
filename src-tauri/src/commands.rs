@@ -6,7 +6,7 @@ use crate::state::{AppState, CatalogView, Repo};
 use personal_core::backup::{self, Backup, MAX_BACKUP_BYTES};
 use personal_core::catalog;
 use personal_core::country::effective_country;
-use personal_core::manifest::Manifest;
+use personal_core::manifest::{is_valid_id, Manifest};
 use personal_core::registry::{IndexEntry, Registry};
 use personal_core::net::NetRequest;
 use personal_core::settings;
@@ -652,6 +652,22 @@ fn approved_manifest(state: &AppState, skill_id: &str) -> Result<Manifest> {
 /// indicando da quale riquadro arriva; i permessi si controllano sul manifest salvato.
 /// Le Impostazioni dell'app passano da qui (`settings.get`, `settings.set`) per leggere e
 /// cambiare le impostazioni di una skill: un solo percorso, gli stessi controlli.
+/// Tells the backend which skill the app is about to show in its frame (`id`, answered
+/// with a ticket), or that the frame of an earlier opening is gone (`ticket`). The
+/// `skill://` protocol serves only the open skill's files (`protocol.rs`, known issue 14).
+#[tauri::command]
+pub fn skill_open(state: State<'_, AppState>, token: String, id: Option<String>, ticket: Option<u32>) -> Result<Option<u32>> {
+    state.session.check(&token)?;
+    match (id, ticket) {
+        (Some(id), None) if is_valid_id(&id) => Ok(Some(state.open_skill.open(&id))),
+        (None, Some(ticket)) => {
+            state.open_skill.close(ticket);
+            Ok(None)
+        }
+        _ => Err(Error::invalid("Richiesta non valida")),
+    }
+}
+
 #[tauri::command]
 pub async fn skill_call(
     app: AppHandle,

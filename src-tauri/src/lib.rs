@@ -4,6 +4,7 @@ mod dev;
 mod files;
 mod limiter;
 mod notices;
+mod open_skill;
 mod protocol;
 mod session;
 mod settings;
@@ -120,6 +121,7 @@ pub fn run() {
             commands::skill_export,
             commands::skill_import,
             commands::skill_call,
+            commands::skill_open,
             commands::open_external,
             commands::settings_read,
             commands::settings_write,

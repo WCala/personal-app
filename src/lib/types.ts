@@ -152,6 +152,10 @@ export interface Backend {
   exportSkill(id: string): Promise<ExportOutcome | null>;
   importSkill(id: string, mode: ImportMode, originTicket?: string): Promise<ImportResult | null>;
   skillCall(skillId: string, method: string, params: unknown): Promise<unknown>;
+  /** The skill about to be shown in the frame: only its files are served. Returns its ticket. */
+  skillOpen(id: string): Promise<number>;
+  /** The frame of that opening is gone (its bridge already closed). */
+  skillClose(ticket: number): Promise<void>;
   skillUrl(skill: Installed, info: AppInfo): string;
   openExternal(url: string): Promise<void>;
   onStoreChanged(cb: (change: StoreChange) => void): () => void;
