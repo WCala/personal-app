@@ -41,5 +41,23 @@ export function renderReadme(markdown: string, baseUrl: string | null): string {
   // Il primo titolo ripete il nome della skill, già mostrato in testa alla pagina.
   const first = doc.body.firstElementChild;
   if (first?.tagName === "H1") first.remove();
+  wrapTables(doc);
   return doc.body.innerHTML;
+}
+
+/**
+ * Puts every table in its own box that scrolls sideways, so a wide table never widens the
+ * page. The box takes focus, so the keyboard can scroll it too. Runs after DOMPurify: the
+ * class and attributes are the app's, the author's ones have already been removed.
+ */
+export function wrapTables(doc: Document): void {
+  doc.querySelectorAll("table").forEach((table) => {
+    const box = doc.createElement("div");
+    box.className = "readme-table";
+    box.setAttribute("role", "region");
+    box.setAttribute("aria-label", "Tabella");
+    box.setAttribute("tabindex", "0");
+    table.before(box);
+    box.append(table);
+  });
 }

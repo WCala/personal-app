@@ -29,6 +29,12 @@ body,
   height: 100%;
 }
 
+/* No highlight box when a tap lands on an element (Android WebView): the keyboard focus
+   ring (:focus-visible) stays. */
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+
 body {
   margin: 0;
   background: var(--paper);
@@ -815,6 +821,46 @@ progress::-webkit-progress-value { background: var(--accent); }
 .prose pre code {
   padding: 0;
   background: none;
+}
+
+/* README tables scroll sideways in their own box (markdown.ts, wrapTables): the page never
+   does. Columns keep a readable width and words are never split. The shadow on a side says
+   there is more there; the white covers, scrolling with the content, hide it at the ends. */
+.readme-table {
+  margin: 0 0 1em;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background:
+    linear-gradient(to right, var(--paper) 30%, transparent) left / 28px 100% no-repeat local,
+    linear-gradient(to left, var(--paper) 30%, transparent) right / 28px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, rgb(20 35 43 / 0.16), transparent) left / 14px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, rgb(20 35 43 / 0.16), transparent) right / 14px 100% no-repeat scroll;
+}
+
+.readme-table table {
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 14.5px;
+  line-height: 1.45;
+}
+
+.readme-table th,
+.readme-table td {
+  min-width: 9rem;
+  padding: 9px 12px;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.readme-table tbody > tr > * {
+  border-top: 1px solid var(--line);
+}
+
+.readme-table code {
+  white-space: nowrap;
 }
 
 .facts h3 {
