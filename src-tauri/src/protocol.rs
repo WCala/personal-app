@@ -251,9 +251,10 @@ mod tests {
         }
     }
 
-    // No skill may frame anything, in every platform's form: nested frames created by a skill
-    // stay out of its reach, and so does the WebRTC they would still have on Android (known
-    // issue 15; the init script of `no_webrtc.rs` does not reach their initial about:blank).
+    // No skill may frame anything, whatever the platform's sources: nested frames created by a
+    // skill stay out of its reach, and so does the WebRTC they would still have on Android
+    // (known issue 15; the init script of `no_webrtc.rs` does not reach their initial
+    // about:blank). `csp_for` builds every platform's policy with `policy()`.
     #[test]
     fn csp_no_frames_everywhere() {
         let m = manifest(serde_json::json!({
