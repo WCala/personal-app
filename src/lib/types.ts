@@ -158,7 +158,13 @@ export interface Backend {
   catalogDetail(id: string): Promise<{ readme: string; baseUrl: string | null }>;
   catalogIcon(id: string): Promise<string | null>;
   installed(): Promise<Installed[]>;
-  install(id: string, onProgress: (done: number, total: number) => void, allowOriginChange?: boolean): Promise<Installed>;
+  install(
+    id: string,
+    onProgress: (done: number, total: number) => void,
+    allowOriginChange?: boolean,
+    /** The card did not ask for the permissions because the update was judged automatic. */
+    withoutAsking?: boolean,
+  ): Promise<Installed>;
   uninstall(id: string, deleteData: boolean): Promise<void>;
   /** Updates the skills that may update by themselves; `refresh` reads the catalog again. */
   skillsUpdate(refresh: boolean): Promise<SkillUpdates>;

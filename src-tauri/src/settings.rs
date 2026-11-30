@@ -1,6 +1,6 @@
-//! Le impostazioni dell'app (colore, paese scelto, repository, aggiornamento automatico
-//! delle skill), lette e scritte solo da qui. `local/settings/autoUpdate` è di ogni
-//! dispositivo, come i repository: ogni dispositivo ha le sue skill installate.
+//! Le impostazioni dell'app (colore, paese scelto, repository), lette e scritte solo da qui.
+//! Also whether skills update by themselves: `local/settings/autoUpdate`, of each device like
+//! the repositories, because each device has its own installed skills.
 //!
 //! Su Linux e Android stanno in documenti separati, pronti per la sincronizzazione:
 //! `app/settings/accent` e `app/settings/country` (`{ "value": … }`, viaggiano) e

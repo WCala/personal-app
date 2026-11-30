@@ -15,7 +15,12 @@ type Props = {
   installed: Installed[];
   origin: { x: number; y: number };
   initialSkill?: string | null;
-  onInstall: (id: string, onProgress: (done: number, total: number) => void, allowOriginChange?: boolean) => Promise<void>;
+  onInstall: (
+    id: string,
+    onProgress: (done: number, total: number) => void,
+    allowOriginChange?: boolean,
+    withoutAsking?: boolean,
+  ) => Promise<void>;
   onOpenSkill: (id: string) => void;
   onOpenSettings: () => void;
   onClose: () => void;
@@ -330,13 +335,13 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
   const ready = current?.present && current.version === skill.version && !skill.originChanged;
   const isUpdate = !!current?.present && current.version !== skill.version && !skill.originChanged;
 
-  const install = async () => {
+  const install = async (withoutAsking = false) => {
     setAsking(false);
     setError("");
     setProgress({ done: 0, total: 1 });
     try {
       // La conferma mostrata prima del download copre anche il cambio di repository.
-      await onInstall(skill.id, (done, total) => setProgress({ done, total }), !!skill.originChanged);
+      await onInstall(skill.id, (done, total) => setProgress({ done, total }), !!skill.originChanged, withoutAsking);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -383,7 +388,8 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
               type="button"
               className="btn btn-primary"
               // An update that may do nothing more than the installed version asks nothing.
-              onClick={() => ((asks.length && skill.updatePlan !== "auto") || skill.originChanged ? setAsking(true) : install())}
+              // The backend checks it again on the version it installs (`withoutAsking`).
+              onClick={() => ((asks.length && skill.updatePlan !== "auto") || skill.originChanged ? setAsking(true) : install(asks.length > 0))}
             >
               <Icon name="download" size={18} /> {isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica"}
             </button>
@@ -440,7 +446,7 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
         <Confirm
           title={asks.length ? `${skill.name} chiede di:` : `Scaricare ${skill.name} da un altro repository?`}
           confirmLabel={asks.length ? "Consenti e scarica" : "Scarica"}
-          onConfirm={install}
+          onConfirm={() => install()}
           onCancel={() => setAsking(false)}
         >
           {asks.length > 0 && (

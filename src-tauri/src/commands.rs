@@ -273,6 +273,7 @@ pub async fn skill_install(
     token: String,
     id: String,
     allow_origin_change: bool,
+    without_asking: Option<bool>,
 ) -> Result<Value> {
     state.session.check(&token)?;
     // Sempre dal catalogo aggiornato: si installa la versione che l'utente sta vedendo.
@@ -282,6 +283,11 @@ pub async fn skill_install(
     let entry = skill.entry.clone();
     if !entry.manifest.supports(platform()) {
         return Err(Error::invalid("Questa skill non è disponibile su questo dispositivo"));
+    }
+    // The card skipped the permission question because it judged this update automatic:
+    // only if the version installed now, read again, is still one the backend judges so.
+    if without_asking == Some(true) && update_plan(&state, skill, &registry) != UpdatePlan::Auto {
+        return Err(Error::Permission("La versione nel catalogo è cambiata: riapri la scheda per vedere che cosa chiede".into()));
     }
     // I dati di una skill sono legati al suo id: se arriva da un altro repository
     // rispetto a quello che li ha creati, serve il consenso esplicito dell'utente.
@@ -297,21 +303,24 @@ pub async fn skill_install(
     let progress_app = app.clone();
     let progress_id = id.clone();
     let _one_at_a_time = state.install_lock.lock().await;
+    let icon = registry.icon_data_uri(&entry).await.unwrap_or(None);
     state
         .installer
         .install(&registry, &entry, move |done, total| {
             let _ = progress_app.emit("install-progress", json!({ "id": progress_id, "done": done, "total": total }));
         })
         .await?;
-    record_install(&app, &state, &view, pos).await
+    // Installed by hand: an old «aggiornata alla …» would name another version.
+    state.store.delete(NS_LOCAL, "updated", &id)?;
+    record_install(&app, &state, &view, pos, icon)
 }
 
 /// After the files are in place: the approved manifest and where it came from, in the store.
-async fn record_install(app: &AppHandle, state: &AppState, view: &CatalogView, pos: usize) -> Result<Value> {
+/// No network here (the icon is read before the swap), so the record follows the files at once.
+fn record_install(app: &AppHandle, state: &AppState, view: &CatalogView, pos: usize, icon: Option<String>) -> Result<Value> {
     let skill = &view.merged.skills[pos];
     let registry = &view.repos[skill.source];
     let entry = &skill.entry;
-    let icon = registry.icon_data_uri(entry).await.unwrap_or(None);
     let m = &entry.manifest;
     let record = json!({
         "id": m.id, "name": m.name, "version": m.version, "description": m.description,
@@ -337,11 +346,12 @@ fn update_plan(state: &AppState, skill: &personal_core::catalog::CatalogEntry, r
     let id = &skill.entry.manifest.id;
     let Ok(Some(doc)) = state.store.get(NS_LOCAL, "installed", id) else { return UpdatePlan::None };
     let Ok(installed) = state.installer.manifest(id) else { return UpdatePlan::None };
-    if skill.origin_changed.is_some() {
-        return UpdatePlan::Ask;
-    }
     let origin = doc.data["source"]["label"].as_str();
-    personal_core::update::plan(&installed, origin, &skill.entry.manifest, &registry.source().label())
+    match personal_core::update::plan(&installed, origin, &skill.entry.manifest, &registry.source().label()) {
+        // Never by itself to a skill bound to another repository.
+        UpdatePlan::Auto if skill.origin_changed.is_some() => UpdatePlan::Ask,
+        plan => plan,
+    }
 }
 
 /// Updates the installed skills that may update by themselves (`update.rs`), when the user
@@ -399,12 +409,14 @@ async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView,
         return Ok(None);
     }
     let from = state.installer.manifest(&id)?.version;
-    let prepared = state.installer.prepare(&view.repos[skill.source], &skill.entry, |_, _| {}).await?;
+    let registry = &view.repos[skill.source];
+    let prepared = state.installer.prepare(registry, &skill.entry, |_, _| {}).await?;
+    let icon = registry.icon_data_uri(&skill.entry).await.unwrap_or(None);
     match state.open_skill.while_closed(&id, || state.installer.commit(prepared)) {
         None => return Ok(None),
         Some(result) => result?,
     }
-    record_install(app, state, view, pos).await?;
+    record_install(app, state, view, pos, icon)?;
     state.store.put(NS_LOCAL, "updated", &id, &json!({ "from": from, "to": skill.entry.manifest.version }))?;
     Ok(Some(from))
 }
@@ -423,6 +435,7 @@ pub fn skill_update_notice(state: State<'_, AppState>, token: String, id: String
 /// suoi dati, senza lapidi: spariscono da qui, e a un altro dispositivo non arriva nulla.
 fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
     store.delete(NS_LOCAL, "installed", id)?;
+    store.delete(NS_LOCAL, "updated", id)?;
     if delete_data {
         store.drop_namespace(&skill_ns(id))?;
         // Senza più dati, la skill non è più legata a un repository.
@@ -432,8 +445,10 @@ fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String, id: String, delete_data: bool) -> Result<()> {
+pub async fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String, id: String, delete_data: bool) -> Result<()> {
     state.session.check(&token)?;
+    // An install or automatic update in progress finishes first: it would put the skill back.
+    let _one_at_a_time = state.install_lock.lock().await;
     state.installer.uninstall(&id)?;
     {
         // Un'importazione in corso finisce prima: altrimenti scriverebbe dati appena eliminati.
@@ -701,6 +716,10 @@ pub fn settings_read(state: State<'_, AppState>, token: String) -> Result<crate:
 pub fn settings_write(app: AppHandle, state: State<'_, AppState>, token: String, patch: crate::settings::Patch) -> Result<()> {
     state.session.check(&token)?;
     crate::settings::write(&state.store, &patch)?;
+    // Other repositories: the catalog already read (used when a skill closes) is gone.
+    if patch.registries.is_some() {
+        *state.view.lock().unwrap() = None;
+    }
     notify_collection(&app, NS_APP, "settings");
     notify_collection(&app, NS_LOCAL, "settings");
     Ok(())
