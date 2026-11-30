@@ -13,6 +13,7 @@ Android (Tauri 2: React + Three.js interface, Rust backend).
 - For each skill: who created it and which repository it comes from.
 - A card for each skill with the description taken from its README and the button to download it.
 - Installation that checks the hash of every file and asks for the permissions.
+- Skill updates: on Linux and Android a newer version installs by itself when it comes from the same repository and asks for nothing more (never while the skill is open; it can be turned off in Settings); any other update shows a dot on the skill's icon and «Aggiorna» in the skill.
 - Skills run in an isolated frame, with private storage and network limited to the declared hosts.
 - Profile (editable mascot) and Settings (color, country, repositories).
 - The user's country, derived from the device's language or chosen in Settings: skills read it without asking for permissions.
@@ -154,7 +155,8 @@ Skills are downloaded code, so the app does not trust them:
    is written, and goes only into that skill's data.
 
 Whoever controls a repository still controls which skills arrive and with which
-permissions: protect yours (protected `main` branch, no collaborators you do not trust) and
+permissions, and, with automatic updates on, when a new version of an installed skill runs
+(always within the permissions you already approved): protect yours (protected `main` branch, no collaborators you do not trust) and
 add other people's repositories only if you trust who maintains them.
 
 ## License

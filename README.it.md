@@ -13,6 +13,7 @@ e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
 - Per ogni skill: chi l'ha creata e da quale repository arriva.
 - Scheda di ogni skill con la descrizione presa dal suo README e il bottone per scaricarla.
 - Installazione con controllo dell'impronta di ogni file e richiesta dei permessi.
+- Aggiornamenti delle skill: su Linux e Android una versione più alta si installa da sola quando arriva dallo stesso repository e non chiede nulla di più (mai mentre la skill è aperta; si spegne nelle Impostazioni); ogni altro aggiornamento mostra un pallino sull'icona della skill e «Aggiorna» nella skill.
 - Skill eseguite in un riquadro isolato, con archivio privato e rete limitata agli host dichiarati.
 - Profilo (mascotte modificabile) e Impostazioni (colore, paese, repository).
 - Paese dell'utente, ricavato dalla lingua del dispositivo o scelto nelle Impostazioni: le skill lo leggono senza chiedere permessi.
@@ -152,8 +153,9 @@ Le skill sono codice scaricato, quindi l'app non si fida:
    file esportato è in chiaro; quello importato viene controllato per intero prima di
    scrivere qualcosa, ed entra solo nei dati di quella skill.
 
-Chi controlla un repository controlla comunque quali skill arrivano e con quali permessi:
-proteggi il tuo (ramo `main` protetto, niente collaboratori di cui non ti fidi) e aggiungi
+Chi controlla un repository controlla comunque quali skill arrivano e con quali permessi,
+e, con gli aggiornamenti automatici accesi, quando gira una versione nuova di una skill
+installata (sempre dentro i permessi che hai già approvato): proteggi il tuo (ramo `main` protetto, niente collaboratori di cui non ti fidi) e aggiungi
 repository di altri solo se ti fidi di chi li cura.
 
 ## Licenza
