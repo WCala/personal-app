@@ -95,6 +95,9 @@ pub struct AppState {
     pub fetch_clock: personal_core::fetch_clock::FetchClock,
     /// One install at a time, by hand or automatic: they share the temporary folder.
     pub install_lock: tauri::async_runtime::Mutex<()>,
+    /// Automatic updates that failed in this run, (id, version): not downloaded again until
+    /// the app restarts; the user can still try them by hand.
+    pub failed_updates: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
     /// Il paese ricavato all'avvio dalla lingua del sistema. Resta in memoria: nell'archivio
     /// va solo la scelta dell'utente, così la sincronizzazione non lo porta su un altro dispositivo.
     pub device_country: Option<String>,
@@ -137,6 +140,7 @@ impl AppState {
             opens: OpenLimiter::default(),
             fetch_clock: personal_core::fetch_clock::FetchClock::new(std::time::Instant::now()),
             install_lock: tauri::async_runtime::Mutex::new(()),
+            failed_updates: Default::default(),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
             settings_lock: Mutex::new(()),
             dialog_lock: Mutex::new(()),

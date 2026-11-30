@@ -366,15 +366,21 @@ pub async fn skills_update(app: AppHandle, state: State<'_, AppState>, token: St
         if plan == UpdatePlan::None || !m.supports(platform()) {
             continue;
         }
-        if plan == UpdatePlan::Auto && auto {
+        let attempt = (m.id.clone(), m.version.clone());
+        if plan == UpdatePlan::Auto && auto && !state.failed_updates.lock().unwrap().contains(&attempt) {
             match update_by_itself(&app, &state, &view, pos).await {
                 Ok(Some(from)) => {
                     updated.push(json!({ "id": m.id, "from": from, "to": m.version }));
                     continue;
                 }
-                // Open: it waits for the next check. Failed: the previous version stays.
+                // Open: it waits for the next check.
                 Ok(None) => {}
-                Err(e) => eprintln!("[update] {}: {e}", m.id),
+                // Failed: the previous version stays, and this version is not tried again
+                // by itself until the app restarts.
+                Err(e) => {
+                    eprintln!("[update] {}: {e}", m.id);
+                    state.failed_updates.lock().unwrap().insert(attempt);
+                }
             }
         }
         available.push(json!({ "id": m.id, "version": m.version, "auto": plan == UpdatePlan::Auto }));
@@ -388,6 +394,10 @@ pub async fn skills_update(app: AppHandle, state: State<'_, AppState>, token: St
 async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView, pos: usize) -> Result<Option<String>> {
     let skill = &view.merged.skills[pos];
     let id = skill.entry.manifest.id.clone();
+    // Open now: nothing to download; the check below holds for the swap itself.
+    if state.open_skill.is_open(&id) {
+        return Ok(None);
+    }
     let from = state.installer.manifest(&id)?.version;
     let prepared = state.installer.prepare(&view.repos[skill.source], &skill.entry, |_, _| {}).await?;
     match state.open_skill.while_closed(&id, || state.installer.commit(prepared)) {
