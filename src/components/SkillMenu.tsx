@@ -43,12 +43,14 @@ export default function SkillMenu(props: Props) {
   const asked = useRef(new Set<string>());
   const panel = useRef<HTMLDivElement>(null);
 
+  // `fresh`: take the new answer even if the catalog files did not change. After an
+  // install, what the catalog says about this device (originChanged) did change.
   const load = useCallback(
-    async (quiet: boolean) => {
+    async (quiet: boolean, fresh = false) => {
       if (!quiet) setLoading(true);
       try {
         const next = await backend.catalog();
-        setCatalog((prev) => (prev && !next.changed ? prev : next));
+        setCatalog((prev) => (prev && !next.changed && !fresh ? prev : next));
         setError("");
       } catch (e) {
         // Durante un aggiornamento in sottofondo teniamo l'elenco che c'è già.
@@ -147,7 +149,10 @@ export default function SkillMenu(props: Props) {
           icon={icons[selected.id]}
           current={installed.find((i) => i.id === selected.id)}
           backend={backend}
-          onInstall={props.onInstall}
+          onInstall={async (...args) => {
+            await props.onInstall(...args);
+            await load(true, true);
+          }}
           onOpenSkill={props.onOpenSkill}
         />
       ) : (
