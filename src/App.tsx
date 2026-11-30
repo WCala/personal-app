@@ -29,7 +29,12 @@ const normalizeSettings = (raw: unknown): SettingsData => {
       : [DEFAULT_REGISTRY];
   const registries = [...new Set(list.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))];
   // Il paese salvato può arrivare da un altro dispositivo: vale solo se è un codice di due lettere.
-  return { accent: isHexColor(r.accent) ? r.accent : DEFAULT_ACCENT, registries, country: isCountryCode(r.country) ? r.country : null };
+  return {
+    accent: isHexColor(r.accent) ? r.accent : DEFAULT_ACCENT,
+    registries,
+    country: isCountryCode(r.country) ? r.country : null,
+    autoUpdate: r.autoUpdate !== false,
+  };
 };
 
 export default function App() {
@@ -40,6 +45,8 @@ export default function App() {
   const [installed, setInstalled] = useState<Installed[]>([]);
   const [view, setView] = useState<View>({ name: "home" });
   const [menu, setMenu] = useState<MenuState>(null);
+  // The updates left to the user (a new permission, or automatic updates off): id → version.
+  const [updates, setUpdates] = useState<Record<string, string>>({});
   const ring = useRef<HTMLButtonElement>(null);
   const saveTimer = useRef<number>(0);
 
@@ -69,6 +76,25 @@ export default function App() {
   useEffect(() => {
     boot();
   }, [boot]);
+
+  // Skill updates, in the background: at start with the catalog read again (one request per
+  // repository), and with the catalog already read whenever a skill closes, because an open
+  // skill is never updated. Nothing waits for it.
+  const checkUpdates = useCallback(
+    (refresh: boolean) => {
+      app?.backend
+        .skillsUpdate(refresh)
+        .then((r) => setUpdates(Object.fromEntries(r.available.map((u) => [u.id, u.version]))))
+        .catch(() => {});
+    },
+    [app],
+  );
+  useEffect(() => checkUpdates(true), [checkUpdates]);
+  const wasSkill = useRef(false);
+  useEffect(() => {
+    if (wasSkill.current && view.name !== "skill") checkUpdates(false);
+    wasSkill.current = view.name === "skill";
+  }, [view.name, checkUpdates]);
 
   // Quando l'archivio cambia (oggi da qui, domani anche da un altro dispositivo)
   // l'interfaccia rilegge ciò che mostra.
@@ -104,6 +130,7 @@ export default function App() {
         if ("accent" in patch) changed.accent = next.accent;
         if ("registries" in patch) changed.registries = next.registries;
         if ("country" in patch) changed.country = next.country ?? null;
+        if ("autoUpdate" in patch) changed.autoUpdate = next.autoUpdate;
         await app!.backend.setSettings(changed);
       } catch (e) {
         // Non salvato: l'interfaccia torna a ciò che c'è nell'archivio, che è ciò che vedono le skill.
@@ -128,6 +155,7 @@ export default function App() {
   const install = useCallback(
     async (id: string, onProgress: (done: number, total: number) => void, allowOriginChange = false) => {
       await app!.backend.install(id, onProgress, allowOriginChange);
+      setUpdates(({ [id]: _done, ...rest }) => rest);
       setInstalled(await app!.backend.installed());
     },
     [app],
@@ -173,6 +201,12 @@ export default function App() {
             accent={settings.accent}
             onBack={() => setView({ name: "home" })}
             onDownload={() => setMenu({ origin: centre(), skill: skill.id })}
+            update={updates[skill.id]}
+            onUpdate={() => {
+              // Never while it is open: back Home, then its card in the catalog.
+              setView({ name: "home" });
+              setMenu({ origin: centre(), skill: skill.id });
+            }}
             onUninstall={async (deleteData) => {
               await backend.uninstall(skill.id, deleteData);
               setInstalled(await backend.installed());
@@ -188,6 +222,7 @@ export default function App() {
             avatar={avatar}
             accent={settings.accent}
             installed={installed}
+            updates={updates}
             ringRef={ring}
             onOpenMenu={(origin) => setMenu({ origin })}
             onOpenSkill={(id) => setView({ name: "skill", id })}

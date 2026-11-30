@@ -382,7 +382,8 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => (asks.length || skill.originChanged ? setAsking(true) : install())}
+              // An update that may do nothing more than the installed version asks nothing.
+              onClick={() => ((asks.length && skill.updatePlan !== "auto") || skill.originChanged ? setAsking(true) : install())}
             >
               <Icon name="download" size={18} /> {isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica"}
             </button>

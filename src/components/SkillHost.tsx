@@ -18,9 +18,12 @@ type Props = {
   onBack: () => void;
   onDownload: () => void;
   onUninstall: (deleteData: boolean) => Promise<void>;
+  /** A newer version left to the user (`skillsUpdate`), and how to get it. */
+  update?: string;
+  onUpdate: () => void;
 };
 
-export default function SkillHost({ skill, info, backend, accent, onBack, onDownload, onUninstall }: Props) {
+export default function SkillHost({ skill, info, backend, accent, onBack, onDownload, onUninstall, update, onUpdate }: Props) {
   // Con la sincronizzazione accesa, «Ripristina dal backup» sostituisce gli altri dispositivi.
   const [replaced, setReplaced] = useState<string[]>([]);
   const openImport = async () => {
@@ -109,6 +112,13 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // finestra non blocca l'app: intanto non si avviano altre azioni.
   const [busy, setBusy] = useState(false);
   const failed = (e: unknown) => setNotice({ text: e instanceof Error ? e.message : String(e), error: true });
+  // The first opening after an automatic update says so, once.
+  useEffect(() => {
+    backend
+      .skillUpdateNotice(skill.id)
+      .then((version) => version && setNotice({ text: `${skill.name} aggiornata alla ${version}.`, error: false }))
+      .catch(() => {});
+  }, [backend, skill.id, skill.name]);
   // La skill ha chiesto di aprire un link: aspetta la risposta dell'utente.
   const [opening, setOpening] = useState<{ url: string; answer: (ok: boolean) => void } | null>(null);
   const answerOpening = (ok: boolean) => {
@@ -257,6 +267,15 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
               ? `Ricevo i dati da ${receiving.from}: alla fine sostituiranno quelli di questo dispositivo.`
               : "I dati scelti non arriveranno: il dispositivo da cui venivano non c'è più. Qui restano quelli di prima; scegli di nuovo in Impostazioni, «Sincronizzazioni»."}
           </span>
+        </p>
+      )}
+
+      {update && (
+        <p className="notice host-notice" role="status">
+          <span>È disponibile la versione {update}.</span>
+          <button type="button" className="btn btn-quiet" onClick={onUpdate}>
+            Aggiorna
+          </button>
         </p>
       )}
 

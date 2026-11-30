@@ -148,6 +148,13 @@ export const backend: Backend = {
     return record;
   },
 
+  // In the browser preview skills are not updated by themselves.
+  async skillsUpdate() {
+    return { updated: [], available: [] };
+  },
+  async skillUpdateNotice() {
+    return null;
+  },
   async uninstall(id, deleteData) {
     remove("local", "installed", id);
     if (deleteData) {
