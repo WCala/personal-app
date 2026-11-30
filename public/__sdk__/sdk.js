@@ -30,6 +30,8 @@
   var maxInFlight = 0;
   var listeners = { theme: new Set(), storage: new Set() };
   var context = null;
+  // The skill's «Back» handler (personal.app.onBack): one at a time.
+  var backHandler = null;
 
   function post(message) {
     // Il riquadro ha un'origine opaca e l'app cambia origine da una piattaforma
@@ -80,8 +82,21 @@
       listeners.theme.forEach(function (cb) { cb(msg.data); });
     } else if (msg.event === "storage") {
       listeners.storage.forEach(function (cb) { cb(msg.data); });
+    } else if (msg.event === "back") {
+      answerBack(msg.data && msg.data.ticket);
     }
   });
+
+  // The app asks whether the skill went back by itself; the answer carries the same ticket.
+  // Anything but `true`, an error included, means «no»: the app then goes to its Home.
+  function answerBack(ticket) {
+    if (typeof ticket !== "number") return;
+    var handler = backHandler;
+    Promise.resolve()
+      .then(function () { return handler ? handler() : false; })
+      .then(function (handled) { return handled === true; }, function () { return false; })
+      .then(function (handled) { post({ gp: PROTOCOL, back: ticket, handled: handled }); });
+  }
 
   function subscribe(set, cb) {
     set.add(cb);
@@ -182,6 +197,18 @@
        * Se cambia mentre la skill è aperta, l'app ricarica la skill.
        */
       paese: function () { return call("app.paese"); },
+      /**
+       * «Back» (the arrow in the skill's bar, the Android Back key). `handler` returns true
+       * (or a promise of true) if the skill went back to its previous page by itself;
+       * false or nothing if it is already on its first page, and the app goes to its Home.
+       * The app waits about half a second. One handler at a time: a new one replaces the
+       * old. Returns a function that removes it. The app's Home button never asks.
+       */
+      onBack: function (handler) {
+        if (typeof handler !== "function") throw new TypeError("personal.app.onBack wants a function");
+        backHandler = handler;
+        return function () { if (backHandler === handler) backHandler = null; };
+      },
     },
 
     /**

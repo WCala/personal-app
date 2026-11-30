@@ -1,3 +1,4 @@
+import { createBackAsk } from "./backAsk";
 import { inkOn } from "./color";
 import { createInflight, loadToken, MAX_IN_FLIGHT } from "./inflight";
 import { allowedUrl } from "./permissions";
@@ -8,7 +9,12 @@ const REFUSAL_PAUSE_MS = 3000;
 // Il backend accetta un'apertura al secondo per skill: inutile chiedere una conferma che poi rifiuterebbe.
 const OPEN_PAUSE_MS = 1000;
 
-export type BridgeHandle = { setAccent(accent: string): void; dispose(): void };
+export type BridgeHandle = {
+  setAccent(accent: string): void;
+  /** Asks the skill to go back (`backAsk.ts`): `null` while a request is still waiting. */
+  askBack(): Promise<boolean> | null;
+  dispose(): void;
+};
 
 /**
  * Collega il riquadro di una skill all'app. La skill invia richieste con
@@ -59,9 +65,17 @@ export function attachBridge(
   // solo quale caricamento della pagina ha chiesto: la skill resta quella del riquadro.
   const inflight = createInflight(MAX_IN_FLIGHT);
 
+  // «Back»: the app asks, the skill answers yes or no with the same ticket. Nothing reaches
+  // the backend, and the answer carries nothing else.
+  const back = createBackAsk((ticket) => send({ event: "back", data: { ticket } }));
+
   const onMessage = async (event: MessageEvent) => {
     if (event.source !== iframe.contentWindow) return;
     const msg = event.data;
+    if (msg && msg.gp === PROTOCOL && typeof msg.back === "number" && msg.method === undefined) {
+      back.answer(msg.back, msg.handled);
+      return;
+    }
     if (!msg || msg.gp !== PROTOCOL || typeof msg.id !== "number" || typeof msg.method !== "string") return;
     // Il segno del caricamento torna con la risposta: l'SDK scarta quelle di un altro
     // caricamento. Solo per questo; non identifica la skill.
@@ -105,7 +119,9 @@ export function attachBridge(
       currentAccent = next;
       send({ event: "theme", data: theme() });
     },
+    askBack: () => back.ask(),
     dispose() {
+      back.close();
       inflight.close();
       window.removeEventListener("message", onMessage);
       stop();
