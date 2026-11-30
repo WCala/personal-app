@@ -47,15 +47,17 @@ export function renderReadme(markdown: string, baseUrl: string | null): string {
 
 /**
  * Puts every table in its own box that scrolls sideways, so a wide table never widens the
- * page. The box takes focus, so the keyboard can scroll it too. Runs after DOMPurify: the
- * class and attributes are the app's, the author's ones have already been removed.
+ * page. The box takes focus, so the keyboard can scroll it too; with more than one table
+ * each box gets its own name. Runs after DOMPurify: the class and attributes are the app's,
+ * the author's ones have already been removed.
  */
 export function wrapTables(doc: Document): void {
-  doc.querySelectorAll("table").forEach((table) => {
+  const tables = doc.querySelectorAll("table");
+  tables.forEach((table, i) => {
     const box = doc.createElement("div");
     box.className = "readme-table";
     box.setAttribute("role", "region");
-    box.setAttribute("aria-label", "Tabella");
+    box.setAttribute("aria-label", tables.length > 1 ? `Tabella ${i + 1} di ${tables.length}` : "Tabella");
     box.setAttribute("tabindex", "0");
     table.before(box);
     box.append(table);

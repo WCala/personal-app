@@ -83,7 +83,7 @@ const iconUrl = (s: { id: string; icon?: string | null }) => (s.icon ? `${REGIST
 export const backend: Backend = {
   info: async (): Promise<AppInfo> => ({
     platform: "browser",
-    version: "0.1.0",
+    version: "0.1.1",
     deviceId: "anteprima",
     deviceCountry: deviceCountry(),
     skillBase: `${REGISTRY}/skills/`,
