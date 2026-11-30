@@ -79,8 +79,12 @@ fn own_sources(id: &str) -> String {
 /// (known issue 14).
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn own_sources(_id: &str) -> String {
-    "'self' skill: http://skill.localhost".into()
+    WINDOWS_SOURCES.into()
 }
+
+/// The sources Windows keeps until it can be tested (known issue 14).
+#[cfg_attr(any(target_os = "linux", target_os = "android"), allow(dead_code))]
+const WINDOWS_SOURCES: &str = "'self' skill: http://skill.localhost";
 
 pub fn csp_for(manifest: &Manifest) -> String {
     // The id goes into the policy as a path: only a valid one, never anything else.
@@ -88,7 +92,11 @@ pub fn csp_for(manifest: &Manifest) -> String {
     if !is_valid_id(&manifest.id) {
         return "default-src 'none'".into();
     }
-    let own = own_sources(&manifest.id);
+    policy(&own_sources(&manifest.id), manifest)
+}
+
+/// The policy around a skill's own sources: the same on every platform.
+fn policy(own: &str, manifest: &Manifest) -> String {
     let remote: String = if manifest.has_permission("net") {
         manifest.net.allow.iter().map(|h| format!(" https://{h}")).collect()
     } else {
@@ -241,6 +249,29 @@ mod tests {
             let frame = sources(&security[policy]);
             assert!(!frame.is_empty() && frame.iter().all(|s| skills.contains(&s.as_str())), "{policy} frame-src: {frame:?}");
         }
+    }
+
+    // No skill may frame anything, whatever the platform's sources: nested frames created by a
+    // skill stay out of its reach, and so does the WebRTC they would still have on Android
+    // (known issue 15; the init script of `no_webrtc.rs` does not reach their initial
+    // about:blank). `csp_for` builds every platform's policy with `policy()`.
+    #[test]
+    fn csp_no_frames_everywhere() {
+        let m = manifest(serde_json::json!({
+            "id": "lista", "name": "Lista", "version": "1",
+            "permissions": ["net"], "net": {"allow": ["www.allkeyshop.com"]}
+        }));
+        let forms = [
+            folder_sources(LINUX_BASE, "lista"),
+            folder_sources(ANDROID_BASE, "lista"),
+            WINDOWS_SOURCES.to_string(),
+        ];
+        for own in forms {
+            let csp = policy(&own, &m);
+            let frame: Vec<&str> = csp.split("; ").filter(|d| d.starts_with("frame-src")).collect();
+            assert_eq!(frame, ["frame-src 'none'"], "{own}");
+        }
+        assert!(csp_for(&m).split("; ").any(|d| d == "frame-src 'none'"));
     }
 
     // An id that is not valid never reaches the policy.
