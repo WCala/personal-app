@@ -87,6 +87,11 @@ created once with `keytool -genkeypair -keystore <file>.jks -keyalg RSA -keysize
 -validity 10000 -alias <alias>`: whoever loses it can no longer publish updates for the
 installed app, so keep it in a backup too.
 
+`keystore.properties` follows the rules of Java `.properties` files: a `\` starts an
+escape, so write it as `\\` (in paths, `/` also works on Windows). Every new APK also
+needs a higher `version` in `src-tauri/tauri.conf.json`, from which Android takes
+`versionCode`: a phone does not install an update with the same or a lower number.
+
 On Android the app has been tested **only in an emulator** (Android 17), never on a real
 phone nor on earlier versions of Android: the catalog, installing and using skills,
 Settings, Profile and the data backup work.

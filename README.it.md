@@ -86,6 +86,12 @@ volta con `keytool -genkeypair -keystore <file>.jks -keyalg RSA -keysize 2048 -v
 10000 -alias <alias>`: chi la perde non può più pubblicare aggiornamenti per l'app già
 installata, quindi va tenuta anche in un backup.
 
+`keystore.properties` segue le regole dei file `.properties` di Java: una `\` inizia una
+sequenza di escape, quindi va scritta `\\` (nei percorsi `/` va bene anche su Windows).
+Ogni APK nuovo vuole anche una `version` più alta in `src-tauri/tauri.conf.json`, da cui
+Android prende `versionCode`: un telefono non installa un aggiornamento con un numero
+uguale o più basso.
+
 Su Android l'app è stata provata **solo in un emulatore** (Android 17), mai su un telefono
 vero né su versioni precedenti di Android: funzionano il catalogo, l'installazione e
 l'uso delle skill, le Impostazioni, il Profilo e il backup dei dati.
