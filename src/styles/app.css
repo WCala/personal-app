@@ -1407,7 +1407,8 @@ select {
   }
 
   .detail-cols {
-    grid-template-columns: 1fr;
+    /* minmax(0, …): a wide README table scrolls in its own box instead of widening the column. */
+    grid-template-columns: minmax(0, 1fr);
     gap: 28px;
   }
 
