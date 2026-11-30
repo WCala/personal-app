@@ -80,8 +80,22 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // The backend knows this skill is the one shown (`skillOpen` below): only then the frame.
   const [shown, setShown] = useState(() => !info.openSkillOnly);
   const bridge = useRef<BridgeHandle | null>(null);
-  // «Indietro» di Android chiude la skill, come la freccia nella barra.
-  useBack(true, onBack);
+  // «Back» (the arrow in the bar, the Android Back key): first the skill may go back to its
+  // previous page (personal.app.onBack, `backAsk.ts`); if it does not, the app goes Home.
+  // While an answer is awaited, another press is ignored. The Home button never asks.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => void (mounted.current = false);
+  }, []);
+  const goBack = () => {
+    const asked = bridge.current?.askBack();
+    if (asked === undefined) return onBack();
+    asked?.then((handled) => {
+      if (!handled && mounted.current) onBack();
+    });
+  };
+  useBack(true, goBack);
   // La finestra dell'app aperta, se ce n'è una: una richiesta della skill aspetta che si chiuda.
   const [dialog, setDialog] = useState<"uninstall" | "export" | "import" | null>(null);
   const [deleteData, setDeleteData] = useState(false);
@@ -103,6 +117,26 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
     opening?.answer(ok);
     setOpening(null);
   };
+
+  // Android WebView: after a modal dialog of the app over the skill closes, the frame does
+  // not scroll by touch until it is repainted (seen on a phone and in the emulator, Android
+  // 17, WebView 145). A short opacity change repaints it. Only on Android: WebKitGTK on
+  // Linux scrolls fine, and Windows is not tested.
+  const anyDialog = Boolean(opening || dialog || otherOrigin);
+  useEffect(() => {
+    const f = frame.current;
+    if (anyDialog || info.platform !== "android" || !f) return;
+    f.style.opacity = "0.99";
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => (f.style.opacity = ""));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+      f.style.opacity = "";
+    };
+  }, [anyDialog, info.platform]);
 
   useEffect(() => {
     if (!frame.current) return;
@@ -198,7 +232,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   return (
     <section className="host">
       <header className="host-bar">
-        <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alla Home">
+        <button type="button" className="icon-btn" onClick={goBack} aria-label="Indietro">
           <Icon name="back" />
         </button>
         <SkillIcon src={skill.icon} name={skill.name} size={36} />
