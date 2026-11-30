@@ -12,6 +12,8 @@ const REGISTRY = "/demo-registry";
 const SOURCE: SourceRef = { label: "anteprima", home: null };
 const key = (ns: string, collection: string, id: string) => `gp:${ns}/${collection}/${id}`;
 const listeners = new Set<(c: StoreChange) => void>();
+// When each skill last started a request to each host, as the backend does (`fetch_clock.rs`).
+const lastFetch = new Map<string, number>();
 
 /** Il paese scritto nella lingua del browser (`it-IT` → `IT`), come fa il backend con quella del sistema. */
 function deviceCountry(): string | null {
@@ -83,7 +85,7 @@ const iconUrl = (s: { id: string; icon?: string | null }) => (s.icon ? `${REGIST
 export const backend: Backend = {
   info: async (): Promise<AppInfo> => ({
     platform: "browser",
-    version: "0.1.1",
+    version: "0.1.2",
     deviceId: "anteprima",
     deviceCountry: deviceCountry(),
     skillBase: `${REGISTRY}/skills/`,
@@ -146,6 +148,13 @@ export const backend: Backend = {
     return record;
   },
 
+  // In the browser preview skills are not updated by themselves.
+  async skillsUpdate() {
+    return [];
+  },
+  async skillUpdateNotice() {
+    return null;
+  },
   async uninstall(id, deleteData) {
     remove("local", "installed", id);
     if (deleteData) {
@@ -203,15 +212,18 @@ export const backend: Backend = {
         return remove(ns, p.collection, p.id!);
       case "storage.list":
         return list(ns, p.collection, p.prefix).slice(0, p.limit ?? 5000);
+      case "net.sinceLastFetch":
       case "net.fetch":
       case "app.openExternal": {
         const req = params as { url: string; method?: string; headers?: Record<string, string>; body?: string };
-        const url = allowedUrl(installed.manifest, req.url);
+        const url = allowedUrl(installed.manifest, String(req.url));
         if (!url) throw new Error("Permesso mancante: l'indirizzo non è tra quelli che la skill può raggiungere");
+        if (method === "net.sinceLastFetch") return Math.round(performance.now() - (lastFetch.get(`${skillId}|${url.host}`) ?? 0));
         if (method === "app.openExternal") {
           window.open(url, "_blank", "noopener,noreferrer");
           return null;
         }
+        lastFetch.set(`${skillId}|${url.host}`, performance.now());
         // Nel browser vale il CORS del sito: nell'app la richiesta parte dal backend e non ha questo limite.
         const res = await fetch(url, { method: req.method, headers: req.headers, body: req.body });
         return { status: res.status, url: res.url, headers: {}, body: await res.text() };

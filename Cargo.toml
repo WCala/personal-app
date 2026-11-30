@@ -5,7 +5,7 @@ members = ["crates/core", "src-tauri"]
 # One version for the two crates: the app's, also in the user agent of personal-core.
 # It changes together with src-tauri/tauri.conf.json and package.json.
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 
 [profile.release]
 opt-level = "s"

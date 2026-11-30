@@ -44,7 +44,12 @@ export type CatalogSkill = Manifest & {
   originChanged: string | null;
   /** Il repository da cui arriva su un altro dispositivo, se è diverso: solo un'indicazione. */
   originElsewhere?: string | null;
+  /** For an installed skill: whether this version would update it by itself, or must ask. */
+  updatePlan?: "none" | "auto" | "ask";
 };
+
+/** The updates `skillsUpdate` left to the user (the others it installed by itself). */
+export type SkillUpdates = { id: string; version: string }[];
 
 export type SourceStatus = SourceRef & { ok: boolean; error?: string; name?: string | null; count: number };
 
@@ -89,7 +94,7 @@ export type AppInfo = {
 };
 
 /** `country`: il paese scelto dall'utente; `null` = quello del dispositivo. */
-export type Settings = { accent: string; registries: string[]; country: string | null };
+export type Settings = { accent: string; registries: string[]; country: string | null; autoUpdate: boolean };
 
 /** Il catalogo proposto finché l'utente non sceglie i suoi repository. Lo stesso valore è in `src-tauri/src/state.rs`. */
 export const DEFAULT_REGISTRY = "WCala/personal-skills";
@@ -134,6 +139,8 @@ export interface StoredSettings {
   accent: string | null;
   country: string | null;
   registries: string[] | null;
+  /** Update skills by themselves when nothing they may do changes; `null`: never chosen, on. */
+  autoUpdate?: boolean | null;
 }
 
 export interface Backend {
@@ -148,8 +155,18 @@ export interface Backend {
   catalogDetail(id: string): Promise<{ readme: string; baseUrl: string | null }>;
   catalogIcon(id: string): Promise<string | null>;
   installed(): Promise<Installed[]>;
-  install(id: string, onProgress: (done: number, total: number) => void, allowOriginChange?: boolean): Promise<Installed>;
+  install(
+    id: string,
+    onProgress: (done: number, total: number) => void,
+    allowOriginChange?: boolean,
+    /** The card did not ask for the permissions because the update was judged automatic. */
+    withoutAsking?: boolean,
+  ): Promise<Installed>;
   uninstall(id: string, deleteData: boolean): Promise<void>;
+  /** Updates the skills that may update by themselves; `refresh` reads the catalog again. */
+  skillsUpdate(refresh: boolean): Promise<SkillUpdates>;
+  /** The version a skill was updated to by itself, once (then it is gone). */
+  skillUpdateNotice(id: string): Promise<string | null>;
   /** Il file lo sceglie l'utente nella finestra del sistema. `null` se annulla. */
   exportSkill(id: string): Promise<ExportOutcome | null>;
   importSkill(id: string, mode: ImportMode, originTicket?: string): Promise<ImportResult | null>;

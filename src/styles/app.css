@@ -329,10 +329,29 @@ code {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.25;
+  position: relative;
 }
 
 .dock-item:hover {
   background: color-mix(in srgb, var(--paper) 70%, transparent);
+}
+
+/* A newer version left to the user: a dot on the skill's icon. The button's name says it. */
+.dock-dot {
+  position: absolute;
+  top: 9px;
+  right: calc(50% - 32px);
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--paper);
+}
+
+@media (forced-colors: active) {
+  .dock-dot {
+    background: CanvasText;
+  }
 }
 
 /* ---------- Icona di una skill ---------- */

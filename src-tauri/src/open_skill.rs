@@ -38,7 +38,16 @@ impl OpenSkill {
         self.0.lock().unwrap().open = None;
     }
 
-    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    /// Runs `f` only if `id` is not the open skill, holding the lock: the page cannot open
+    /// it meanwhile (`open` waits). For the swap of an automatic update.
+    pub fn while_closed<R>(&self, id: &str, f: impl FnOnce() -> R) -> Option<R> {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.open.as_ref().is_some_and(|(open, _)| open == id) {
+            return None;
+        }
+        Some(f())
+    }
+
     pub fn is_open(&self, id: &str) -> bool {
         self.0.lock().unwrap().open.as_ref().is_some_and(|(open, _)| open == id)
     }
@@ -47,6 +56,17 @@ impl OpenSkill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An update swaps the files only of a skill that is not open.
+    #[test]
+    fn while_closed() {
+        let s = OpenSkill::default();
+        let t = s.open("lista");
+        assert_eq!(s.while_closed("lista", || 1), None);
+        assert_eq!(s.while_closed("note", || 2), Some(2));
+        s.close(t);
+        assert_eq!(s.while_closed("lista", || 3), Some(3));
+    }
 
     #[test]
     fn only_the_open_skill() {

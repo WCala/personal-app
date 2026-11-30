@@ -181,6 +181,13 @@
             };
           });
       },
+      /**
+       * Milliseconds since this skill last started a request to the host of `url`, on this
+       * device; since the app started if it has not made one. For a site's rule such as
+       * "5 seconds between two requests", across page reloads. The same permission and
+       * hosts as `fetch`.
+       */
+      sinceLastFetch: function (url) { return call("net.sinceLastFetch", { url: String(url) }); },
     },
 
     app: {

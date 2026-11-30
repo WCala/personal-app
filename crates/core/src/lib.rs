@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod coalesce;
 pub mod country;
 pub mod error;
+pub mod fetch_clock;
 pub mod installer;
 pub mod manifest;
 pub mod net;
@@ -13,5 +14,6 @@ pub mod safe_json;
 pub mod settings;
 pub mod store;
 pub mod sync;
+pub mod update;
 
 pub use error::{Error, Result};

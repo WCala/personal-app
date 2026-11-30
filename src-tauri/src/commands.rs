@@ -10,6 +10,7 @@ use personal_core::manifest::{is_valid_id, Manifest};
 use personal_core::registry::{IndexEntry, Registry};
 use personal_core::net::NetRequest;
 use personal_core::settings;
+use personal_core::update::UpdatePlan;
 use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
 use personal_core::{Error, Result};
 use serde::Deserialize;
@@ -73,7 +74,7 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         "deviceCountry": state.device_country,
         "skillBase": skill_base,
         // Whether skill:// serves only the open skill (`skill_open`): Linux and Android.
-        "openSkillOnly": cfg!(any(target_os = "linux", target_os = "android")),
+        "openSkillOnly": OPEN_SKILL_ONLY,
         "registryLocked": AppState::env_registries().is_some(),
         // Fino alla fase 4: pagine della sincronizzazione solo nella build di sviluppo, e
         // funzionanti solo su Linux (altrove dicono «Non ancora disponibile»).
@@ -193,13 +194,18 @@ async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>,
     Ok((view, sources, changed))
 }
 
+/// The catalog already read, or read now (`fresh`, or nothing read yet).
+async fn catalog_view(state: &AppState, fresh: bool) -> Result<Arc<CatalogView>> {
+    let cached = if fresh { None } else { state.view.lock().unwrap().clone() };
+    match cached {
+        Some(v) => Ok(v),
+        None => Ok(load_catalog(state).await?.0),
+    }
+}
+
 /// La skill nel catalogo già caricato (o caricandolo ora).
 async fn find_in_catalog(state: &AppState, id: &str, fresh: bool) -> Result<(Arc<CatalogView>, usize)> {
-    let cached = if fresh { None } else { state.view.lock().unwrap().clone() };
-    let view = match cached {
-        Some(v) => v,
-        None => load_catalog(state).await?.0,
-    };
+    let view = catalog_view(state, fresh).await?;
     let pos = view
         .merged
         .skills
@@ -225,6 +231,7 @@ pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<V
             v["source"] = source_json(registry);
             v["creator"] = json!(creator(&s.entry, view.maintainers[s.source].as_deref(), registry));
             v["originChanged"] = json!(s.origin_changed);
+            v["updatePlan"] = json!(update_plan(&state, s, registry));
             v["originElsewhere"] = json!(view.suggested.get(&s.entry.manifest.id).filter(|o| **o != registry.source().label()));
             v
         })
@@ -271,6 +278,7 @@ pub async fn skill_install(
     token: String,
     id: String,
     allow_origin_change: bool,
+    without_asking: bool,
 ) -> Result<Value> {
     state.session.check(&token)?;
     // Sempre dal catalogo aggiornato: si installa la versione che l'utente sta vedendo.
@@ -280,6 +288,11 @@ pub async fn skill_install(
     let entry = skill.entry.clone();
     if !entry.manifest.supports(platform()) {
         return Err(Error::invalid("Questa skill non è disponibile su questo dispositivo"));
+    }
+    // The card skipped the permission question because it judged this update automatic:
+    // only if the version installed now, read again, is still one the backend judges so.
+    if without_asking && update_plan(&state, skill, &registry) != UpdatePlan::Auto {
+        return Err(Error::Permission("La versione nel catalogo è cambiata: riapri la scheda per vedere che cosa chiede".into()));
     }
     // I dati di una skill sono legati al suo id: se arriva da un altro repository
     // rispetto a quello che li ha creati, serve il consenso esplicito dell'utente.
@@ -294,27 +307,142 @@ pub async fn skill_install(
 
     let progress_app = app.clone();
     let progress_id = id.clone();
+    let _one_at_a_time = state.install_lock.lock().await;
+    let icon = icon_alongside(&registry, &entry);
     state
         .installer
         .install(&registry, &entry, move |done, total| {
             let _ = progress_app.emit("install-progress", json!({ "id": progress_id, "done": done, "total": total }));
         })
         .await?;
+    record_install(&app, &state, &view, skill, icon.await.unwrap_or(None), false)
+}
 
-    let icon = registry.icon_data_uri(&entry).await.unwrap_or(None);
+/// The skill's icon, read while its files download.
+fn icon_alongside(registry: &Arc<Registry>, entry: &IndexEntry) -> tauri::async_runtime::JoinHandle<Option<String>> {
+    let (registry, entry) = (registry.clone(), entry.clone());
+    tauri::async_runtime::spawn(async move { registry.icon_data_uri(&entry).await.unwrap_or(None) })
+}
+
+/// After the files are in place: the approved manifest and where it came from, in the store.
+/// No network here, so the record follows the files at once. `by_itself`: an automatic
+/// update, which the next opening of the skill mentions once (`skill_update_notice`); a new
+/// record without it (installed by hand) forgets an earlier one.
+fn record_install(
+    app: &AppHandle,
+    state: &AppState,
+    view: &CatalogView,
+    skill: &personal_core::catalog::CatalogEntry,
+    icon: Option<String>,
+    by_itself: bool,
+) -> Result<Value> {
+    let registry = &view.repos[skill.source];
+    let entry = &skill.entry;
     let m = &entry.manifest;
-    let record = json!({
+    let mut record = json!({
         "id": m.id, "name": m.name, "version": m.version, "description": m.description,
         "kind": m.kind, "icon": icon, "manifest": m, "installedAt": now_iso(),
-        "source": source_json(&registry),
-        "creator": creator(&entry, view.maintainers[skill.source].as_deref(), &registry),
+        "source": source_json(registry),
+        "creator": creator(entry, view.maintainers[skill.source].as_deref(), registry),
     });
-    state.store.put(NS_LOCAL, "installed", &id, &record)?;
-    state.store.put(NS_APP, "origins", &id, &json!({ "source": registry.source().label() }))?;
-    notify(&app, NS_LOCAL, "installed", &id);
+    if by_itself {
+        record["updatedByItself"] = json!(true);
+    }
+    state.store.put(NS_LOCAL, "installed", &m.id, &record)?;
+    state.store.put(NS_APP, "origins", &m.id, &json!({ "source": registry.source().label() }))?;
+    notify(app, NS_LOCAL, "installed", &m.id);
     #[cfg(all(target_os = "linux", debug_assertions))]
-    crate::sync::installed(&id);
-    Ok(installed_record(&state, record))
+    crate::sync::installed(&m.id);
+    Ok(installed_record(state, record))
+}
+
+/// Automatic updates only where the backend knows which skill is open (`open_skill.rs`):
+/// Linux and Android. Elsewhere (Windows, untested) updates stay by hand.
+const OPEN_SKILL_ONLY: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// What to do with the catalog's version of an installed skill (`update.rs`): by itself only
+/// from the same repository it was installed from, with nothing more it may do.
+fn update_plan(state: &AppState, skill: &personal_core::catalog::CatalogEntry, registry: &Registry) -> UpdatePlan {
+    let id = &skill.entry.manifest.id;
+    let Ok(Some(doc)) = state.store.get(NS_LOCAL, "installed", id) else { return UpdatePlan::None };
+    let Ok(installed) = state.installer.manifest(id) else { return UpdatePlan::None };
+    let origin = doc.data["source"]["label"].as_str();
+    match personal_core::update::plan(&installed, origin, &skill.entry.manifest, &registry.source().label()) {
+        // Never by itself to a skill bound to another repository.
+        UpdatePlan::Auto if skill.origin_changed.is_some() => UpdatePlan::Ask,
+        plan => plan,
+    }
+}
+
+/// Updates the installed skills that may update by themselves (`update.rs`), when the user
+/// has not turned it off; reports the others, `[{id, version}]`. `refresh`: read the catalog
+/// again (at start), otherwise the one already read (when a skill closes). A skill that is
+/// open is not touched: it waits. Every file is checked before the swap; if anything fails,
+/// the previous version stays. The skill's data are not touched.
+#[tauri::command]
+pub async fn skills_update(app: AppHandle, state: State<'_, AppState>, token: String, refresh: bool) -> Result<Value> {
+    state.session.check(&token)?;
+    let view = catalog_view(&state, refresh).await?;
+    let auto = OPEN_SKILL_ONLY && crate::settings::read(&state.store)?.auto_update.unwrap_or(true);
+    let _one_at_a_time = state.install_lock.lock().await;
+    let mut available = Vec::new();
+    for skill in &view.merged.skills {
+        let m = &skill.entry.manifest;
+        let plan = update_plan(&state, skill, &view.repos[skill.source]);
+        if plan == UpdatePlan::None || !m.supports(platform()) {
+            continue;
+        }
+        let attempt = (m.id.clone(), m.version.clone());
+        if plan == UpdatePlan::Auto && auto && !state.failed_updates.lock().unwrap().contains(&attempt) {
+            match update_by_itself(&app, &state, &view, skill).await {
+                Ok(true) => continue,
+                // Open: it waits for the next check.
+                Ok(false) => {}
+                // Failed: the previous version stays, and this version is not tried again
+                // by itself until the app restarts.
+                Err(e) => {
+                    eprintln!("[update] {}: {e}", m.id);
+                    state.failed_updates.lock().unwrap().insert(attempt);
+                }
+            }
+        }
+        available.push(json!({ "id": m.id, "version": m.version }));
+    }
+    Ok(json!(available))
+}
+
+/// One automatic update: files downloaded and checked aside, swapped only if the skill is
+/// not open (holding that lock), then recorded. `false` if it was open.
+async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView, skill: &personal_core::catalog::CatalogEntry) -> Result<bool> {
+    let id = &skill.entry.manifest.id;
+    // Open now: nothing to download; the check below holds for the swap itself.
+    if state.open_skill.is_open(id) {
+        return Ok(false);
+    }
+    let registry = &view.repos[skill.source];
+    let icon = icon_alongside(registry, &skill.entry);
+    let prepared = state.installer.prepare(registry, &skill.entry, |_, _| {}).await?;
+    let icon = icon.await.unwrap_or(None);
+    match state.open_skill.while_closed(id, || state.installer.commit(prepared)) {
+        None => return Ok(false),
+        Some(result) => result?,
+    }
+    record_install(app, state, view, skill, icon, true)?;
+    Ok(true)
+}
+
+/// The version a skill was updated to by itself, once: the first opening after the update
+/// shows it, then it is gone.
+#[tauri::command]
+pub fn skill_update_notice(state: State<'_, AppState>, token: String, id: String) -> Result<Option<String>> {
+    state.session.check(&token)?;
+    let Some(mut doc) = state.store.get(NS_LOCAL, "installed", &id)? else { return Ok(None) };
+    let Some(record) = doc.data.as_object_mut() else { return Ok(None) };
+    if record.remove("updatedByItself").is_none() {
+        return Ok(None);
+    }
+    state.store.put(NS_LOCAL, "installed", &id, &doc.data)?;
+    Ok(doc.data["version"].as_str().map(String::from))
 }
 
 /// Toglie la skill dall'elenco di questo dispositivo. Con `delete_data` cancella anche i
@@ -330,8 +458,10 @@ fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String, id: String, delete_data: bool) -> Result<()> {
+pub async fn skill_uninstall(app: AppHandle, state: State<'_, AppState>, token: String, id: String, delete_data: bool) -> Result<()> {
     state.session.check(&token)?;
+    // An install or automatic update in progress finishes first: it would put the skill back.
+    let _one_at_a_time = state.install_lock.lock().await;
     state.installer.uninstall(&id)?;
     {
         // Un'importazione in corso finisce prima: altrimenti scriverebbe dati appena eliminati.
@@ -568,7 +698,8 @@ struct OpenParams {
 /// Questo limita il *primo* indirizzo: da lì il browser segue i reindirizzamenti del sito,
 /// con i cookie dell'utente. Per questo l'interfaccia chiede conferma a ogni apertura
 /// (`src/lib/bridge.ts`) prima di arrivare qui.
-fn external_url(manifest: &Manifest, raw: &str) -> Result<tauri::Url> {
+/// The same check for `net.fetch` and `net.sinceLastFetch`.
+fn allowed_url(manifest: &Manifest, raw: &str) -> Result<tauri::Url> {
     if !manifest.has_permission("net") {
         return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()));
     }
@@ -599,6 +730,10 @@ pub fn settings_read(state: State<'_, AppState>, token: String) -> Result<crate:
 pub fn settings_write(app: AppHandle, state: State<'_, AppState>, token: String, patch: crate::settings::Patch) -> Result<()> {
     state.session.check(&token)?;
     crate::settings::write(&state.store, &patch)?;
+    // Other repositories: the catalog already read (used when a skill closes) is gone.
+    if patch.registries.is_some() {
+        *state.view.lock().unwrap() = None;
+    }
     notify_collection(&app, NS_APP, "settings");
     notify_collection(&app, NS_LOCAL, "settings");
     Ok(())
@@ -712,16 +847,24 @@ pub async fn skill_call(
             Ok(json!(state.store.list(&ns, &p.collection, p.prefix.as_deref(), p.limit)?))
         }
         "net.fetch" => {
-            if !manifest.has_permission("net") {
-                return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()));
-            }
             let req: NetRequest = serde_json::from_value(params)?;
+            // The start of the request, for `net.sinceLastFetch`; only to an allowed host.
+            let url = allowed_url(&manifest, &req.url)?;
+            state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
             Ok(json!(personal_core::net::fetch(&state.net, req, &manifest.net.allow).await?))
+        }
+        // Milliseconds since this skill last started a request to that host on this device
+        // (`fetch_clock.rs`): the same permission and hosts as `net.fetch`.
+        "net.sinceLastFetch" => {
+            let p: OpenParams = serde_json::from_value(params)?;
+            let url = allowed_url(&manifest, &p.url)?;
+            let since = state.fetch_clock.since(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
+            Ok(json!(u64::try_from(since.as_millis()).unwrap_or(u64::MAX)))
         }
         "app.openExternal" => {
             use tauri_plugin_opener::OpenerExt;
             let p: OpenParams = serde_json::from_value(params)?;
-            let url = external_url(&manifest, &p.url)?;
+            let url = allowed_url(&manifest, &p.url)?;
             state.opens.check(&skill_id, std::time::Instant::now())?;
             app.opener()
                 .open_url(url.as_str(), None::<&str>)
@@ -771,7 +914,7 @@ mod tests {
     #[test]
     fn open_external_own_https_hosts() {
         let m = manifest(&["net"], &["www.allkeyshop.com"]);
-        let url = external_url(&m, "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS").unwrap();
+        let url = allowed_url(&m, "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS").unwrap();
         assert_eq!(url.as_str(), "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS");
     }
 
@@ -790,7 +933,7 @@ mod tests {
             "javascript:alert(1)",
             "non un indirizzo",
         ] {
-            assert!(external_url(&m, bad).is_err(), "{bad}");
+            assert!(allowed_url(&m, bad).is_err(), "{bad}");
         }
     }
 
@@ -1209,7 +1352,7 @@ mod tests {
     fn senza_il_permesso_net_non_si_apre_niente() {
         // L'host è in elenco: a fermare la richiesta deve essere proprio il permesso mancante.
         let m = manifest(&[], &["www.allkeyshop.com"]);
-        let errore = external_url(&m, "https://www.allkeyshop.com/").unwrap_err();
+        let errore = allowed_url(&m, "https://www.allkeyshop.com/").unwrap_err();
         assert!(errore.to_string().contains("non ha chiesto l'accesso alla rete"), "{errore}");
     }
 }

@@ -203,6 +203,21 @@ export default function Settings({ settings, info, backend, installed, onChange 
         )}
       </form>
 
+      {/* Only where the app knows which skill is open, so it never updates that one. */}
+      {info.openSkillOnly && (
+        <div className="field">
+          <h2>Aggiornamenti delle skill</h2>
+          <label className="check">
+            <input type="checkbox" checked={settings.autoUpdate} onChange={(e) => onChange({ autoUpdate: e.target.checked })} />
+            Aggiorna le skill da sole
+          </label>
+          <p className="help">
+            Solo quando la versione nuova arriva dallo stesso repository e non chiede permessi nuovi, e mai mentre la skill è aperta.
+            Altrimenti trovi «Aggiorna» nella skill e nel catalogo.
+          </p>
+        </div>
+      )}
+
       {withSettings.length > 0 && (
         <div className="field">
           <h2>Impostazioni delle skill</h2>

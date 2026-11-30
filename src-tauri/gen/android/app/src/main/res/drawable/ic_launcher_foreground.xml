@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Foreground of the adaptive launcher icon: the white circle and the person of
+     src-tauri/icons/icon.png, redrawn as a vector so it stays sharp at any size. 108dp canvas;
+     everything sits inside the 66dp safe zone (the shoulders' corners at 29.9dp from the
+     center). The background is the ring's color, @color/ic_launcher_background. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+  <path
+      android:fillColor="#FFFFFF"
+      android:pathData="M30,54a24,24 0,1 0,48 0a24,24 0,1 0,-48 0z" />
+  <path
+      android:fillColor="#14232B"
+      android:pathData="M43.8,49.4a10.2,10.2 0,1 0,20.4 0a10.2,10.2 0,1 0,-20.4 0z" />
+  <path
+      android:fillColor="#14232B"
+      android:pathData="M36.9,78.5A17.1,17.3 0,0 1,71.1 78.5z" />
+</vector>

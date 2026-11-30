@@ -1,4 +1,6 @@
 //! Le impostazioni dell'app (colore, paese scelto, repository), lette e scritte solo da qui.
+//! Also whether skills update by themselves: `local/settings/autoUpdate`, of each device like
+//! the repositories, because each device has its own installed skills.
 //!
 //! Su Linux e Android stanno in documenti separati, pronti per la sincronizzazione:
 //! `app/settings/accent` e `app/settings/country` (`{ "value": … }`, viaggiano) e
@@ -19,6 +21,10 @@ pub struct Settings {
     pub accent: Option<String>,
     pub country: Option<String>,
     pub registries: Option<Vec<String>>,
+    /// Update skills by themselves when nothing they may do changes (`update.rs`). `None`
+    /// means never chosen: on.
+    #[serde(rename = "autoUpdate")]
+    pub auto_update: Option<bool>,
 }
 
 /// Una modifica: solo i campi presenti cambiano. `country: Some(None)` toglie la scelta.
@@ -31,6 +37,8 @@ pub struct Patch {
     pub country: Option<Option<String>>,
     #[serde(default, deserialize_with = "some")]
     pub registries: Option<Option<Vec<String>>>,
+    #[serde(default, rename = "autoUpdate", deserialize_with = "some")]
+    pub auto_update: Option<Option<bool>>,
 }
 
 fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Option<Option<T>>, D::Error> {
@@ -63,6 +71,7 @@ pub fn read(store: &Store) -> Result<Settings> {
             accent: text(value(store, NS_APP, "accent")?),
             country: text(value(store, NS_APP, "country")?),
             registries: list(value(store, NS_LOCAL, "registries")?.as_ref()),
+            auto_update: value(store, NS_LOCAL, "autoUpdate")?.and_then(|v| v.as_bool()),
         });
     }
     let main = store.get(NS_APP, "settings", "main")?.map(|d| d.data).unwrap_or(Value::Null);
@@ -70,6 +79,7 @@ pub fn read(store: &Store) -> Result<Settings> {
         accent: main.get("accent").and_then(Value::as_str).map(String::from),
         country: main.get("country").and_then(Value::as_str).map(String::from),
         registries: list(main.get("registries")),
+        auto_update: main.get("autoUpdate").and_then(Value::as_bool),
     })
 }
 
@@ -91,6 +101,7 @@ pub fn write(store: &Store, p: &Patch) -> Result<()> {
             (NS_APP, "accent", p.accent.as_ref().map(|a| a.as_ref().map(|s| json!(s)))),
             (NS_APP, "country", p.country.as_ref().map(|c| c.as_ref().map(|s| json!(s)))),
             (NS_LOCAL, "registries", p.registries.as_ref().map(|r| r.as_ref().map(|l| json!(l)))),
+            (NS_LOCAL, "autoUpdate", p.auto_update.as_ref().map(|a| a.map(|b| json!(b)))),
         ] {
             match v {
                 None => {}
@@ -110,6 +121,7 @@ pub fn write(store: &Store, p: &Patch) -> Result<()> {
         ("accent", p.accent.as_ref().map(|a| a.as_ref().map(|s| json!(s)))),
         ("country", p.country.as_ref().map(|c| c.as_ref().map(|s| json!(s)))),
         ("registries", p.registries.as_ref().map(|r| r.as_ref().map(|l| json!(l)))),
+        ("autoUpdate", p.auto_update.as_ref().map(|a| a.map(|b| json!(b)))),
     ] {
         match v {
             None => {}
@@ -135,7 +147,9 @@ mod tests {
         let store = Store::open_in_memory("pc0000000001").unwrap();
         write(&store, &serde_json::from_value(json!({ "accent": "#123456", "country": "ES", "registries": ["a/b"] })).unwrap()).unwrap();
         write(&store, &serde_json::from_value(json!({ "country": null })).unwrap()).unwrap();
-        assert_eq!(read(&store).unwrap(), Settings { accent: Some("#123456".into()), country: None, registries: Some(vec!["a/b".into()]) });
+        assert_eq!(read(&store).unwrap(), Settings { accent: Some("#123456".into()), country: None, registries: Some(vec!["a/b".into()]), auto_update: None });
+        write(&store, &serde_json::from_value(json!({ "autoUpdate": false })).unwrap()).unwrap();
+        assert_eq!(read(&store).unwrap().auto_update, Some(false));
         for bad in [json!({ "accent": "rosso" }), json!({ "country": "es" }), json!({ "registries": [""] })] {
             assert!(write(&store, &serde_json::from_value(bad).unwrap()).is_err());
         }
