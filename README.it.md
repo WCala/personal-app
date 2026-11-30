@@ -65,12 +65,32 @@ le variabili `ANDROID_HOME`, `NDK_HOME` e `JAVA_HOME`, e i target Rust:
 rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 npm run tauri android dev                # sul telefono collegato o sull'emulatore
 npm run tauri android build -- --debug --apk --target x86_64   # un APK di prova per l'emulatore
-npm run tauri android build -- --apk     # l'APK per tutte le architetture, non firmato
+npm run tauri android build -- --apk     # l'APK per tutte le architetture, firmato se c'è la chiave
 ```
 
 Il progetto Android è in `src-tauri/gen/android` (lo ha creato `tauri android init`: non
-serve rilanciarlo). L'APK di `--apk` non è firmato: un telefono non lo installa finché non
-lo si firma con una chiave propria, che non sta in questo repository.
+serve rilanciarlo). Un telefono installa solo un APK firmato, e un aggiornamento solo se è
+firmato con la stessa chiave della versione installata. La chiave non sta in questo
+repository: per firmare, crea un file `src-tauri/gen/android/keystore.properties` (escluso
+da git) che dice dove sta la tua:
+
+```properties
+keyAlias=<alias della chiave>
+password=<password dell'archivio, uguale a quella della chiave>
+storeFile=<percorso assoluto del file .jks>
+```
+
+Con il file, `--apk` produce `app-universal-release.apk` firmato; senza, produce
+`app-universal-release-unsigned.apk`, che un telefono non installa. Una chiave si crea una
+volta con `keytool -genkeypair -keystore <file>.jks -keyalg RSA -keysize 2048 -validity
+10000 -alias <alias>`: chi la perde non può più pubblicare aggiornamenti per l'app già
+installata, quindi va tenuta anche in un backup.
+
+`keystore.properties` segue le regole dei file `.properties` di Java: una `\` inizia una
+sequenza di escape, quindi va scritta `\\` (nei percorsi `/` va bene anche su Windows).
+Ogni APK nuovo vuole anche una `version` più alta in `src-tauri/tauri.conf.json`, da cui
+Android prende `versionCode`: un telefono non installa un aggiornamento con un numero
+uguale o più basso.
 
 Su Android l'app è stata provata **solo in un emulatore** (Android 17), mai su un telefono
 vero né su versioni precedenti di Android: funzionano il catalogo, l'installazione e

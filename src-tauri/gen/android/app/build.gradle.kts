@@ -14,7 +14,29 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// Release signing key, described by keystore.properties (keyAlias, password, storeFile),
+// as in Tauri's "Android Code Signing". The file stays on the machine that signs and is
+// git-ignored. Without it the release build still produces an unsigned APK. The file is
+// checked while Gradle configures the project, so an incomplete one stops every build.
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+
 android {
+    signingConfigs {
+        if (keystorePropertiesFile.exists()) {
+            val keystoreProperties = Properties().apply {
+                keystorePropertiesFile.inputStream().use { load(it) }
+            }
+            fun required(name: String): String =
+                keystoreProperties.getProperty(name)?.takeIf { it.isNotBlank() }
+                    ?: throw GradleException("keystore.properties: missing $name")
+            create("release") {
+                keyAlias = required("keyAlias")
+                keyPassword = required("password")
+                storeFile = file(required("storeFile"))
+                storePassword = required("password")
+            }
+        }
+    }
     compileSdk = 37
     namespace = "io.github.wcala.personal"
     defaultConfig {
@@ -39,6 +61,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfig = signingConfigs.findByName("release")
             optimization {
                enable = true
             }
