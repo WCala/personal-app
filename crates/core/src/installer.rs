@@ -9,11 +9,49 @@ pub struct Installer {
     skills_dir: PathBuf,
 }
 
+/// A skill downloaded and checked in its temporary folder, not yet in place (`commit`).
+/// Dropped without `commit`, the folder goes away and the installed version stays as it was.
+pub struct Prepared {
+    tmp: PathBuf,
+    target: PathBuf,
+    old: PathBuf,
+    committed: bool,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+}
+
 impl Installer {
     pub fn new(skills_dir: impl Into<PathBuf>) -> Result<Self> {
         let skills_dir = skills_dir.into();
         std::fs::create_dir_all(&skills_dir)?;
+        Self::recover(&skills_dir);
         Ok(Self { skills_dir })
+    }
+
+    /// Before anything else: a swap cut off between its two renames (`commit`) left
+    /// `.old-<id>` without `<id>`, so the previous version goes back in place; what is left of
+    /// an unfinished download goes away.
+    fn recover(skills_dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(skills_dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_prefix(".old-") {
+                let target = skills_dir.join(id);
+                if is_valid_id(id) && !target.exists() {
+                    let _ = std::fs::rename(entry.path(), target);
+                } else {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            } else if name.starts_with(".tmp-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     fn dir(&self, id: &str) -> Result<PathBuf> {
@@ -53,33 +91,48 @@ impl Installer {
         entry: &IndexEntry,
         progress: impl Fn(usize, usize),
     ) -> Result<()> {
+        let prepared = self.prepare(registry, entry, progress).await?;
+        self.commit(prepared)
+    }
+
+    /// Downloads every file to a temporary folder and checks each against the catalog
+    /// (size and sha256). The installed version is not touched.
+    pub async fn prepare(
+        &self,
+        registry: &Registry,
+        entry: &IndexEntry,
+        progress: impl Fn(usize, usize),
+    ) -> Result<Prepared> {
         entry.validate()?;
         let id = &entry.manifest.id;
         let target = self.dir(id)?;
         let tmp = self.skills_dir.join(format!(".tmp-{id}"));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp)?;
+        let prepared = Prepared { tmp, target, old: self.skills_dir.join(format!(".old-{id}")), committed: false };
 
-        let result = self.download_all(registry, entry, &tmp, &progress).await;
-        if let Err(e) = result {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(e);
-        }
+        self.download_all(registry, entry, &prepared.tmp, &progress).await?;
         // Il manifest approvato viene dal catalogo, non da un file della skill.
-        std::fs::write(tmp.join("manifest.json"), serde_json::to_vec_pretty(&entry.manifest)?)?;
+        std::fs::write(prepared.tmp.join("manifest.json"), serde_json::to_vec_pretty(&entry.manifest)?)?;
+        Ok(prepared)
+    }
 
+    /// Puts a prepared skill in place of the installed one. If the swap fails, the previous
+    /// version is put back; if it is cut off between the two renames, `recover` does it at
+    /// the next start.
+    pub fn commit(&self, mut prepared: Prepared) -> Result<()> {
         // Sostituzione in un colpo solo: la versione vecchia resta finché la nuova non è pronta.
-        let old = self.skills_dir.join(format!(".old-{id}"));
-        let _ = std::fs::remove_dir_all(&old);
+        let Prepared { tmp, target, old, .. } = &prepared;
+        let _ = std::fs::remove_dir_all(old);
         if target.exists() {
-            std::fs::rename(&target, &old)?;
+            std::fs::rename(target, old)?;
         }
-        if let Err(e) = std::fs::rename(&tmp, &target) {
-            let _ = std::fs::rename(&old, &target);
-            let _ = std::fs::remove_dir_all(&tmp);
+        if let Err(e) = std::fs::rename(tmp, target) {
+            let _ = std::fs::rename(old, target);
             return Err(e.into());
         }
-        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(old);
+        prepared.committed = true;
         Ok(())
     }
 
@@ -192,5 +245,40 @@ mod tests {
         assert!(installer.is_present("prova", "1.2.0"));
         let left: Vec<_> = std::fs::read_dir(data.path().join("skills")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["prova"]);
+    }
+
+    // A prepared version that is never put in place changes nothing and leaves nothing.
+    #[tokio::test]
+    async fn prepared_not_committed() {
+        let repo = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let installer = Installer::new(data.path().join("skills")).unwrap();
+        let registry = Registry::new(Source::Local(repo.path().into())).unwrap();
+        installer.install(&registry, &make_repo(repo.path(), false), |_, _| {}).await.unwrap();
+
+        let mut newer = make_repo(repo.path(), false);
+        newer.manifest.version = "2.0.0".into();
+        drop(installer.prepare(&registry, &newer, |_, _| {}).await.unwrap());
+
+        assert!(installer.is_present("prova", "1.2.0"));
+        let left: Vec<_> = std::fs::read_dir(data.path().join("skills")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["prova"]);
+    }
+
+    // A swap cut off between its two renames: at the next start the previous version is
+    // back in place; leftovers of a download go away; an `.old` next to its skill too.
+    #[test]
+    fn recovers_cut_swap() {
+        let data = tempfile::tempdir().unwrap();
+        let skills = data.path().join("skills");
+        for dir in [".old-prova", ".tmp-prova", "nota", ".old-nota"] {
+            std::fs::create_dir_all(skills.join(dir)).unwrap();
+        }
+        std::fs::write(skills.join(".old-prova/index.html"), "vecchia").unwrap();
+        Installer::new(&skills).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&skills).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["nota", "prova"]);
+        assert_eq!(std::fs::read_to_string(skills.join("prova/index.html")).unwrap(), "vecchia");
     }
 }

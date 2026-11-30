@@ -93,6 +93,8 @@ pub struct AppState {
     pub opens: OpenLimiter,
     /// When each skill last started a request to each host, for `net.sinceLastFetch`.
     pub fetch_clock: personal_core::fetch_clock::FetchClock,
+    /// One install at a time, by hand or automatic: they share the temporary folder.
+    pub install_lock: tauri::async_runtime::Mutex<()>,
     /// Il paese ricavato all'avvio dalla lingua del sistema. Resta in memoria: nell'archivio
     /// va solo la scelta dell'utente, così la sincronizzazione non lo porta su un altro dispositivo.
     pub device_country: Option<String>,
@@ -134,6 +136,7 @@ impl AppState {
             open_skill: OpenSkill::default(),
             opens: OpenLimiter::default(),
             fetch_clock: personal_core::fetch_clock::FetchClock::new(std::time::Instant::now()),
+            install_lock: tauri::async_runtime::Mutex::new(()),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
             settings_lock: Mutex::new(()),
             dialog_lock: Mutex::new(()),

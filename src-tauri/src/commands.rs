@@ -10,6 +10,7 @@ use personal_core::manifest::{is_valid_id, Manifest};
 use personal_core::registry::{IndexEntry, Registry};
 use personal_core::net::NetRequest;
 use personal_core::settings;
+use personal_core::update::UpdatePlan;
 use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
 use personal_core::{Error, Result};
 use serde::Deserialize;
@@ -225,6 +226,7 @@ pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<V
             v["source"] = source_json(registry);
             v["creator"] = json!(creator(&s.entry, view.maintainers[s.source].as_deref(), registry));
             v["originChanged"] = json!(s.origin_changed);
+            v["updatePlan"] = json!(update_plan(&state, s, registry));
             v["originElsewhere"] = json!(view.suggested.get(&s.entry.manifest.id).filter(|o| **o != registry.source().label()));
             v
         })
@@ -294,27 +296,117 @@ pub async fn skill_install(
 
     let progress_app = app.clone();
     let progress_id = id.clone();
+    let _one_at_a_time = state.install_lock.lock().await;
     state
         .installer
         .install(&registry, &entry, move |done, total| {
             let _ = progress_app.emit("install-progress", json!({ "id": progress_id, "done": done, "total": total }));
         })
         .await?;
+    record_install(&app, &state, &view, pos).await
+}
 
-    let icon = registry.icon_data_uri(&entry).await.unwrap_or(None);
+/// After the files are in place: the approved manifest and where it came from, in the store.
+async fn record_install(app: &AppHandle, state: &AppState, view: &CatalogView, pos: usize) -> Result<Value> {
+    let skill = &view.merged.skills[pos];
+    let registry = &view.repos[skill.source];
+    let entry = &skill.entry;
+    let icon = registry.icon_data_uri(entry).await.unwrap_or(None);
     let m = &entry.manifest;
     let record = json!({
         "id": m.id, "name": m.name, "version": m.version, "description": m.description,
         "kind": m.kind, "icon": icon, "manifest": m, "installedAt": now_iso(),
-        "source": source_json(&registry),
-        "creator": creator(&entry, view.maintainers[skill.source].as_deref(), &registry),
+        "source": source_json(registry),
+        "creator": creator(entry, view.maintainers[skill.source].as_deref(), registry),
     });
-    state.store.put(NS_LOCAL, "installed", &id, &record)?;
-    state.store.put(NS_APP, "origins", &id, &json!({ "source": registry.source().label() }))?;
-    notify(&app, NS_LOCAL, "installed", &id);
+    state.store.put(NS_LOCAL, "installed", &m.id, &record)?;
+    state.store.put(NS_APP, "origins", &m.id, &json!({ "source": registry.source().label() }))?;
+    notify(app, NS_LOCAL, "installed", &m.id);
     #[cfg(all(target_os = "linux", debug_assertions))]
-    crate::sync::installed(&id);
-    Ok(installed_record(&state, record))
+    crate::sync::installed(&m.id);
+    Ok(installed_record(state, record))
+}
+
+/// Automatic updates only where the backend knows which skill is open (`open_skill.rs`):
+/// Linux and Android. Elsewhere (Windows, untested) updates stay by hand.
+const AUTO_UPDATE: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// What to do with the catalog's version of an installed skill (`update.rs`): by itself only
+/// from the same repository it was installed from, with nothing more it may do.
+fn update_plan(state: &AppState, skill: &personal_core::catalog::CatalogEntry, registry: &Registry) -> UpdatePlan {
+    let id = &skill.entry.manifest.id;
+    let Ok(Some(doc)) = state.store.get(NS_LOCAL, "installed", id) else { return UpdatePlan::None };
+    let Ok(installed) = state.installer.manifest(id) else { return UpdatePlan::None };
+    if skill.origin_changed.is_some() {
+        return UpdatePlan::Ask;
+    }
+    let origin = doc.data["source"]["label"].as_str();
+    personal_core::update::plan(&installed, origin, &skill.entry.manifest, &registry.source().label())
+}
+
+/// Updates the installed skills that may update by themselves (`update.rs`), when the user
+/// has not turned it off; reports the others. `refresh`: read the catalog again (at start),
+/// otherwise the one already read (when a skill closes). A skill that is open is not touched:
+/// it waits. Every file is checked before the swap; if anything fails, the previous version
+/// stays. The skill's data are not touched.
+#[tauri::command]
+pub async fn skills_update(app: AppHandle, state: State<'_, AppState>, token: String, refresh: bool) -> Result<Value> {
+    state.session.check(&token)?;
+    let cached = if refresh { None } else { state.view.lock().unwrap().clone() };
+    let view = match cached {
+        Some(v) => v,
+        None => load_catalog(&state).await?.0,
+    };
+    let auto = AUTO_UPDATE && crate::settings::read(&state.store)?.auto_update.unwrap_or(true);
+    let _one_at_a_time = state.install_lock.lock().await;
+    let (mut updated, mut available) = (Vec::new(), Vec::new());
+    for (pos, skill) in view.merged.skills.iter().enumerate() {
+        let m = &skill.entry.manifest;
+        let plan = update_plan(&state, skill, &view.repos[skill.source]);
+        if plan == UpdatePlan::None || !m.supports(platform()) {
+            continue;
+        }
+        if plan == UpdatePlan::Auto && auto {
+            match update_by_itself(&app, &state, &view, pos).await {
+                Ok(Some(from)) => {
+                    updated.push(json!({ "id": m.id, "from": from, "to": m.version }));
+                    continue;
+                }
+                // Open: it waits for the next check. Failed: the previous version stays.
+                Ok(None) => {}
+                Err(e) => eprintln!("[update] {}: {e}", m.id),
+            }
+        }
+        available.push(json!({ "id": m.id, "version": m.version, "auto": plan == UpdatePlan::Auto }));
+    }
+    Ok(json!({ "updated": updated, "available": available }))
+}
+
+/// One automatic update: files downloaded and checked aside, swapped only if the skill is
+/// not open (holding that lock), then recorded. `None` if it was open. The version it came
+/// from, for the line «aggiornata alla …» at the next opening.
+async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView, pos: usize) -> Result<Option<String>> {
+    let skill = &view.merged.skills[pos];
+    let id = skill.entry.manifest.id.clone();
+    let from = state.installer.manifest(&id)?.version;
+    let prepared = state.installer.prepare(&view.repos[skill.source], &skill.entry, |_, _| {}).await?;
+    match state.open_skill.while_closed(&id, || state.installer.commit(prepared)) {
+        None => return Ok(None),
+        Some(result) => result?,
+    }
+    record_install(app, state, view, pos).await?;
+    state.store.put(NS_LOCAL, "updated", &id, &json!({ "from": from, "to": skill.entry.manifest.version }))?;
+    Ok(Some(from))
+}
+
+/// The version a skill was updated to by itself, once: the first opening after the update
+/// shows it, then it is gone.
+#[tauri::command]
+pub fn skill_update_notice(state: State<'_, AppState>, token: String, id: String) -> Result<Option<String>> {
+    state.session.check(&token)?;
+    let Some(doc) = state.store.get(NS_LOCAL, "updated", &id)? else { return Ok(None) };
+    state.store.delete(NS_LOCAL, "updated", &id)?;
+    Ok(doc.data["to"].as_str().map(String::from))
 }
 
 /// Toglie la skill dall'elenco di questo dispositivo. Con `delete_data` cancella anche i

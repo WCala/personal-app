@@ -17,6 +17,8 @@
     "allow-catalog-icon",
     "allow-installed-list",
     "allow-skill-install",
+    "allow-skills-update",
+    "allow-skill-update-notice",
     "allow-skill-uninstall",
     "allow-skill-export",
     "allow-skill-import",

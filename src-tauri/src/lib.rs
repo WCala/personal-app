@@ -151,6 +151,8 @@ pub fn run() {
             commands::catalog_icon,
             commands::installed_list,
             commands::skill_install,
+            commands::skills_update,
+            commands::skill_update_notice,
             commands::skill_uninstall,
             commands::skill_export,
             commands::skill_import,
