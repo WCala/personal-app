@@ -66,12 +66,26 @@ variables `ANDROID_HOME`, `NDK_HOME` and `JAVA_HOME`, and the Rust targets:
 rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 npm run tauri android dev                # on the connected phone or on the emulator
 npm run tauri android build -- --debug --apk --target x86_64   # a test APK for the emulator
-npm run tauri android build -- --apk     # the APK for all architectures, unsigned
+npm run tauri android build -- --apk     # the APK for all architectures, signed if the key is there
 ```
 
 The Android project is in `src-tauri/gen/android` (created by `tauri android init`: no need
-to run it again). The `--apk` APK is not signed: a phone does not install it until it is
-signed with a key of your own, which is not in this repository.
+to run it again). A phone installs only a signed APK, and an update only if it is signed
+with the same key as the installed version. The key is not in this repository: to sign,
+create a file `src-tauri/gen/android/keystore.properties` (ignored by git) that says where
+yours is:
+
+```properties
+keyAlias=<key alias>
+password=<keystore password, the same as the key password>
+storeFile=<absolute path of the .jks file>
+```
+
+With the file, `--apk` produces a signed `app-universal-release.apk`; without it, it
+produces `app-universal-release-unsigned.apk`, which a phone does not install. A key is
+created once with `keytool -genkeypair -keystore <file>.jks -keyalg RSA -keysize 2048
+-validity 10000 -alias <alias>`: whoever loses it can no longer publish updates for the
+installed app, so keep it in a backup too.
 
 On Android the app has been tested **only in an emulator** (Android 17), never on a real
 phone nor on earlier versions of Android: the catalog, installing and using skills,
