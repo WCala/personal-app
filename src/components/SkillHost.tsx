@@ -83,16 +83,14 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // «Back» (the arrow in the bar, the Android Back key): first the skill may go back to its
   // previous page (personal.app.onBack, `backAsk.ts`); if it does not, the app goes Home.
   // While an answer is awaited, another press is ignored. The Home button never asks.
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => void (mounted.current = false);
-  }, []);
+  // After the skill is closed the answer never comes (`backAsk.close`); if the user opened
+  // a dialog of the app meanwhile, a late «no» does not leave it.
+  const overlayOpen = useRef(false);
   const goBack = () => {
     const asked = bridge.current?.askBack();
     if (asked === undefined) return onBack();
     asked?.then((handled) => {
-      if (!handled && mounted.current) onBack();
+      if (!handled && !overlayOpen.current) onBack();
     });
   };
   useBack(true, goBack);
@@ -118,14 +116,19 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
     setOpening(null);
   };
 
-  // Android WebView: after a modal dialog of the app over the skill closes, the frame does
-  // not scroll by touch until it is repainted (seen on a phone and in the emulator, Android
-  // 17, WebView 145). A short opacity change repaints it. Only on Android: WebKitGTK on
-  // Linux scrolls fine, and Windows is not tested.
-  const anyDialog = Boolean(opening || dialog || otherOrigin);
+  // Something of the app is over the skill: one of its dialogs, or the system file picker
+  // (`busy`). A skill's request to open a link waits for the other dialogs to close.
+  const appDialog = Boolean(dialog || otherOrigin);
+  const overlay = Boolean(opening || appDialog || busy);
+  overlayOpen.current = overlay;
+
+  // Workaround for Android WebView, to remove once the WebView fixes it: after something
+  // of the app covered the skill, the frame does not scroll by touch until it is repainted
+  // (seen on a phone and in the emulator, Android 17, WebView 145). A short opacity change
+  // repaints it. Only on Android: WebKitGTK on Linux scrolls fine, Windows is not tested.
   useEffect(() => {
     const f = frame.current;
-    if (anyDialog || info.platform !== "android" || !f) return;
+    if (overlay || info.platform !== "android" || !f) return;
     f.style.opacity = "0.99";
     let second = 0;
     const first = requestAnimationFrame(() => {
@@ -136,7 +139,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
       cancelAnimationFrame(second);
       f.style.opacity = "";
     };
-  }, [anyDialog, info.platform]);
+  }, [overlay, info.platform]);
 
   useEffect(() => {
     if (!frame.current) return;
@@ -293,7 +296,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
       )}
 
       {/* Mai sopra un'altra finestra dell'app: la richiesta aspetta che quella si chiuda. */}
-      {opening && !dialog && !otherOrigin && (
+      {opening && !appDialog && (
         <Confirm
           title="Aprire questa pagina nel browser?"
           confirmLabel="Apri"

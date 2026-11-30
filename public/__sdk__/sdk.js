@@ -205,7 +205,8 @@
        * old. Returns a function that removes it. The app's Home button never asks.
        */
       onBack: function (handler) {
-        backHandler = typeof handler === "function" ? handler : null;
+        if (typeof handler !== "function") throw new TypeError("personal.app.onBack wants a function");
+        backHandler = handler;
         return function () { if (backHandler === handler) backHandler = null; };
       },
     },

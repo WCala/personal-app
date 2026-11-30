@@ -15,8 +15,11 @@ export type BackAsk = {
   close(): void;
 };
 
+// Tickets never repeat on the page, not even across bridges on the same frame: a late
+// answer to an old bridge cannot settle a new one.
+let lastTicket = 0;
+
 export function createBackAsk(send: (ticket: number) => void, waitMs = BACK_WAIT_MS): BackAsk {
-  let last = 0;
   let closed = false;
   let pending: { ticket: number; resolve: (handled: boolean) => void; timer: ReturnType<typeof setTimeout> } | null = null;
 
@@ -31,7 +34,7 @@ export function createBackAsk(send: (ticket: number) => void, waitMs = BACK_WAIT
   return {
     ask() {
       if (closed || pending) return null;
-      const ticket = ++last;
+      const ticket = ++lastTicket;
       return new Promise<boolean>((resolve) => {
         pending = { ticket, resolve, timer: setTimeout(() => settle(false), waitMs) };
         send(ticket);

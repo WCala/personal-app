@@ -44,12 +44,16 @@ export default function SkillMenu(props: Props) {
   const panel = useRef<HTMLDivElement>(null);
 
   // `fresh`: take the new answer even if the catalog files did not change. After an
-  // install, what the catalog says about this device (originChanged) did change.
+  // install, what the catalog says about this device (originChanged) did change. An answer
+  // to an older load, arriving after a newer one, is dropped.
+  const loads = useRef(0);
   const load = useCallback(
     async (quiet: boolean, fresh = false) => {
+      const mine = ++loads.current;
       if (!quiet) setLoading(true);
       try {
         const next = await backend.catalog();
+        if (mine !== loads.current) return;
         setCatalog((prev) => (prev && !next.changed && !fresh ? prev : next));
         setError("");
       } catch (e) {
@@ -151,7 +155,7 @@ export default function SkillMenu(props: Props) {
           backend={backend}
           onInstall={async (...args) => {
             await props.onInstall(...args);
-            await load(true, true);
+            void load(true, true);
           }}
           onOpenSkill={props.onOpenSkill}
         />
