@@ -48,11 +48,8 @@ export type CatalogSkill = Manifest & {
   updatePlan?: "none" | "auto" | "ask";
 };
 
-/** What `skillsUpdate` did: the skills updated by themselves, and the updates left to the user. */
-export type SkillUpdates = {
-  updated: { id: string; from: string; to: string }[];
-  available: { id: string; version: string; auto: boolean }[];
-};
+/** The updates `skillsUpdate` left to the user (the others it installed by itself). */
+export type SkillUpdates = { id: string; version: string }[];
 
 export type SourceStatus = SourceRef & { ok: boolean; error?: string; name?: string | null; count: number };
 

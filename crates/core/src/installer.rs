@@ -10,19 +10,17 @@ pub struct Installer {
 }
 
 /// A skill downloaded and checked in its temporary folder, not yet in place (`commit`).
-/// Dropped without `commit`, the folder goes away and the installed version stays as it was.
+/// Dropped without `commit`, the folder goes away and the installed version stays as it was
+/// (after `commit` the folder has become the skill, so there is nothing left to remove).
 pub struct Prepared {
     tmp: PathBuf,
     target: PathBuf,
     old: PathBuf,
-    committed: bool,
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_dir_all(&self.tmp);
-        }
+        let _ = std::fs::remove_dir_all(&self.tmp);
     }
 }
 
@@ -109,7 +107,7 @@ impl Installer {
         let tmp = self.skills_dir.join(format!(".tmp-{id}"));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp)?;
-        let prepared = Prepared { tmp, target, old: self.skills_dir.join(format!(".old-{id}")), committed: false };
+        let prepared = Prepared { tmp, target, old: self.skills_dir.join(format!(".old-{id}")) };
 
         self.download_all(registry, entry, &prepared.tmp, &progress).await?;
         // Il manifest approvato viene dal catalogo, non da un file della skill.
@@ -120,9 +118,9 @@ impl Installer {
     /// Puts a prepared skill in place of the installed one. If the swap fails, the previous
     /// version is put back; if it is cut off between the two renames, `recover` does it at
     /// the next start.
-    pub fn commit(&self, mut prepared: Prepared) -> Result<()> {
+    pub fn commit(&self, prepared: Prepared) -> Result<()> {
         // Sostituzione in un colpo solo: la versione vecchia resta finché la nuova non è pronta.
-        let Prepared { tmp, target, old, .. } = &prepared;
+        let Prepared { tmp, target, old } = &prepared;
         let _ = std::fs::remove_dir_all(old);
         if target.exists() {
             std::fs::rename(target, old)?;
@@ -132,7 +130,6 @@ impl Installer {
             return Err(e.into());
         }
         let _ = std::fs::remove_dir_all(old);
-        prepared.committed = true;
         Ok(())
     }
 

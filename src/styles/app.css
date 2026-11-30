@@ -329,6 +329,7 @@ code {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.25;
+  position: relative;
 }
 
 .dock-item:hover {
@@ -336,10 +337,6 @@ code {
 }
 
 /* A newer version left to the user: a dot on the skill's icon. The button's name says it. */
-.dock-item {
-  position: relative;
-}
-
 .dock-dot {
   position: absolute;
   top: 9px;

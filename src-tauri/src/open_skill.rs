@@ -48,7 +48,6 @@ impl OpenSkill {
         Some(f())
     }
 
-    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     pub fn is_open(&self, id: &str) -> bool {
         self.0.lock().unwrap().open.as_ref().is_some_and(|(open, _)| open == id)
     }

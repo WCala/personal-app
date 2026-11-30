@@ -84,7 +84,7 @@ export default function App() {
     (refresh: boolean) => {
       app?.backend
         .skillsUpdate(refresh)
-        .then((r) => setUpdates(Object.fromEntries(r.available.map((u) => [u.id, u.version]))))
+        .then((r) => setUpdates(Object.fromEntries(r.map((u) => [u.id, u.version]))))
         .catch(() => {});
     },
     [app],

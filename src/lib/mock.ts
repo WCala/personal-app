@@ -150,7 +150,7 @@ export const backend: Backend = {
 
   // In the browser preview skills are not updated by themselves.
   async skillsUpdate() {
-    return { updated: [], available: [] };
+    return [];
   },
   async skillUpdateNotice() {
     return null;
@@ -212,16 +212,13 @@ export const backend: Backend = {
         return remove(ns, p.collection, p.id!);
       case "storage.list":
         return list(ns, p.collection, p.prefix).slice(0, p.limit ?? 5000);
-      case "net.sinceLastFetch": {
-        const url = allowedUrl(installed.manifest, String((params as { url?: unknown }).url));
-        if (!url) throw new Error("Permesso mancante: l'indirizzo non è tra quelli che la skill può raggiungere");
-        return Math.round(performance.now() - (lastFetch.get(`${skillId}|${url.host}`) ?? 0));
-      }
+      case "net.sinceLastFetch":
       case "net.fetch":
       case "app.openExternal": {
         const req = params as { url: string; method?: string; headers?: Record<string, string>; body?: string };
-        const url = allowedUrl(installed.manifest, req.url);
+        const url = allowedUrl(installed.manifest, String(req.url));
         if (!url) throw new Error("Permesso mancante: l'indirizzo non è tra quelli che la skill può raggiungere");
+        if (method === "net.sinceLastFetch") return Math.round(performance.now() - (lastFetch.get(`${skillId}|${url.host}`) ?? 0));
         if (method === "app.openExternal") {
           window.open(url, "_blank", "noopener,noreferrer");
           return null;
