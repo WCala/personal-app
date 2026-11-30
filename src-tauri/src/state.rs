@@ -91,6 +91,8 @@ pub struct AppState {
     pub open_skill: OpenSkill,
     /// Freno ai link che le skill chiedono di aprire nel browser.
     pub opens: OpenLimiter,
+    /// When each skill last started a request to each host, for `net.sinceLastFetch`.
+    pub fetch_clock: personal_core::fetch_clock::FetchClock,
     /// Il paese ricavato all'avvio dalla lingua del sistema. Resta in memoria: nell'archivio
     /// va solo la scelta dell'utente, così la sincronizzazione non lo porta su un altro dispositivo.
     pub device_country: Option<String>,
@@ -131,6 +133,7 @@ impl AppState {
             session: Session::default(),
             open_skill: OpenSkill::default(),
             opens: OpenLimiter::default(),
+            fetch_clock: personal_core::fetch_clock::FetchClock::new(std::time::Instant::now()),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
             settings_lock: Mutex::new(()),
             dialog_lock: Mutex::new(()),

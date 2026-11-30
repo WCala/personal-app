@@ -716,7 +716,21 @@ pub async fn skill_call(
                 return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()));
             }
             let req: NetRequest = serde_json::from_value(params)?;
+            // The start of the request, for `net.sinceLastFetch`; only to an allowed host.
+            let url = personal_core::net::check_url(&req.url, &manifest.net.allow)?;
+            state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
             Ok(json!(personal_core::net::fetch(&state.net, req, &manifest.net.allow).await?))
+        }
+        // Milliseconds since this skill last started a request to that host on this device
+        // (`fetch_clock.rs`): the same permission and hosts as `net.fetch`.
+        "net.sinceLastFetch" => {
+            if !manifest.has_permission("net") {
+                return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()));
+            }
+            let p: OpenParams = serde_json::from_value(params)?;
+            let url = personal_core::net::check_url(&p.url, &manifest.net.allow)?;
+            let since = state.fetch_clock.since(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
+            Ok(json!(u64::try_from(since.as_millis()).unwrap_or(u64::MAX)))
         }
         "app.openExternal" => {
             use tauri_plugin_opener::OpenerExt;

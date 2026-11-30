@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod coalesce;
 pub mod country;
 pub mod error;
+pub mod fetch_clock;
 pub mod installer;
 pub mod manifest;
 pub mod net;

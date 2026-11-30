@@ -12,6 +12,8 @@ const REGISTRY = "/demo-registry";
 const SOURCE: SourceRef = { label: "anteprima", home: null };
 const key = (ns: string, collection: string, id: string) => `gp:${ns}/${collection}/${id}`;
 const listeners = new Set<(c: StoreChange) => void>();
+// When each skill last started a request to each host, as the backend does (`fetch_clock.rs`).
+const lastFetch = new Map<string, number>();
 
 /** Il paese scritto nella lingua del browser (`it-IT` → `IT`), come fa il backend con quella del sistema. */
 function deviceCountry(): string | null {
@@ -203,6 +205,11 @@ export const backend: Backend = {
         return remove(ns, p.collection, p.id!);
       case "storage.list":
         return list(ns, p.collection, p.prefix).slice(0, p.limit ?? 5000);
+      case "net.sinceLastFetch": {
+        const url = allowedUrl(installed.manifest, String((params as { url?: unknown }).url));
+        if (!url) throw new Error("Permesso mancante: l'indirizzo non è tra quelli che la skill può raggiungere");
+        return Math.round(performance.now() - (lastFetch.get(`${skillId}|${url.host}`) ?? 0));
+      }
       case "net.fetch":
       case "app.openExternal": {
         const req = params as { url: string; method?: string; headers?: Record<string, string>; body?: string };
@@ -212,6 +219,7 @@ export const backend: Backend = {
           window.open(url, "_blank", "noopener,noreferrer");
           return null;
         }
+        lastFetch.set(`${skillId}|${url.host}`, performance.now());
         // Nel browser vale il CORS del sito: nell'app la richiesta parte dal backend e non ha questo limite.
         const res = await fetch(url, { method: req.method, headers: req.headers, body: req.body });
         return { status: res.status, url: res.url, headers: {}, body: await res.text() };
