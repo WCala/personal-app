@@ -436,7 +436,7 @@ async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView,
     // The skill's own words on what changed, kept with the entry (the file may change later).
     // The update is already in place: a log that cannot be written does not make it fail.
     let changes = state.installer.text_file(id, CHANGES_FILE, 256 * 1024).ok().flatten().map(|t| changes_between(&t, &from, &to)).unwrap_or_default();
-    let entry = LoggedUpdate { skill: id.clone(), da: from, a: to, data: wall_ms(), repository: registry.source().label(), impronta: fingerprint, novita: changes };
+    let entry = LoggedUpdate { skill: id.clone(), da: from, a: to, data: wall_ms(), repository: personal_core::registry::portable_origin_with(&registry.source().label(), true).unwrap_or_else(|| registry.source().label()), impronta: fingerprint, novita: changes };
     if let Err(e) = log_update(&state.store, &entry) {
         eprintln!("[update] {id}: log not written: {e}");
     }
@@ -843,6 +843,9 @@ pub async fn skill_call(
     #[cfg(all(target_os = "linux", debug_assertions))]
     crate::sync::opened(&skill_id);
 
+    // The start of a request of `net.*` (and of each redirect), for `net.sinceLastFetch`.
+    let started = |url: &tauri::Url| state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
+
     match method.as_str() {
         "storage.get" => {
             let p: StorageParams = serde_json::from_value(params)?;
@@ -870,7 +873,6 @@ pub async fn skill_call(
             let req: NetRequest = serde_json::from_value(params)?;
             // The start of the request, for `net.sinceLastFetch`; only to an allowed host.
             allowed_url(&manifest, &req.url)?;
-            let started = |url: &tauri::Url| state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
             Ok(json!(personal_core::net::fetch_noting(&state.net, req, &manifest.net, &state.pace, &started).await?))
         }
         // An image as a `data:` address: the checks of `net.fetch`, 2 MB, 15 s, the type read
@@ -878,7 +880,6 @@ pub async fn skill_call(
         "net.image" => {
             let p: OpenParams = serde_json::from_value(params)?;
             allowed_url(&manifest, &p.url)?;
-            let started = |url: &tauri::Url| state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
             Ok(json!(personal_core::net::image_noting(&state.net, &p.url, &manifest.net, &state.pace, &started).await?))
         }
         // Milliseconds since this skill last started a request to that host on this device

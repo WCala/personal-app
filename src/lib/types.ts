@@ -195,7 +195,7 @@ export type LoggedUpdate = {
   /** When, in milliseconds since 1970. */
   data: number;
   repository: string;
-  /** The sha256 of the installed manifest. */
+  /** The sha256 of the catalog's manifest.json that was installed. */
   impronta: string;
   /** What changed, from the skill's `NOVITA.md`: Markdown, maybe empty. */
   novita: string;

@@ -69,8 +69,8 @@ pub const UPDATE_LOG: &str = "aggiornamenti";
 pub const UPDATE_LOG_KEEP: usize = 20;
 
 /// One automatic update: the skill, the version before (`da`) and after (`a`), when (`data`,
-/// milliseconds since 1970), the repository it came from, and the sha256 of the installed
-/// manifest (`impronta`).
+/// milliseconds since 1970), the repository it came from (without credentials), and the sha256
+/// of the catalog's `manifest.json` that was installed (`impronta`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoggedUpdate {
     pub skill: String,

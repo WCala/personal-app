@@ -191,8 +191,6 @@ mod files {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use files::boottime_ns;
 
 #[cfg(test)]
 mod tests {
@@ -259,6 +257,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod linux {
         use super::*;
+        use crate::pace::files::boottime_ns;
 
         fn read(dir: &std::path::Path) -> String {
             std::fs::read_to_string(dir.join("personal-prova.invalid")).unwrap()

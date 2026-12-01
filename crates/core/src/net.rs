@@ -184,6 +184,7 @@ async fn read_capped(mut resp: reqwest::Response, max: usize, too_large: &str) -
     Ok(bytes)
 }
 
+#[cfg(test)]
 pub async fn fetch(client: &reqwest::Client, req: NetRequest, net: &NetPolicy, pace: &Pace) -> Result<NetResponse> {
     fetch_noting(client, req, net, pace, &|_| {}).await
 }
@@ -265,6 +266,7 @@ pub fn image_from(bytes: Vec<u8>) -> Result<Image> {
 /// `net.image`: a GET of `raw` with the same checks as `net.fetch` (https, declared host at
 /// every hop, public addresses, pace), at most 2 MB and 15 s per request, nothing from the
 /// skill but the address; the type is read from the bytes.
+#[cfg(test)]
 pub async fn image(client: &reqwest::Client, raw: &str, net: &NetPolicy, pace: &Pace) -> Result<Image> {
     image_noting(client, raw, net, pace, &|_| {}).await
 }

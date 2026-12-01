@@ -50,6 +50,11 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || a >= 224)                            // multicast, reserved, broadcast
 }
 
+/// The IPv4 address carried in two IPv6 segments.
+fn v4(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo))
+}
+
 fn is_public_v6(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
     // An IPv4 address carried inside IPv6 is judged as IPv4.
@@ -58,7 +63,7 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     }
     if s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
         // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765).
-        return is_public_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
+        return is_public_v4(v4(s[6], s[7]));
     }
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1 {
         // Local-use NAT64 64:ff9b:1::/48 (RFC 8215): it leads to the local network's IPv4.
@@ -66,11 +71,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     }
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
         // NAT64 well-known prefix 64:ff9b::/96.
-        return is_public_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
+        return is_public_v4(v4(s[6], s[7]));
     }
     if s[0] == 0x2002 {
         // 6to4: the IPv4 address follows the prefix.
-        return is_public_v4(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8));
+        return is_public_v4(v4(s[1], s[2]));
     }
     !(s[..6] == [0, 0, 0, 0, 0, 0]               // ::, ::1 and the deprecated IPv4-compatible ::/96
         || (s[0] & 0xfe00) == 0xfc00             // unique local fc00::/7
