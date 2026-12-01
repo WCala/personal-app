@@ -57,6 +57,12 @@ function Draft({ id, value, revision, numeric, describedBy, invalid, onSave }: D
   );
 }
 
+/** The notes of one update; with a single version, without its heading (the line above says it). */
+const notesOf = (u: LoggedUpdate) => {
+  const headings = u.novita.match(/^## .*$/gm) ?? [];
+  return headings.length === 1 ? u.novita.replace(/^## .*$/m, "") : u.novita;
+};
+
 const when = (ms: number) => {
   const d = new Date(ms);
   const day = d.toLocaleDateString("it-IT", { day: "numeric", month: "long", year: "numeric" });
@@ -95,7 +101,7 @@ function UpdateLog({ skillId, backend }: { skillId: string; backend: Backend }) 
                   Dalla {u.da} alla {u.a}
                 </strong>
                 <small>{when(u.data)}</small>
-                {u.novita && <div className="update-notes" dangerouslySetInnerHTML={{ __html: renderNotes(u.novita) }} />}
+                {u.novita && <div className="update-notes" dangerouslySetInnerHTML={{ __html: renderNotes(notesOf(u)) }} />}
               </div>
             </li>
           ))}

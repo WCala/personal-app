@@ -762,6 +762,15 @@ input:disabled {
   padding-left: 1.25em;
 }
 
+/* Le voci delle novità sono un elenco di testo, non righe del registro (`.repos li`). */
+.update-notes li {
+  display: list-item;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
 .update-notes p {
   margin: 4px 0;
 }
