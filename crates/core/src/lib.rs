@@ -9,6 +9,7 @@ pub mod fetch_clock;
 pub mod installer;
 pub mod manifest;
 pub mod net;
+pub mod public_ip;
 pub mod registry;
 pub mod safe_json;
 pub mod settings;

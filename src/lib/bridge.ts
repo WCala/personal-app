@@ -102,7 +102,13 @@ export function attachBridge(
     );
     if (!outcome.current) return;
     const reply = { id: msg.id, doc };
-    send(outcome.ok ? { ...reply, ok: true, result: outcome.result } : { ...reply, ok: false, error: outcome.error });
+    if (outcome.ok) {
+      send({ ...reply, ok: true, result: outcome.result });
+    } else {
+      // The code and the wait of a refusal of `net.*` go with the message (`backend-error.ts`).
+      const { error, code, retryAfterMs } = outcome;
+      send({ ...reply, ok: false, error, ...(code === undefined ? {} : { code }), ...(retryAfterMs === undefined ? {} : { retryAfterMs }) });
+    }
   };
   window.addEventListener("message", onMessage);
 

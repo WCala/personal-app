@@ -12,7 +12,7 @@ use personal_core::net::NetRequest;
 use personal_core::settings;
 use personal_core::update::UpdatePlan;
 use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
-use personal_core::{Error, Result};
+use personal_core::{error::NetCode, Error, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -701,7 +701,7 @@ struct OpenParams {
 /// The same check for `net.fetch` and `net.sinceLastFetch`.
 fn allowed_url(manifest: &Manifest, raw: &str) -> Result<tauri::Url> {
     if !manifest.has_permission("net") {
-        return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()));
+        return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()).coded(NetCode::Permission));
     }
     personal_core::net::check_url(raw, &manifest.net.allow)
 }

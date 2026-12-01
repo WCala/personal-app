@@ -30,8 +30,22 @@ export const tooMany = (max: number) =>
 export const loadToken = (raw: unknown): string | undefined =>
   typeof raw === "string" && /^[\x20-\x7e]{1,64}$/.test(raw) ? raw : undefined;
 
+/** A refusal: the message, and for `net.*` the code and the wait (`backend-error.ts`). */
+type Refusal = { ok: false; error: string; code?: string; retryAfterMs?: number };
+
 /** Com'è andata una chiamata, e se la risposta va consegnata (`current`). */
-export type Outcome = { current: boolean } & ({ ok: true; result: unknown } | { ok: false; error: string });
+export type Outcome = { current: boolean } & ({ ok: true; result: unknown } | Refusal);
+
+function refusal(e: unknown): Refusal {
+  if (!(e instanceof Error)) return { ok: false, error: String(e) };
+  const { code, retryAfterMs } = e as Error & { code?: unknown; retryAfterMs?: unknown };
+  return {
+    ok: false,
+    error: e.message,
+    ...(typeof code === "string" ? { code } : {}),
+    ...(typeof retryAfterMs === "number" ? { retryAfterMs } : {}),
+  };
+}
 
 export function createInflight(max: number) {
   let busy = 0;
@@ -62,11 +76,11 @@ export function createInflight(max: number) {
       const mine = generation;
       if (busy >= max) return { current: !closed, ok: false, error: tooMany(max) };
       busy++;
-      let outcome: { ok: true; result: unknown } | { ok: false; error: string };
+      let outcome: { ok: true; result: unknown } | Refusal;
       try {
         outcome = { ok: true, result: await call() };
       } catch (e) {
-        outcome = { ok: false, error: e instanceof Error ? e.message : String(e) };
+        outcome = refusal(e);
       } finally {
         busy--;
       }

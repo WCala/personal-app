@@ -1,0 +1,24 @@
+/**
+ * The error of a backend command as the interface sees it. The backend sends text; a refusal
+ * of `net.*` arrives as `{ message, code, retryAfterMs? }` (`crates/core/src/error.rs`). The
+ * message is the same text either way: the code is only added, and only the codes the
+ * backend sends get through to a skill.
+ */
+export const NET_CODES = ["permission", "address", "network", "too_large", "rate", "not_image"] as const;
+
+export type NetCode = (typeof NET_CODES)[number];
+
+export type BackendError = Error & { code?: NetCode; retryAfterMs?: number };
+
+export function backendError(e: unknown): BackendError {
+  if (typeof e === "string") return new Error(e);
+  if (e instanceof Error) return e;
+  const raw = e as { message?: unknown; code?: unknown; retryAfterMs?: unknown } | null | undefined;
+  const error: BackendError = new Error(typeof raw?.message === "string" ? raw.message : "Operazione non riuscita");
+  if (typeof raw?.code === "string" && (NET_CODES as readonly string[]).includes(raw.code)) {
+    error.code = raw.code as NetCode;
+  }
+  const wait = raw?.retryAfterMs;
+  if (typeof wait === "number" && Number.isFinite(wait) && wait >= 0) error.retryAfterMs = wait;
+  return error;
+}

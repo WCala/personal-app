@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { backendError } from "./backend-error";
 import type { AppInfo, Backend, Catalog, Installed, StoreChange } from "./types";
 
 // La chiave di sessione viene consegnata una sola volta per caricamento della pagina,
@@ -28,7 +29,7 @@ async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise
   try {
     return await invoke<T>(cmd, { token: await session, ...args });
   } catch (e) {
-    throw new Error(typeof e === "string" ? e : (e as Error)?.message ?? "Operazione non riuscita");
+    throw backendError(e);
   }
 }
 

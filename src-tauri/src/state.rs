@@ -134,7 +134,7 @@ impl AppState {
             _lock: lock,
             store: Arc::new(store),
             installer: Installer::new(data_dir.join("skills"))?,
-            net: personal_core::net::client()?,
+            net: personal_core::net::skill_client(personal_core::public_ip::PublicOnly::system())?,
             session: Session::default(),
             open_skill: OpenSkill::default(),
             opens: OpenLimiter::default(),
