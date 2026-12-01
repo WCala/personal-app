@@ -913,21 +913,21 @@ mod tests {
     // A skill opens only https links to its own hosts.
     #[test]
     fn open_external_own_https_hosts() {
-        let m = manifest(&["net"], &["www.allkeyshop.com"]);
-        let url = allowed_url(&m, "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS").unwrap();
-        assert_eq!(url.as_str(), "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS");
+        let m = manifest(&["net"], &["www.personal-prova.invalid"]);
+        let url = allowed_url(&m, "https://www.personal-prova.invalid/pagina/1?negozio=2&codice=PROVA").unwrap();
+        assert_eq!(url.as_str(), "https://www.personal-prova.invalid/pagina/1?negozio=2&codice=PROVA");
     }
 
     // Links outside the declared hosts are rejected.
     #[test]
     fn open_external_undeclared_host() {
-        let m = manifest(&["net"], &["www.allkeyshop.com"]);
+        let m = manifest(&["net"], &["www.personal-prova.invalid"]);
         for bad in [
-            "http://www.allkeyshop.com/",
+            "http://www.personal-prova.invalid/",
             "https://example.com/",
-            "https://www.allkeyshop.com.evil.net/",
-            "https://user:pw@www.allkeyshop.com/",
-            "https://www.allkeyshop.com:8443/",
+            "https://www.personal-prova.invalid.evil.net/",
+            "https://user:pw@www.personal-prova.invalid/",
+            "https://www.personal-prova.invalid:8443/",
             "https://127.0.0.1/",
             "file:///etc/passwd",
             "javascript:alert(1)",
@@ -1351,8 +1351,8 @@ mod tests {
     #[test]
     fn senza_il_permesso_net_non_si_apre_niente() {
         // L'host è in elenco: a fermare la richiesta deve essere proprio il permesso mancante.
-        let m = manifest(&[], &["www.allkeyshop.com"]);
-        let errore = allowed_url(&m, "https://www.allkeyshop.com/").unwrap_err();
+        let m = manifest(&[], &["www.personal-prova.invalid"]);
+        let errore = allowed_url(&m, "https://www.personal-prova.invalid/").unwrap_err();
         assert!(errore.to_string().contains("non ha chiesto l'accesso alla rete"), "{errore}");
     }
 }

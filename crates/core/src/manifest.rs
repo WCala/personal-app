@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn net_rules() {
         let mut m = base();
-        m.net.allow = vec!["www.allkeyshop.com".into()];
+        m.net.allow = vec!["www.personal-prova.invalid".into()];
         assert!(m.validate().is_err(), "net.allow senza permesso net");
         m.permissions = vec!["net".into()];
         m.validate().unwrap();

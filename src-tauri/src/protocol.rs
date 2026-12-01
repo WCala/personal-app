@@ -186,9 +186,9 @@ mod tests {
     fn csp_lists_only_declared_hosts_for_images() {
         let csp = csp_for(&manifest(serde_json::json!({
             "id": "lista", "name": "Lista", "version": "1",
-            "permissions": ["net"], "net": {"allow": ["www.allkeyshop.com", "*.example.org"]}
+            "permissions": ["net"], "net": {"allow": ["www.personal-prova.invalid", "*.example.org"]}
         })));
-        assert!(csp.contains(" https://www.allkeyshop.com https://*.example.org;"), "{csp}");
+        assert!(csp.contains(" https://www.personal-prova.invalid https://*.example.org;"), "{csp}");
         // Le connessioni dirette restano chiuse anche con il permesso di rete.
         let connect = csp.split("; ").find(|d| d.starts_with("connect-src")).unwrap();
         assert!(!connect.contains("https://"), "{connect}");
@@ -201,7 +201,7 @@ mod tests {
     fn csp_own_folder_only() {
         let csp = csp_for(&manifest(serde_json::json!({
             "id": "lista", "name": "Lista", "version": "1",
-            "permissions": ["net"], "net": {"allow": ["www.allkeyshop.com"]}
+            "permissions": ["net"], "net": {"allow": ["www.personal-prova.invalid"]}
         })));
         let base = if cfg!(target_os = "linux") { LINUX_BASE } else { ANDROID_BASE };
         let other = if cfg!(target_os = "linux") { ANDROID_BASE } else { LINUX_BASE };
@@ -215,7 +215,7 @@ mod tests {
             }
             for source in sources {
                 let ok = allowed.iter().any(|a| a == source)
-                    || ["'unsafe-inline'", "'wasm-unsafe-eval'", "data:", "blob:", "https://www.allkeyshop.com"].contains(&source);
+                    || ["'unsafe-inline'", "'wasm-unsafe-eval'", "data:", "blob:", "https://www.personal-prova.invalid"].contains(&source);
                 assert!(ok, "{name}: unexpected source {source}");
             }
         }
@@ -259,7 +259,7 @@ mod tests {
     fn csp_no_frames_everywhere() {
         let m = manifest(serde_json::json!({
             "id": "lista", "name": "Lista", "version": "1",
-            "permissions": ["net"], "net": {"allow": ["www.allkeyshop.com"]}
+            "permissions": ["net"], "net": {"allow": ["www.personal-prova.invalid"]}
         }));
         let forms = [
             folder_sources(LINUX_BASE, "lista"),

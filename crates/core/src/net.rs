@@ -138,18 +138,18 @@ mod tests {
 
     #[test]
     fn allowlist() {
-        let allow = vec!["www.allkeyshop.com".to_string(), "*.example.org".to_string()];
-        assert!(check_url("https://www.allkeyshop.com/blog/products/?search_name=x", &allow).is_ok());
+        let allow = vec!["www.personal-prova.invalid".to_string(), "*.example.org".to_string()];
+        assert!(check_url("https://www.personal-prova.invalid/cerca/?q=x", &allow).is_ok());
         assert!(check_url("https://api.example.org/v1", &allow).is_ok());
-        assert!(check_url("https://WWW.ALLKEYSHOP.COM/", &allow).is_ok());
+        assert!(check_url("https://WWW.PERSONAL-PROVA.INVALID/", &allow).is_ok());
         for bad in [
-            "http://www.allkeyshop.com/",
-            "https://allkeyshop.com/",
+            "http://www.personal-prova.invalid/",
+            "https://personal-prova.invalid/",
             "https://example.org/",
             "https://evilexample.org/",
-            "https://www.allkeyshop.com.evil.net/",
-            "https://user:pw@www.allkeyshop.com/",
-            "https://www.allkeyshop.com:8443/",
+            "https://www.personal-prova.invalid.evil.net/",
+            "https://user:pw@www.personal-prova.invalid/",
+            "https://www.personal-prova.invalid:8443/",
             "https://127.0.0.1/",
             "https://[::1]/",
             "file:///etc/passwd",
