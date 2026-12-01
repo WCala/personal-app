@@ -126,9 +126,12 @@ async fn send_following(
     net: &NetPolicy,
     pace: &Pace,
     timeout: Option<Duration>,
+    on_start: &(dyn Fn(&Url) + Sync),
 ) -> Result<(Url, reqwest::Response)> {
     for _ in 0..=MAX_REDIRECTS {
         take_turn(pace, &net.pace, &url).await?;
+        // Now the request leaves (`net.sinceLastFetch` counts from here).
+        on_start(&url);
         let mut rb = client.request(method.clone(), url.clone());
         if let Some(t) = timeout {
             rb = rb.timeout(t);
@@ -182,6 +185,17 @@ async fn read_capped(mut resp: reqwest::Response, max: usize, too_large: &str) -
 }
 
 pub async fn fetch(client: &reqwest::Client, req: NetRequest, net: &NetPolicy, pace: &Pace) -> Result<NetResponse> {
+    fetch_noting(client, req, net, pace, &|_| {}).await
+}
+
+/// `fetch`, calling `on_start` each time a request (or a redirect) really leaves.
+pub async fn fetch_noting(
+    client: &reqwest::Client,
+    req: NetRequest,
+    net: &NetPolicy,
+    pace: &Pace,
+    on_start: &(dyn Fn(&Url) + Sync),
+) -> Result<NetResponse> {
     let method = req.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
     let method = match method.as_str() {
         "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => {
@@ -190,7 +204,7 @@ pub async fn fetch(client: &reqwest::Client, req: NetRequest, net: &NetPolicy, p
         _ => return Err(Error::invalid("Metodo HTTP non ammesso")),
     };
     let url = check_url(&req.url, &net.allow)?;
-    let (url, resp) = send_following(client, method, url, &req.headers, req.body, net, pace, None).await?;
+    let (url, resp) = send_following(client, method, url, &req.headers, req.body, net, pace, None, on_start).await?;
     let status = resp.status();
     let mut headers = BTreeMap::new();
     for name in ["content-type", "etag", "last-modified", "cache-control"] {
@@ -252,8 +266,20 @@ pub fn image_from(bytes: Vec<u8>) -> Result<Image> {
 /// every hop, public addresses, pace), at most 2 MB and 15 s per request, nothing from the
 /// skill but the address; the type is read from the bytes.
 pub async fn image(client: &reqwest::Client, raw: &str, net: &NetPolicy, pace: &Pace) -> Result<Image> {
+    image_noting(client, raw, net, pace, &|_| {}).await
+}
+
+/// `image`, calling `on_start` each time a request (or a redirect) really leaves.
+pub async fn image_noting(
+    client: &reqwest::Client,
+    raw: &str,
+    net: &NetPolicy,
+    pace: &Pace,
+    on_start: &(dyn Fn(&Url) + Sync),
+) -> Result<Image> {
     let url = check_url(raw, &net.allow)?;
-    let (_, resp) = send_following(client, reqwest::Method::GET, url, &BTreeMap::new(), None, net, pace, Some(IMAGE_TIMEOUT)).await?;
+    let (_, resp) =
+        send_following(client, reqwest::Method::GET, url, &BTreeMap::new(), None, net, pace, Some(IMAGE_TIMEOUT), on_start).await?;
     if !resp.status().is_success() {
         return Err(Error::Network(format!("risposta {} invece di un'immagine", resp.status().as_u16())).coded(NetCode::Network));
     }

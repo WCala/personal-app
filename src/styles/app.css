@@ -738,7 +738,7 @@ input:disabled {
   color: #8c1d18;
 }
 
-/* Il registro degli aggiornamenti: una voce per versione, le novità scritte dalla skill sotto. */
+/* The update log: one entry per version, with the skill's own notes under it. */
 .update-log li {
   align-items: start;
   padding: 12px 16px;
@@ -762,7 +762,7 @@ input:disabled {
   padding-left: 1.25em;
 }
 
-/* Le voci delle novità sono un elenco di testo, non righe del registro (`.repos li`). */
+/* The notes are a plain text list, not rows of the log (`.repos li`). */
 .update-notes li {
   display: list-item;
   padding: 0;

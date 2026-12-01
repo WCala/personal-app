@@ -7,8 +7,8 @@
 //! - **Linux**: a file per domain, `$XDG_RUNTIME_DIR/personal-ritmo/<domain>` (or
 //!   `/run/user/<uid>/…`), with the nanoseconds of `CLOCK_BOOTTIME` of the last reserved start,
 //!   read and written under an exclusive `flock` on the file itself. Every process of the user
-//!   that keeps the same rule on the same file shares it: other instances of the app, the tests,
-//!   the developer's tools.
+//!   that keeps the same rule on the same file shares it (other instances of the app, tests,
+//!   tools). If the folder or the file cannot be used, the turns are kept in memory instead.
 //! - **Android**: in memory, in the app's process (nothing else there asks the site).
 //! - **Windows**: no pace (not tried there; a known limit).
 //!
@@ -53,13 +53,35 @@ fn next_turn(last: Option<i128>, now: i128, every: Duration, max_wait: Duration)
 /// Where the turns are kept on this device.
 pub struct Pace {
     store: Store,
+    /// The turns in memory: the store on Android, the fallback of the files on Linux.
+    memory: Memory,
 }
 
 enum Store {
     #[cfg(target_os = "linux")]
     Files(std::path::PathBuf),
-    Memory { origin: Instant, last: Mutex<BTreeMap<String, i128>> },
+    Memory,
     Off,
+}
+
+struct Memory {
+    origin: Instant,
+    last: Mutex<BTreeMap<String, i128>>,
+}
+
+impl Memory {
+    fn new() -> Self {
+        Self { origin: Instant::now(), last: Mutex::new(BTreeMap::new()) }
+    }
+
+    fn reserve(&self, domain: &str, every: Duration, max_wait: Duration) -> Result<Duration, Duration> {
+        let now = self.origin.elapsed().as_nanos() as i128;
+        let mut map = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        next_turn(map.get(domain).copied(), now, every, max_wait).map(|start| {
+            map.insert(domain.to_string(), start);
+            Duration::from_nanos((start - now) as u64)
+        })
+    }
 }
 
 impl Pace {
@@ -80,24 +102,24 @@ impl Pace {
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
-            Self { store: Store::Off }
+            Self::off()
         }
     }
 
     /// A timer in files under `dir` (one per domain).
     #[cfg(target_os = "linux")]
     pub fn files(dir: std::path::PathBuf) -> Self {
-        Self { store: Store::Files(dir) }
+        Self { store: Store::Files(dir), memory: Memory::new() }
     }
 
     /// A timer in memory.
     pub fn memory() -> Self {
-        Self { store: Store::Memory { origin: Instant::now(), last: Mutex::new(BTreeMap::new()) } }
+        Self { store: Store::Memory, memory: Memory::new() }
     }
 
     /// No pace at all.
     pub fn off() -> Self {
-        Self { store: Store::Off }
+        Self { store: Store::Off, memory: Memory::new() }
     }
 
     /// Reserves the next turn for `domain`, `every` apart from the previous one: `Ok(wait)`
@@ -106,16 +128,17 @@ impl Pace {
     pub fn reserve(&self, domain: &str, every: Duration, max_wait: Duration) -> io::Result<Result<Duration, Duration>> {
         match &self.store {
             Store::Off => Ok(Ok(Duration::ZERO)),
-            Store::Memory { origin, last } => {
-                let now = origin.elapsed().as_nanos() as i128;
-                let mut map = last.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(next_turn(map.get(domain).copied(), now, every, max_wait).map(|start| {
-                    map.insert(domain.to_string(), start);
-                    Duration::from_nanos((start - now) as u64)
-                }))
-            }
+            Store::Memory => Ok(self.memory.reserve(domain, every, max_wait)),
+            // A folder or file that cannot be used (no runtime directory, no permission): the
+            // requests still go, paced in memory, instead of failing.
             #[cfg(target_os = "linux")]
-            Store::Files(dir) => files::reserve(dir, domain, every, max_wait),
+            Store::Files(dir) => match files::reserve(dir, domain, every, max_wait) {
+                Ok(turn) => Ok(turn),
+                Err(e) => {
+                    eprintln!("[pace] {domain}: timer file unusable ({e}), turns kept in memory");
+                    Ok(self.memory.reserve(domain, every, max_wait))
+                }
+            },
         }
     }
 }
@@ -130,7 +153,7 @@ mod files {
     use std::time::Duration;
 
     /// Nanoseconds of `CLOCK_BOOTTIME`: monotonic, the same for every process, counting the
-    /// time spent suspended (the clock of the guard of Claude Code).
+    /// time spent suspended.
     pub fn boottime_ns() -> i128 {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: `ts` is a valid, writable timespec; CLOCK_BOOTTIME exists on every Linux the
@@ -241,8 +264,8 @@ mod tests {
             std::fs::read_to_string(dir.join("personal-prova.invalid")).unwrap()
         }
 
-        // The file holds the nanoseconds of CLOCK_BOOTTIME of the reserved start, as the guard
-        // of Claude Code writes them, and the next turn is exactly `every` later.
+        // The file holds the nanoseconds of CLOCK_BOOTTIME of the reserved start, and the next
+        // turn is exactly `every` later.
         #[test]
         fn file_turns() {
             let dir = tempfile::tempdir().unwrap();
@@ -282,6 +305,18 @@ mod tests {
             std::fs::write(sub.join("personal-prova.invalid"), "rotto\u{0}\u{ff}").unwrap();
             let wait = Pace::files(sub).reserve("personal-prova.invalid", 5 * S, MAX_WAIT).unwrap().unwrap();
             assert!(wait > Duration::from_millis(4_900) && wait <= 5 * S, "{wait:?}");
+        }
+
+        // A folder that cannot be made (no runtime directory): the turns are kept in memory,
+        // and the requests still go, still paced.
+        #[test]
+        fn file_folder_unusable() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("non-una-cartella"), "").unwrap();
+            let pace = Pace::files(dir.path().join("non-una-cartella").join("personal-ritmo"));
+            assert_eq!(pace.reserve("personal-prova.invalid", 5 * S, MAX_WAIT).unwrap(), Ok(Duration::ZERO));
+            let second = pace.reserve("personal-prova.invalid", 5 * S, MAX_WAIT).unwrap().unwrap();
+            assert!(second > Duration::from_millis(4_900), "{second:?}");
         }
 
         // Two threads at once never get the same turn (the lock on the file).

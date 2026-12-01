@@ -56,6 +56,14 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_v4(v4);
     }
+    if s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+        // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765).
+        return is_public_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1 {
+        // Local-use NAT64 64:ff9b:1::/48 (RFC 8215): it leads to the local network's IPv4.
+        return false;
+    }
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
         // NAT64 well-known prefix 64:ff9b::/96.
         return is_public_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
@@ -149,6 +157,8 @@ mod tests {
             "fe80::1", "fec0::1", "ff02::1", "2001:db8::1", "2001::1", "::ffff:127.0.0.1",
             "::ffff:192.168.0.1", "::ffff:10.0.0.1", "::127.0.0.1", "64:ff9b::7f00:1",
             "64:ff9b::a00:1", "2002:7f00:1::1", "2002:c0a8:101::1", "100::1",
+            // Local-use NAT64 (RFC 8215) and IPv4-translated addresses (RFC 2765).
+            "64:ff9b:1::a00:1", "64:ff9b:1:abcd::1", "::ffff:0:a00:1", "::ffff:0:7f00:1",
         ] {
             assert!(!is_public(ip(s)), "{s} non è pubblico");
         }
@@ -162,7 +172,7 @@ mod tests {
             "172.15.255.255", "172.32.0.1", "192.167.255.255", "192.169.0.1", "100.63.255.255",
             "100.128.0.1", "169.253.0.1", "198.17.255.255", "198.20.0.1", "223.255.255.254",
             "2606:4700:4700::1111", "2a00:1450:4001::200e", "::ffff:8.8.8.8", "64:ff9b::808:808",
-            "2002:808:808::1",
+            "2002:808:808::1", "::ffff:0:808:808",
         ] {
             assert!(is_public(ip(s)), "{s} è pubblico");
         }

@@ -31,8 +31,8 @@ blake2 = { version = "=0.10.6", default-features = false }
 if-addrs = "0.13"
 # La stessa versione già nell'albero (da reqwest): SO_REUSEADDR e SO_BROADCAST prima del bind.
 socket2 = "=0.6.5"
-# La stessa versione già nell'albero: CLOCK_BOOTTIME per il timer del ritmo (`pace.rs`), lo
-# stesso orologio della guardia di Claude Code (approvato dall'utente il 30/11/2026).
+# The version already in the tree: CLOCK_BOOTTIME and getuid for the timer of the pace
+# (`pace.rs`), a clock shared by every process of the user.
 libc = "=0.2.191"
 
 [dev-dependencies]

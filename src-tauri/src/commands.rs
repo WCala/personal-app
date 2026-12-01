@@ -434,11 +434,12 @@ async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView,
     let to = skill.entry.manifest.version.clone();
     let fingerprint = skill.entry.files.iter().find(|f| f.path == "manifest.json").map(|f| f.sha256.clone()).unwrap_or_default();
     // The skill's own words on what changed, kept with the entry (the file may change later).
-    let changes = state.installer.text_file(id, CHANGES_FILE, 256 * 1024)?.map(|t| changes_between(&t, &from, &to)).unwrap_or_default();
-    log_update(
-        &state.store,
-        &LoggedUpdate { skill: id.clone(), da: from, a: to, data: wall_ms(), repository: registry.source().label(), impronta: fingerprint, novita: changes },
-    )?;
+    // The update is already in place: a log that cannot be written does not make it fail.
+    let changes = state.installer.text_file(id, CHANGES_FILE, 256 * 1024).ok().flatten().map(|t| changes_between(&t, &from, &to)).unwrap_or_default();
+    let entry = LoggedUpdate { skill: id.clone(), da: from, a: to, data: wall_ms(), repository: registry.source().label(), impronta: fingerprint, novita: changes };
+    if let Err(e) = log_update(&state.store, &entry) {
+        eprintln!("[update] {id}: log not written: {e}");
+    }
     Ok(true)
 }
 
@@ -868,17 +869,17 @@ pub async fn skill_call(
         "net.fetch" => {
             let req: NetRequest = serde_json::from_value(params)?;
             // The start of the request, for `net.sinceLastFetch`; only to an allowed host.
-            let url = allowed_url(&manifest, &req.url)?;
-            state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
-            Ok(json!(personal_core::net::fetch(&state.net, req, &manifest.net, &state.pace).await?))
+            allowed_url(&manifest, &req.url)?;
+            let started = |url: &tauri::Url| state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
+            Ok(json!(personal_core::net::fetch_noting(&state.net, req, &manifest.net, &state.pace, &started).await?))
         }
         // An image as a `data:` address: the checks of `net.fetch`, 2 MB, 15 s, the type read
         // from the bytes (`personal_core::net::image`).
         "net.image" => {
             let p: OpenParams = serde_json::from_value(params)?;
-            let url = allowed_url(&manifest, &p.url)?;
-            state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
-            Ok(json!(personal_core::net::image(&state.net, &p.url, &manifest.net, &state.pace).await?))
+            allowed_url(&manifest, &p.url)?;
+            let started = |url: &tauri::Url| state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
+            Ok(json!(personal_core::net::image_noting(&state.net, &p.url, &manifest.net, &state.pace, &started).await?))
         }
         // Milliseconds since this skill last started a request to that host on this device
         // (`fetch_clock.rs`): the same permission and hosts as `net.fetch`.
@@ -891,7 +892,8 @@ pub async fn skill_call(
         "app.openExternal" => {
             use tauri_plugin_opener::OpenerExt;
             let p: OpenParams = serde_json::from_value(params)?;
-            let url = allowed_url(&manifest, &p.url)?;
+            // The codes are a contract of `net.*` only: here the refusal stays as it was.
+            let url = allowed_url(&manifest, &p.url).map_err(Error::without_code)?;
             state.opens.check(&skill_id, std::time::Instant::now())?;
             app.opener()
                 .open_url(url.as_str(), None::<&str>)

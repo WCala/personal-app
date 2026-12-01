@@ -66,6 +66,14 @@ impl Error {
         }
     }
 
+    /// The same error without its code (for callers outside `net.*`).
+    pub fn without_code(self) -> Self {
+        match self {
+            Error::Coded { inner, .. } => *inner,
+            other => other,
+        }
+    }
+
     /// The code, if the error has one.
     pub fn code(&self) -> Option<NetCode> {
         match self {
