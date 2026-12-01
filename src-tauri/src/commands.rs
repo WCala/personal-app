@@ -726,6 +726,26 @@ fn allowed_url(manifest: &Manifest, raw: &str) -> Result<tauri::Url> {
     personal_core::net::check_url(raw, &manifest.net.allow)
 }
 
+/// The skill's network rules, with each paced domain at the strictest seconds declared for it
+/// by the skills installed here (`pace::strictest`): two skills on the same site keep the
+/// stricter rule. A manifest that cannot be read is left out.
+fn paced_net(state: &AppState, manifest: &Manifest) -> personal_core::manifest::NetPolicy {
+    let mut net = manifest.net.clone();
+    if net.pace.is_empty() {
+        return net;
+    }
+    let others: Vec<Manifest> = state
+        .store
+        .list(NS_LOCAL, "installed", None, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.id != manifest.id)
+        .filter_map(|d| state.installer.manifest(&d.id).ok())
+        .collect();
+    net.pace = personal_core::pace::strictest(&manifest.net.pace, others.iter().map(|m| &m.net.pace));
+    net
+}
+
 #[derive(Deserialize)]
 struct SettingParams {
     id: String,
@@ -870,17 +890,19 @@ pub async fn skill_call(
             Ok(json!(state.store.list(&ns, &p.collection, p.prefix.as_deref(), p.limit)?))
         }
         "net.fetch" => {
+            let net = paced_net(&state, &manifest);
             let req: NetRequest = serde_json::from_value(params)?;
             // The start of the request, for `net.sinceLastFetch`; only to an allowed host.
             allowed_url(&manifest, &req.url)?;
-            Ok(json!(personal_core::net::fetch_noting(&state.net, req, &manifest.net, &state.pace, &started).await?))
+            Ok(json!(personal_core::net::fetch_noting(&state.net, req, &net, &state.pace, &started).await?))
         }
         // An image as a `data:` address: the checks of `net.fetch`, 2 MB, 15 s, the type read
         // from the bytes (`personal_core::net::image`).
         "net.image" => {
+            let net = paced_net(&state, &manifest);
             let p: OpenParams = serde_json::from_value(params)?;
             allowed_url(&manifest, &p.url)?;
-            Ok(json!(personal_core::net::image_noting(&state.net, &p.url, &manifest.net, &state.pace, &started).await?))
+            Ok(json!(personal_core::net::image_noting(&state.net, &p.url, &net, &state.pace, &started).await?))
         }
         // Milliseconds since this skill last started a request to that host on this device
         // (`fetch_clock.rs`): the same permission and hosts as `net.fetch`.

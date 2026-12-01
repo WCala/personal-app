@@ -136,7 +136,7 @@ impl AppState {
             _lock: lock,
             store: Arc::new(store),
             installer: Installer::new(data_dir.join("skills"))?,
-            net: personal_core::net::skill_client(personal_core::public_ip::PublicOnly::system())?,
+            net: personal_core::net::skill_client(skills_resolver())?,
             session: Session::default(),
             open_skill: OpenSkill::default(),
             opens: OpenLimiter::default(),
@@ -343,4 +343,17 @@ mod tests {
         let many: Vec<String> = (0..30).map(|i| format!("u/r{i}")).collect();
         assert_eq!(registries_from(Some(&json!({ "registries": many }))).len(), 20);
     }
+}
+
+/// The resolver of the skills' requests. In development builds only, `PERSONAL_E2E_RETE=nessuna`
+/// gives the tests one that answers no name: nothing a skill asks can leave the machine. The
+/// program that is distributed does not contain it (`app:rilascio` checks the name).
+fn skills_resolver() -> personal_core::public_ip::PublicOnly {
+    #[cfg(debug_assertions)]
+    if std::env::var("PERSONAL_E2E_RETE").as_deref() == Ok("nessuna") {
+        return personal_core::public_ip::PublicOnly::with_lookup(|host: String| async move {
+            Err(std::io::Error::other(format!("prova: nessuna rete per {host}")))
+        });
+    }
+    personal_core::public_ip::PublicOnly::system()
 }

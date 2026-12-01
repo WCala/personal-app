@@ -35,6 +35,20 @@ pub fn domain_for<'a>(host: &str, pace: &'a BTreeMap<String, u64>) -> Option<(&'
         .map(|(d, s)| (d.as_str(), *s))
 }
 
+/// The pace a skill keeps: its own domains, each with the strictest seconds declared for that
+/// domain by the installed skills (`others`). Domains it does not declare are not added.
+pub fn strictest<'a>(own: &BTreeMap<String, u64>, others: impl Iterator<Item = &'a BTreeMap<String, u64>>) -> BTreeMap<String, u64> {
+    let mut out = own.clone();
+    for pace in others {
+        for (domain, seconds) in pace {
+            if let Some(mine) = out.get_mut(domain) {
+                *mine = (*mine).max(*seconds);
+            }
+        }
+    }
+    out
+}
+
 /// The start of the next turn, in nanoseconds of the timer's clock, or how long until a turn
 /// would be free when that is over `max_wait`.
 fn next_turn(last: Option<i128>, now: i128, every: Duration, max_wait: Duration) -> Result<i128, Duration> {
@@ -211,6 +225,16 @@ mod tests {
         assert_eq!(domain_for("altro-personal-prova.invalid", &pace), None);
         assert_eq!(domain_for("personal-prova.invalid.esempio.org", &pace), None);
         assert_eq!(domain_for("esempio.org", &pace), None);
+    }
+
+    // Two skills on the same domain: each uses the strictest seconds declared by the
+    // installed skills for that domain; its other domains stay as it declared them.
+    #[test]
+    fn strictest_of_installed() {
+        let mine = pace_of(&[("personal-prova.invalid", 5), ("esempio.invalid", 2)]);
+        let others = [pace_of(&[("personal-prova.invalid", 9)]), pace_of(&[("personal-prova.invalid", 3), ("altro.invalid", 60)])];
+        assert_eq!(strictest(&mine, others.iter()), pace_of(&[("personal-prova.invalid", 9), ("esempio.invalid", 2)]));
+        assert_eq!(strictest(&mine, std::iter::empty()), mine);
     }
 
     #[test]

@@ -70,6 +70,9 @@ pub fn skill_client(resolver: PublicOnly) -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(25))
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("Personal/", env!("CARGO_PKG_VERSION")))
+        // No system proxy: through a proxy the site's address would be resolved by the proxy,
+        // out of reach of the public-address check of the resolver.
+        .no_proxy()
         .dns_resolver(Arc::new(resolver))
         .build()?)
 }
@@ -81,6 +84,21 @@ pub fn next_hop(from: &Url, location: Option<&str>, allow: &[String]) -> Result<
     };
     let next = from.join(loc).map_err(|_| Error::Network("reindirizzamento non valido".into()).coded(NetCode::Network))?;
     check_url(next.as_str(), allow)
+}
+
+/// The skill's headers for the next hop of a redirect. To another host only `accept` and
+/// `accept-language` go on: a token or a key for one host never reaches another. When the body
+/// is dropped (a 303, or a POST turned into GET) the headers that describe it go too.
+pub fn hop_headers(headers: &BTreeMap<String, String>, from: &Url, to: &Url, body_dropped: bool) -> BTreeMap<String, String> {
+    let same_host = from.host_str().map(str::to_ascii_lowercase) == to.host_str().map(str::to_ascii_lowercase);
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            let name = k.to_ascii_lowercase();
+            (same_host || matches!(name.as_str(), "accept" | "accept-language")) && !(body_dropped && name.starts_with("content-"))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// A failed request: a non-public address is `address`, anything else `network`.
@@ -128,6 +146,7 @@ async fn send_following(
     timeout: Option<Duration>,
     on_start: &(dyn Fn(&Url) + Sync),
 ) -> Result<(Url, reqwest::Response)> {
+    let mut headers = headers.clone();
     for _ in 0..=MAX_REDIRECTS {
         take_turn(pace, &net.pace, &url).await?;
         // Now the request leaves (`net.sinceLastFetch` counts from here).
@@ -136,7 +155,7 @@ async fn send_following(
         if let Some(t) = timeout {
             rb = rb.timeout(t);
         }
-        for (k, v) in headers {
+        for (k, v) in &headers {
             let name = k.to_ascii_lowercase();
             // Intestazioni che la skill non può impostare da sé.
             if matches!(name.as_str(), "host" | "cookie" | "content-length" | "connection")
@@ -156,11 +175,14 @@ async fn send_following(
         if status.is_redirection() {
             // Anche la destinazione deve rispettare le stesse regole.
             let loc = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok());
-            url = next_hop(&url, loc, &net.allow)?;
-            if status.as_u16() == 303 || (matches!(status.as_u16(), 301 | 302) && method == reqwest::Method::POST) {
+            let next = next_hop(&url, loc, &net.allow)?;
+            let body_dropped = status.as_u16() == 303 || (matches!(status.as_u16(), 301 | 302) && method == reqwest::Method::POST);
+            if body_dropped {
                 method = reqwest::Method::GET;
                 body = None;
             }
+            headers = hop_headers(&headers, &url, &next, body_dropped);
+            url = next;
             continue;
         }
         return Ok((url, resp));
@@ -483,6 +505,42 @@ mod tests {
             pace.reserve("personal-prova.invalid", Duration::from_secs(5), crate::pace::MAX_WAIT).unwrap().unwrap();
         }
         assert_eq!(code(image(&c, "https://www.personal-prova.invalid/a.png", &paced(5), &pace).await), Some(NetCode::Rate));
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    // A redirect to another host does not carry the skill's headers: a token for one host
+    // never reaches another (`Authorization`, an API key…). Only `accept` and
+    // `accept-language` go on.
+    #[test]
+    fn redirect_headers_other_host() {
+        let from = Url::parse("https://api.personal-prova.invalid/a").unwrap();
+        let to = Url::parse("https://files.personal-prova.invalid/b").unwrap();
+        let sent = headers(&[("Authorization", "Bearer x"), ("X-Api-Key", "k"), ("Accept", "image/*"), ("accept-language", "it"), ("Content-Type", "text/plain")]);
+        assert_eq!(hop_headers(&sent, &from, &to, false), headers(&[("Accept", "image/*"), ("accept-language", "it")]));
+    }
+
+    // On the same host the headers stay; when the body is dropped (a 303, or a POST turned
+    // into GET) the ones that describe it go.
+    #[test]
+    fn redirect_headers_same_host() {
+        let from = Url::parse("https://api.personal-prova.invalid/a").unwrap();
+        let to = Url::parse("https://API.personal-prova.invalid/b").unwrap();
+        let sent = headers(&[("Authorization", "Bearer x"), ("Content-Type", "application/json"), ("content-language", "it")]);
+        assert_eq!(hop_headers(&sent, &from, &to, false), sent);
+        assert_eq!(hop_headers(&sent, &from, &to, true), headers(&[("Authorization", "Bearer x")]));
+    }
+
+    // The client of the skills ignores the system proxy: through a proxy the address of the
+    // site would be resolved by the proxy, out of reach of the public-address check.
+    #[tokio::test]
+    async fn no_system_proxy() {
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
+        let err = fetch(&fake_client(&[("casa.personal-prova.invalid", "192.168.1.20")]), get("https://casa.personal-prova.invalid/"), &NetPolicy { allow: allow(), ..Default::default() }, &Pace::off()).await.unwrap_err();
+        std::env::remove_var("HTTPS_PROXY");
+        assert_eq!(err.code(), Some(NetCode::Address), "{err}");
     }
 
     // A failed lookup is a network error, not an address one.
