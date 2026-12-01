@@ -24,7 +24,7 @@ export type Manifest = {
   entry: string;
   icon?: string | null;
   permissions: string[];
-  net?: { allow: string[] };
+  net?: { allow: string[]; pace?: Record<string, number> };
   platforms: string[];
   requires?: string[];
   provides?: { id: string; description: string }[];

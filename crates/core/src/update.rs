@@ -1,8 +1,8 @@
 //! Whether a newer version of an installed skill may be installed by itself, or the user
 //! must be asked. By itself only when nothing about what the skill may do changes: same id,
-//! same repository, the same permissions, `net.allow` the same or narrower, nothing new in
-//! `requires` and `provides`. In doubt (a version that cannot be read, an unknown origin)
-//! the user is asked.
+//! same repository, the same permissions, `net.allow` the same or narrower, `net.pace` the same
+//! or stricter, nothing new in `requires` and `provides`. In doubt (a version that cannot be
+//! read, an unknown origin) the user is asked.
 use crate::error::Result;
 use crate::manifest::Manifest;
 use crate::store::{Store, NS_LOCAL};
@@ -39,6 +39,8 @@ pub fn same_or_fewer_permissions(old: &Manifest, new: &Manifest) -> bool {
     let set = |v: &[String]| v.iter().map(|s| s.to_ascii_lowercase()).collect::<BTreeSet<_>>();
     set(&old.permissions) == set(&new.permissions)
         && set(&new.net.allow).is_subset(&set(&old.net.allow))
+        // The pace the same or stricter: every paced domain kept, with as many seconds or more.
+        && old.net.pace.iter().all(|(domain, seconds)| new.net.pace.get(domain).is_some_and(|s| s >= seconds))
         && set(&new.requires).is_subset(&set(&old.requires))
         && new.provides.iter().all(|p| old.provides.iter().any(|o| o.id == p.id))
         && new.kind == old.kind
@@ -281,6 +283,31 @@ mod tests {
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &narrower, REPO), UpdatePlan::Auto);
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &wider, REPO), UpdatePlan::Ask);
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &changed, REPO), UpdatePlan::Ask);
+    }
+
+    // `net.pace` the same or stricter (the same domains or more, the same seconds or more):
+    // by itself. A domain removed or fewer seconds loosen the pace: ask.
+    #[test]
+    fn net_pace() {
+        let paced = |pace: &[(&str, u64)]| {
+            let pace: std::collections::BTreeMap<String, u64> = pace.iter().map(|(d, s)| (d.to_string(), *s)).collect();
+            with("1.1.5", move |m| m.net.pace = pace)
+        };
+        let old = paced(&[("example.com", 5)]);
+        let old = Manifest { version: "1.1.4".into(), ..old };
+        for (candidate, expected) in [
+            (paced(&[("example.com", 5)]), UpdatePlan::Auto),
+            (paced(&[("example.com", 6)]), UpdatePlan::Auto),
+            (paced(&[("example.com", 5), ("example.org", 2)]), UpdatePlan::Auto),
+            (paced(&[("example.com", 4)]), UpdatePlan::Ask),
+            (paced(&[]), UpdatePlan::Ask),
+            (paced(&[("example.org", 5)]), UpdatePlan::Ask),
+            (paced(&[("www.example.com", 5)]), UpdatePlan::Ask),
+        ] {
+            assert_eq!(plan(&old, Some(REPO), &candidate, REPO), expected, "{:?}", candidate.net.pace);
+        }
+        // Without a pace before, any pace is stricter.
+        assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &paced(&[("example.com", 1)]), REPO), UpdatePlan::Auto);
     }
 
     // Something new in requires or provides, or another kind of package: ask.

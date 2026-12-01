@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { renderReadme } from "../lib/markdown";
 import { useBack } from "../lib/useBack";
-import { describePermissions, describePlatforms, formatSize } from "../lib/permissions";
+import { describeChanges, describePermissions, describePlatforms, formatSize } from "../lib/permissions";
 import type { Elsewhere } from "../lib/sync";
 import { DEFAULT_REGISTRY, type Backend, type Catalog, type CatalogSkill, type Installed } from "../lib/types";
 import Confirm from "./Confirm";
@@ -334,6 +334,8 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
   // Una skill con lo stesso id ma di un altro repository non è un aggiornamento di quella installata.
   const ready = current?.present && current.version === skill.version && !skill.originChanged;
   const isUpdate = !!current?.present && current.version !== skill.version && !skill.originChanged;
+  // What the new version may do that the installed one could not (a looser pace too).
+  const changes = isUpdate && current ? describeChanges(current.manifest, skill) : [];
 
   const install = async (withoutAsking = false) => {
     setAsking(false);
@@ -449,6 +451,17 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
           onConfirm={() => install()}
           onCancel={() => setAsking(false)}
         >
+          {changes.length > 0 && (
+            <>
+              <p>Rispetto alla versione installata, la {skill.version} chiede anche di:</p>
+              <ul className="asks">
+                {changes.map((c) => (
+                  <li key={c}>{c}</li>
+                ))}
+              </ul>
+              <p>In tutto:</p>
+            </>
+          )}
           {asks.length > 0 && (
             <>
               <ul className="asks">

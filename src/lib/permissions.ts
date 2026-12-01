@@ -20,6 +20,29 @@ export function describePermissions(m: Manifest): string[] {
 }
 
 /**
+ * What an update would let the skill do that the installed version could not, in plain words
+ * (the same rules as `same_or_fewer_permissions` in `crates/core/src/update.rs`): new sites,
+ * new permissions, a pace (`net.pace`) that is looser. Empty when nothing widens.
+ */
+export function describeChanges(installed: Manifest, next: Manifest): string[] {
+  const out: string[] = [];
+  const oldHosts = new Set((installed.permissions.includes("net") ? installed.net?.allow ?? [] : []).map((h) => h.toLowerCase()));
+  const added = next.permissions.includes("net") ? (next.net?.allow ?? []).filter((h) => !oldHosts.has(h.toLowerCase())) : [];
+  if (added.length) out.push(`Collegarsi anche a ${added.join(", ")}`);
+  const seconds = (n: number) => `${n} ${n === 1 ? "secondo" : "secondi"}`;
+  const newPace = next.net?.pace ?? {};
+  for (const [domain, before] of Object.entries(installed.net?.pace ?? {})) {
+    const after = newPace[domain];
+    if (after === undefined) out.push(`Chiedere a ${domain} senza più aspettare ${seconds(before)} tra una richiesta e l'altra`);
+    else if (after < before) out.push(`Chiedere a ${domain} ogni ${seconds(after)} invece di ${before}`);
+  }
+  if (next.permissions.includes("notifications") && !installed.permissions.includes("notifications")) {
+    out.push("Leggere le notifiche delle app che sceglierai");
+  }
+  return out;
+}
+
+/**
  * L'indirizzo, se la skill può raggiungerlo: anticipa i controlli di `net::check_url` nel
  * backend (https, nessuna credenziale o porta, host tra quelli del manifest). Serve
  * all'interfaccia per non mostrare richieste destinate a essere rifiutate: a decidere resta
