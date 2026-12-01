@@ -4,7 +4,7 @@
 // sull'interfaccia; i controlli veri (impronte dei file, permessi, isolamento) stanno nel
 // backend Rust.
 
-import { SKILL_SETTINGS_COLLECTION, type AppInfo, type Backend, type Catalog, type CatalogSkill, type Installed, type SourceRef, type StoreChange } from "./types";
+import { SKILL_SETTINGS_COLLECTION, type AppInfo, type Backend, type Catalog, type CatalogSkill, type Installed, type LoggedUpdate, type SourceRef, type StoreChange } from "./types";
 import { countryInUse, isCountryCode } from "./countries";
 import { allowedUrl } from "./permissions";
 
@@ -152,6 +152,13 @@ export const backend: Backend = {
   async skillsUpdate() {
     return [];
   },
+  // The preview never updates by itself: the log shows what an earlier page wrote in
+  // localStorage (`gp:local/aggiornamenti/<skill>:…`), as the backend keeps it.
+  async skillUpdateLog(id) {
+    return list("local", "aggiornamenti", `${id}:`)
+      .map((d) => d.data as LoggedUpdate)
+      .sort((a, b) => b.data - a.data);
+  },
   async skillUpdateNotice() {
     return null;
   },
@@ -212,6 +219,29 @@ export const backend: Backend = {
         return remove(ns, p.collection, p.id!);
       case "storage.list":
         return list(ns, p.collection, p.prefix).slice(0, p.limit ?? 5000);
+      case "net.image": {
+        const url = allowedUrl(installed.manifest, String((params as { url?: unknown }).url));
+        if (!url) throw Object.assign(new Error("Permesso mancante: l'indirizzo non è tra quelli che la skill può raggiungere"), { code: "permission" });
+        lastFetch.set(`${skillId}|${url.host}`, performance.now());
+        const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+        // The same rule as the backend (`net.rs`, `image_type`): the type from the first bytes.
+        const starts = (...b: number[]) => b.every((v, i) => bytes[i] === v);
+        const text = (from: number, to: number) => String.fromCharCode(...bytes.slice(from, to));
+        const type = starts(0xff, 0xd8, 0xff)
+          ? "image/jpeg"
+          : starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+            ? "image/png"
+            : text(0, 6) === "GIF87a" || text(0, 6) === "GIF89a"
+              ? "image/gif"
+              : text(0, 4) === "RIFF" && text(8, 12) === "WEBP"
+                ? "image/webp"
+                : null;
+        if (bytes.length > 2 * 1024 * 1024) throw Object.assign(new Error("Errore di rete: immagine troppo grande (max 2 MB)"), { code: "too_large" });
+        if (!type) throw Object.assign(new Error("Errore di rete: la risposta non è un'immagine JPEG, PNG, GIF o WebP"), { code: "not_image" });
+        let binary = "";
+        bytes.forEach((b) => (binary += String.fromCharCode(b)));
+        return { dataUrl: `data:${type};base64,${btoa(binary)}`, type, bytes: bytes.length };
+      }
       case "net.sinceLastFetch":
       case "net.fetch":
       case "app.openExternal": {

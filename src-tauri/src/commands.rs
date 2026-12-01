@@ -420,6 +420,7 @@ async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView,
         return Ok(false);
     }
     let registry = &view.repos[skill.source];
+    let from = state.installer.manifest(id)?.version;
     let icon = icon_alongside(registry, &skill.entry);
     let prepared = state.installer.prepare(registry, &skill.entry, |_, _| {}).await?;
     let icon = icon.await.unwrap_or(None);
@@ -428,7 +429,25 @@ async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView,
         Some(result) => result?,
     }
     record_install(app, state, view, skill, icon, true)?;
+    // What changed by itself, and from where (`update.rs`, `local/aggiornamenti`).
+    use personal_core::update::{changes_between, log_update, LoggedUpdate, CHANGES_FILE};
+    let to = skill.entry.manifest.version.clone();
+    let fingerprint = skill.entry.files.iter().find(|f| f.path == "manifest.json").map(|f| f.sha256.clone()).unwrap_or_default();
+    // The skill's own words on what changed, kept with the entry (the file may change later).
+    let changes = state.installer.text_file(id, CHANGES_FILE, 256 * 1024)?.map(|t| changes_between(&t, &from, &to)).unwrap_or_default();
+    log_update(
+        &state.store,
+        &LoggedUpdate { skill: id.clone(), da: from, a: to, data: wall_ms(), repository: registry.source().label(), impronta: fingerprint, novita: changes },
+    )?;
     Ok(true)
+}
+
+/// The automatic updates of a skill on this device, newest first (`update.rs`): for its
+/// settings page.
+#[tauri::command]
+pub fn skill_update_log(state: State<'_, AppState>, token: String, id: String) -> Result<Value> {
+    state.session.check(&token)?;
+    Ok(json!(personal_core::update::update_log(&state.store, &id)?))
 }
 
 /// The version a skill was updated to by itself, once: the first opening after the update

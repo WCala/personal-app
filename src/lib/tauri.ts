@@ -58,6 +58,7 @@ export const backend: Backend = {
   uninstall: (id, deleteData) => call("skill_uninstall", { id, deleteData }),
   skillsUpdate: (refresh) => call("skills_update", { refresh }),
   skillUpdateNotice: (id) => call("skill_update_notice", { id }),
+  skillUpdateLog: (id) => call("skill_update_log", { id }),
   // Lo scarto dal tempo universale, in minuti a est: il backend non conosce il fuso del dispositivo.
   exportSkill: (id) => call("skill_export", { id, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   importSkill: (id, mode, originTicket) => call("skill_import", { id, mode, originTicket: originTicket ?? null }),

@@ -738,6 +738,34 @@ input:disabled {
   color: #8c1d18;
 }
 
+/* Il registro degli aggiornamenti: una voce per versione, le novità scritte dalla skill sotto. */
+.update-log li {
+  align-items: start;
+  padding: 12px 16px;
+}
+
+.update-notes {
+  margin-top: 8px;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.update-notes h2,
+.update-notes h3 {
+  margin: 10px 0 2px;
+  font-size: 15px;
+}
+
+.update-notes ul,
+.update-notes ol {
+  margin: 4px 0;
+  padding-left: 1.25em;
+}
+
+.update-notes p {
+  margin: 4px 0;
+}
+
 /* ---------- Scheda di una skill ---------- */
 
 .detail-head {

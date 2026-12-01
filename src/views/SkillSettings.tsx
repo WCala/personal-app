@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Icon from "../components/Icon";
 import SkillIcon from "../components/SkillIcon";
-import { SKILL_SETTINGS_COLLECTION, type Backend, type Installed, type SettingSpec, type SettingValues } from "../lib/types";
+import { renderNotes } from "../lib/markdown";
+import { SKILL_SETTINGS_COLLECTION, type Backend, type Installed, type LoggedUpdate, type SettingSpec, type SettingValues } from "../lib/types";
 
 type Props = { skill: Installed; backend: Backend; onBack: () => void };
 
@@ -53,6 +54,54 @@ function Draft({ id, value, revision, numeric, describedBy, invalid, onSave }: D
       onBlur={commit}
       onKeyDown={(e) => e.key === "Enter" && commit()}
     />
+  );
+}
+
+const when = (ms: number) => {
+  const d = new Date(ms);
+  const day = d.toLocaleDateString("it-IT", { day: "numeric", month: "long", year: "numeric" });
+  const time = d.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" });
+  return `${day}, ${time}`;
+};
+
+/**
+ * The versions the app installed by itself on this device, newest first, with what changed
+ * as the skill tells it (its `NOVITA.md`, without images or links: `renderNotes`).
+ */
+function UpdateLog({ skillId, backend }: { skillId: string; backend: Backend }) {
+  const [log, setLog] = useState<LoggedUpdate[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    backend
+      .skillUpdateLog(skillId)
+      .then((entries) => alive && setLog(entries))
+      .catch(() => alive && setLog([]));
+    return () => {
+      alive = false;
+    };
+  }, [backend, skillId]);
+  if (log === null) return null;
+  return (
+    <section className="field setting" aria-labelledby="aggiornamenti">
+      <h2 id="aggiornamenti">Aggiornamenti</h2>
+      {log.length === 0 ? (
+        <p className="help">Nessun aggiornamento automatico su questo dispositivo.</p>
+      ) : (
+        <ul className="repos update-log" aria-labelledby="aggiornamenti">
+          {log.map((u) => (
+            <li key={`${u.data}:${u.a}`}>
+              <div>
+                <strong>
+                  Dalla {u.da} alla {u.a}
+                </strong>
+                <small>{when(u.data)}</small>
+                {u.novita && <div className="update-notes" dangerouslySetInnerHTML={{ __html: renderNotes(u.novita) }} />}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -280,6 +329,8 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
             )}
           </div>
         ))}
+
+      <UpdateLog skillId={skill.id} backend={backend} />
     </section>
   );
 }

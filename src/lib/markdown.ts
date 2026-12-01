@@ -51,6 +51,22 @@ export function renderReadme(markdown: string, baseUrl: string | null): string {
  * each box gets its own name. Runs after DOMPurify: the class and attributes are the app's,
  * the author's ones have already been removed.
  */
+/**
+ * What changed in a skill (its `NOVITA.md`): text written by others, shown in the app's own
+ * Settings. Nothing in it may load or open anything: no images, no links (their text stays),
+ * no media, no forms.
+ */
+export const NOTES_FORBIDDEN_TAGS = ["style", "form", "input", "button", "iframe", "video", "audio", "img", "picture", "source", "a", "svg", "math", "object", "embed"];
+
+export function renderNotes(markdown: string): string {
+  const html = marked.parse(markdown, { async: false, gfm: true }) as string;
+  return DOMPurify.sanitize(html, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: NOTES_FORBIDDEN_TAGS,
+    FORBID_ATTR: ["style", "class", "id", "src", "srcset", "href"],
+  });
+}
+
 export function wrapTables(doc: Document): void {
   const tables = doc.querySelectorAll("table");
   tables.forEach((table, i) => {

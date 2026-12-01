@@ -153,6 +153,7 @@ pub fn run() {
             commands::skill_install,
             commands::skills_update,
             commands::skill_update_notice,
+            commands::skill_update_log,
             commands::skill_uninstall,
             commands::skill_export,
             commands::skill_import,
