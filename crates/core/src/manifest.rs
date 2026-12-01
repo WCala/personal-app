@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::settings::{self, Setting};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Permessi che una skill può chiedere. L'archivio privato della skill non ne richiede.
 pub const KNOWN_PERMISSIONS: &[&str] = &["net", "notifications"];
@@ -21,7 +22,15 @@ pub struct NetPolicy {
     /// Host raggiungibili con `personal.net.fetch`. Ammesso il prefisso `*.`.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// The skill's own pace for a site: at least so many seconds between two requests to the
+    /// domain or any of its subdomains (`pace.rs`). Optional.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pace: BTreeMap<String, u64>,
 }
+
+/// The longest pace a skill may declare, and how many domains.
+pub const MAX_PACE_SECONDS: u64 = 60;
+pub const MAX_PACE_DOMAINS: usize = 8;
 
 /// Dato che la skill mette a disposizione dei connettori, in sola lettura.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +193,24 @@ impl Manifest {
         if !self.net.allow.is_empty() && !self.has_permission("net") {
             return bad("net.allow richiede il permesso «net»".into());
         }
+        if !self.net.pace.is_empty() && !self.has_permission("net") {
+            return bad("net.pace richiede il permesso «net»".into());
+        }
+        if self.net.pace.len() > MAX_PACE_DOMAINS {
+            return bad(format!("net.pace: al massimo {MAX_PACE_DOMAINS} domini"));
+        }
+        for (domain, seconds) in &self.net.pace {
+            // The domain names a file of the timer (`pace.rs`): a plain domain name only.
+            if domain.starts_with("*.") || !is_valid_host_pattern(domain) {
+                return bad(format!("dominio non valido in net.pace: «{domain}»"));
+            }
+            if !(1..=MAX_PACE_SECONDS).contains(seconds) {
+                return bad(format!("net.pace: «{domain}» vuole da 1 a {MAX_PACE_SECONDS} secondi"));
+            }
+            if self.net.pace.keys().any(|other| other != domain && other.ends_with(&format!(".{domain}"))) {
+                return bad(format!("net.pace: «{domain}» contiene un altro dominio dell'elenco"));
+            }
+        }
         for r in &self.requires {
             if !is_valid_id(r) {
                 return bad(format!("id non valido in requires: «{r}»"));
@@ -264,6 +291,58 @@ mod tests {
             assert!(!is_valid_host_pattern(h), "{h}");
         }
         assert!(is_valid_host_pattern("*.example.com"));
+    }
+
+    // `net.pace`: the skill's own pace for a site. A domain without wildcards, 1–60 seconds,
+    // at most 8, only with the `net` permission, and never one domain inside another.
+    #[test]
+    fn pace_rules() {
+        let with = |pace: &[(&str, u64)]| {
+            let mut m = base();
+            m.permissions = vec!["net".into()];
+            m.net.allow = vec!["www.personal-prova.invalid".into()];
+            m.net.pace = pace.iter().map(|(d, s)| (d.to_string(), *s)).collect();
+            m
+        };
+        with(&[("personal-prova.invalid", 5)]).validate().unwrap();
+        with(&[("personal-prova.invalid", 1), ("esempio.invalid", 60)]).validate().unwrap();
+        for bad in [
+            vec![("personal-prova.invalid", 0)],
+            vec![("personal-prova.invalid", 61)],
+            vec![("*.personal-prova.invalid", 5)],
+            vec![("Personal-Prova.invalid", 5)],
+            vec![("../ritmo", 5)],
+            vec![("127.0.0.1", 5)],
+            vec![("personal-prova.invalid", 5), ("www.personal-prova.invalid", 5)],
+        ] {
+            assert!(with(&bad).validate().is_err(), "{bad:?}");
+        }
+        let nine: Vec<(String, u64)> = (0..9).map(|i| (format!("d{i}.invalid"), 5)).collect();
+        let mut m = with(&[]);
+        m.net.pace = nine.into_iter().collect();
+        assert!(m.validate().is_err(), "più di 8 voci");
+        let mut senza_net = with(&[("personal-prova.invalid", 5)]);
+        senza_net.permissions.clear();
+        senza_net.net.allow.clear();
+        assert!(senza_net.validate().is_err(), "net.pace senza permesso net");
+    }
+
+    // An app that does not know `net.pace` still reads the manifest (the field is ignored),
+    // and a manifest without it has no pace.
+    #[test]
+    fn pace_optional() {
+        let m: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "prova", "name": "Prova", "version": "1.0.0", "permissions": ["net"],
+            "net": { "allow": ["www.personal-prova.invalid"] }
+        }))
+        .unwrap();
+        assert!(m.net.pace.is_empty());
+        let m: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "prova", "name": "Prova", "version": "1.0.0", "permissions": ["net"],
+            "net": { "allow": ["www.personal-prova.invalid"], "pace": { "personal-prova.invalid": 5 } }
+        }))
+        .unwrap();
+        assert_eq!(m.net.pace.get("personal-prova.invalid"), Some(&5));
     }
 
     #[test]

@@ -78,7 +78,7 @@ mod tests {
             entry: "index.html".into(),
             icon: None,
             permissions: vec!["net".into()],
-            net: NetPolicy { allow: vec!["www.example.com".into(), "cdn.example.com".into()] },
+            net: NetPolicy { allow: vec!["www.example.com".into(), "cdn.example.com".into()], ..Default::default() },
             platforms: vec![],
             requires: vec![],
             provides: vec![Export { id: "desideri".into(), description: String::new() }],

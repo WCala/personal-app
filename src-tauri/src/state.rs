@@ -93,6 +93,8 @@ pub struct AppState {
     pub opens: OpenLimiter,
     /// When each skill last started a request to each host, for `net.sinceLastFetch`.
     pub fetch_clock: personal_core::fetch_clock::FetchClock,
+    /// The turns of the domains a skill paces (`net.pace`, `pace.rs`).
+    pub pace: personal_core::pace::Pace,
     /// One install at a time, by hand or automatic: they share the temporary folder.
     pub install_lock: tauri::async_runtime::Mutex<()>,
     /// Automatic updates that failed in this run, (id, version): not downloaded again until
@@ -139,6 +141,7 @@ impl AppState {
             open_skill: OpenSkill::default(),
             opens: OpenLimiter::default(),
             fetch_clock: personal_core::fetch_clock::FetchClock::new(std::time::Instant::now()),
+            pace: personal_core::pace::Pace::for_this_device(),
             install_lock: tauri::async_runtime::Mutex::new(()),
             failed_updates: Default::default(),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
