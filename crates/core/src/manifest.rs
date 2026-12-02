@@ -105,7 +105,7 @@ pub fn is_safe_path(path: &str) -> bool {
 /// Caratteri che non si vedono o che cambiano il verso della scrittura: in un testo che
 /// l'app mostra così com'è servirebbero solo a ingannare (una riga finta, un nome letto al
 /// contrario). I due «leganti» U+200C e U+200D restano ammessi: servono a emoji e ad alcune lingue.
-fn is_hidden_char(c: char) -> bool {
+pub(crate) fn is_hidden_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

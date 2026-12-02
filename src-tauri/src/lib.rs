@@ -155,6 +155,8 @@ pub fn run() {
             commands::skill_update_notice,
             commands::skill_update_log,
             commands::skill_verify,
+            commands::app_update_check,
+            commands::app_update_open,
             commands::skill_uninstall,
             commands::skill_export,
             commands::skill_import,

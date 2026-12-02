@@ -11,6 +11,7 @@ use personal_core::registry::{IndexEntry, Registry};
 use personal_core::net::NetRequest;
 use personal_core::settings;
 use personal_core::update::UpdatePlan;
+use personal_core::app_update;
 use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
 use personal_core::{error::NetCode, Error, Result};
 use serde::Deserialize;
@@ -77,6 +78,10 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         "openSkillOnly": OPEN_SKILL_ONLY,
         // Whether the files of the installed skills can be checked here (`skill_verify`).
         "fileCheck": FILE_CHECK,
+        // Whether the app looks for its own updates here, and whether this version is a trial
+        // one (`0.y.z`), which may be told about pre-releases too (`app_update.rs`).
+        "appUpdates": APP_UPDATES,
+        "trial": app_update::is_trial(env!("CARGO_PKG_VERSION")),
         "registryLocked": AppState::env_registries().is_some(),
         // Fino alla fase 4: pagine della sincronizzazione solo nella build di sviluppo, e
         // funzionanti solo su Linux (altrove dicono «Non ancora disponibile»).
@@ -517,6 +522,77 @@ pub fn skill_update_notice(state: State<'_, AppState>, token: String, id: String
     }
     state.store.put(NS_LOCAL, "installed", &id, &doc.data)?;
     Ok(doc.data["version"].as_str().map(String::from))
+}
+
+/// Notices of the app's own updates only where they can be tried: Linux and Android.
+/// Elsewhere (Windows, untested) nothing is asked and nothing is shown.
+const APP_UPDATES: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// The release to tell the user about: from the last saved check and the settings, worked out
+/// at every reading, so a switch turned off or a newer app leave no old notice behind.
+fn update_notice(store: &Store, current: &str) -> Result<Option<app_update::Release>> {
+    let settings = crate::settings::read(store)?;
+    if !settings.app_updates.unwrap_or(true) {
+        return Ok(None);
+    }
+    let Some((_, found)) = app_update::saved(store)? else { return Ok(None) };
+    Ok(app_update::pick(&found, app_update::is_trial(current), settings.app_prereleases.unwrap_or(true), current).cloned())
+}
+
+/// Whether to ask now: only when a check is due, and once per run of the app, whether the
+/// request then goes well or not (a page that reloads does not ask again).
+fn update_turn(asked: &std::sync::atomic::AtomicBool, last: Option<u64>, now: u64) -> bool {
+    app_update::is_due(last, now) && !asked.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Looks for a newer version of the app when it is due (at most once a day and once per run:
+/// one request to GitHub for the releases of the app's repository), and returns the notice to
+/// show, if any: `{ version, notes, download }`. Errors are silent: no notice, and the next
+/// start tries again. Nothing comes from the interface but the session key.
+#[tauri::command]
+pub async fn app_update_check(state: State<'_, AppState>, token: String) -> Result<Option<Value>> {
+    state.session.check(&token)?;
+    if !APP_UPDATES {
+        return Ok(None);
+    }
+    if crate::settings::read(&state.store)?.app_updates.unwrap_or(true) {
+        if let Some(url) = &state.updates_url {
+            let last = app_update::saved(&state.store)?.map(|(at, _)| at);
+            if update_turn(&state.update_asked, last, wall_ms()) {
+                let found = match app_update::client() {
+                    Ok(client) => app_update::check(&client, url).await,
+                    Err(e) => Err(e),
+                };
+                match found {
+                    // The time is saved only now: a check that failed is tried again at the next start.
+                    Ok(found) => app_update::save(&state.store, wall_ms(), &found)?,
+                    // Why, never what was answered: the status or the kind of error.
+                    Err(_e) => {
+                        #[cfg(debug_assertions)]
+                        eprintln!("[update] app: {_e}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(update_notice(&state.store, env!("CARGO_PKG_VERSION"))?.map(|r| {
+        let download = if cfg!(target_os = "android") && r.apk { "apk" } else { "page" };
+        json!({ "version": r.version, "notes": r.notes, "download": download })
+    }))
+}
+
+/// «Scarica»: opens in the system browser the download of the version in the notice. The
+/// address is built here from constants and the version already checked (`download_url`);
+/// none comes from the interface, and it does not go through `open_external`.
+#[tauri::command]
+pub fn app_update_open(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<()> {
+    use tauri_plugin_opener::OpenerExt;
+    state.session.check(&token)?;
+    let release = if APP_UPDATES { update_notice(&state.store, env!("CARGO_PKG_VERSION"))? } else { None };
+    let Some(url) = release.and_then(|r| app_update::download_url(&r, cfg!(target_os = "android"))) else {
+        return Err(Error::invalid("Nessun aggiornamento da scaricare"));
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|e| Error::Invalid(format!("Impossibile aprire il link: {e}")))
 }
 
 /// Toglie la skill dall'elenco di questo dispositivo. Con `delete_data` cancella anche i
@@ -1242,7 +1318,7 @@ mod tests {
             }
         }
         let names: Vec<&str> = commands.iter().map(|(name, _)| *name).collect();
-        for new in ["skill_verify"] {
+        for new in ["skill_verify", "app_update_check", "app_update_open"] {
             assert!(names.contains(&new), "{new}");
         }
     }
@@ -1258,6 +1334,40 @@ mod tests {
             "storage.get", "storage.put", "storage.delete", "storage.list", "net.fetch", "net.image", "net.sinceLastFetch",
             "app.openExternal", "app.paese", "settings.get", "settings.set",
         ]);
+    }
+
+    fn found_releases() -> app_update::Found {
+        let release = |version: &str, prerelease| app_update::Release { version: version.into(), prerelease, notes: "## Novità".into(), apk: true };
+        app_update::Found { stable: Some(release("1.0.0", false)), any: Some(release("1.1.0", true)) }
+    }
+
+    // The notice comes from the last saved check and the settings, worked out at every
+    // reading: a switch turned off or a newer app leave no old notice behind.
+    #[test]
+    fn update_notice_from_saved() {
+        let store = archivio();
+        let version = |store: &Store, current: &str| update_notice(store, current).unwrap().map(|r| r.version);
+        assert_eq!(version(&store, "0.1.3"), None, "nothing saved, nothing to say");
+        app_update::save(&store, 1, &found_releases()).unwrap();
+        assert_eq!(version(&store, "0.1.3"), Some("1.1.0".into()));
+        assert_eq!(version(&store, "1.0.0"), None, "a stable version ignores pre-releases");
+        assert_eq!(version(&store, "1.1.0"), None);
+        let set = |patch: Value| crate::settings::write(&store, &serde_json::from_value(patch).unwrap()).unwrap();
+        set(json!({ "appPrereleases": false }));
+        assert_eq!(version(&store, "0.1.3"), Some("1.0.0".into()));
+        set(json!({ "appUpdates": false }));
+        assert_eq!(version(&store, "0.1.3"), None, "off: not even the saved notice");
+    }
+
+    // One request per run of the app, whether it went well or not, and none when no check is due.
+    #[test]
+    fn once_per_run() {
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let day = app_update::CHECK_EVERY_MS;
+        assert!(!update_turn(&asked, Some(10 * day), 10 * day + 5), "not due: nothing asked, and the turn is still there");
+        assert!(update_turn(&asked, Some(10 * day), 11 * day));
+        assert!(!update_turn(&asked, Some(10 * day), 11 * day), "the page reloaded: not again in this run");
+        assert!(!update_turn(&asked, None, 12 * day));
     }
 
     fn installata(store: &Store) {

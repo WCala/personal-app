@@ -1,5 +1,6 @@
 //! Logica dell'app indipendente da Tauri, così si può provare con `cargo test`.
 
+pub mod app_update;
 pub mod backup;
 pub mod catalog;
 pub mod coalesce;
