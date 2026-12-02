@@ -525,12 +525,12 @@ fn revocation_scoped_to_known_pairing() {
 fn revocation_key_form() {
     let store = store_with_peer("pc0000000001", &["tel000000001", "tab000000001"]);
     let paired: i64 = store.conn().query_row("SELECT paired_at FROM sync_peers WHERE device_id = 'tab000000001'", [], |r| r.get(0)).unwrap();
-    let buona = "ab".repeat(32);
-    for chiave in [json!(buona.to_uppercase()), json!(&buona[..62]), json!(format!("{buona}02")), json!(format!("{}g", &buona[..63])), json!(format!("0x{}", &buona[2..])), json!(2)] {
-        let out = apply(&store, "tel000000001", vec![doc("app", "revoked", "tab000000001", json!({ "quando": paired + 1, "chiave": chiave }), "tel000000001")]);
-        assert_eq!((out.applied, out.rejected), (0, 1), "{chiave}");
+    let good = "ab".repeat(32);
+    for key in [json!(good.to_uppercase()), json!(&good[..62]), json!(format!("{good}02")), json!(format!("{}g", &good[..63])), json!(format!("0x{}", &good[2..])), json!(2)] {
+        let out = apply(&store, "tel000000001", vec![doc("app", "revoked", "tab000000001", json!({ "quando": paired + 1, "chiave": key }), "tel000000001")]);
+        assert_eq!((out.applied, out.rejected), (0, 1), "{key}");
     }
-    let out = apply(&store, "tel000000001", vec![doc("app", "revoked", "tab000000001", json!({ "quando": paired + 1, "chiave": buona }), "tel000000001")]);
+    let out = apply(&store, "tel000000001", vec![doc("app", "revoked", "tab000000001", json!({ "quando": paired + 1, "chiave": good }), "tel000000001")]);
     assert_eq!((out.applied, out.rejected), (1, 0));
 }
 
