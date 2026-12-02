@@ -65,16 +65,18 @@ pub fn check_url(raw: &str, allow: &[String]) -> Result<Url> {
 /// The client for the requests of the skills: no automatic redirects (each one is checked
 /// by `next_hop`) and a resolver that reaches only public addresses (`public_ip.rs`).
 pub fn skill_client(resolver: PublicOnly) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(25))
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("Personal/", env!("CARGO_PKG_VERSION")))
-        // No system proxy: through a proxy the site's address would be resolved by the proxy,
-        // out of reach of the public-address check of the resolver.
-        .no_proxy()
-        .dns_resolver(Arc::new(resolver))
-        .build()?)
+        .dns_resolver(Arc::new(resolver));
+    // No system proxy: through a proxy the site's address would be resolved by the proxy, out
+    // of reach of the public-address check of the resolver. Only where it can be tested: on
+    // Windows the system proxy comes from the registry, and nothing is tried there yet.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let builder = builder.no_proxy();
+    Ok(builder.build()?)
 }
 
 /// Where a redirect leads, with the same rules as the first address.
@@ -86,16 +88,22 @@ pub fn next_hop(from: &Url, location: Option<&str>, allow: &[String]) -> Result<
     check_url(next.as_str(), allow)
 }
 
-/// The skill's headers for the next hop of a redirect. To another host only `accept` and
-/// `accept-language` go on: a token or a key for one host never reaches another. When the body
-/// is dropped (a 303, or a POST turned into GET) the headers that describe it go too.
+/// The skill's headers for the next hop of a redirect. To another host only `accept`,
+/// `accept-language` and the `content-*` that describe a body still sent (307, 308) go on: a
+/// token or a key for one host never reaches another. When the body is dropped (a 303, or a
+/// POST turned into GET) the `content-*` go too, on any host.
 pub fn hop_headers(headers: &BTreeMap<String, String>, from: &Url, to: &Url, body_dropped: bool) -> BTreeMap<String, String> {
     let same_host = from.host_str().map(str::to_ascii_lowercase) == to.host_str().map(str::to_ascii_lowercase);
     headers
         .iter()
         .filter(|(k, _)| {
             let name = k.to_ascii_lowercase();
-            (same_host || matches!(name.as_str(), "accept" | "accept-language")) && !(body_dropped && name.starts_with("content-"))
+            let content = name.starts_with("content-");
+            if content {
+                !body_dropped
+            } else {
+                same_host || matches!(name.as_str(), "accept" | "accept-language")
+            }
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
@@ -512,14 +520,18 @@ mod tests {
     }
 
     // A redirect to another host does not carry the skill's headers: a token for one host
-    // never reaches another (`Authorization`, an API key…). Only `accept` and
-    // `accept-language` go on.
+    // never reaches another (`Authorization`, an API key…). Only `accept`,
+    // `accept-language` and, while the body goes on (307, 308), the `content-*` that describe it.
     #[test]
     fn redirect_headers_other_host() {
         let from = Url::parse("https://api.personal-prova.invalid/a").unwrap();
         let to = Url::parse("https://files.personal-prova.invalid/b").unwrap();
         let sent = headers(&[("Authorization", "Bearer x"), ("X-Api-Key", "k"), ("Accept", "image/*"), ("accept-language", "it"), ("Content-Type", "text/plain")]);
-        assert_eq!(hop_headers(&sent, &from, &to, false), headers(&[("Accept", "image/*"), ("accept-language", "it")]));
+        assert_eq!(
+            hop_headers(&sent, &from, &to, false),
+            headers(&[("Accept", "image/*"), ("accept-language", "it"), ("Content-Type", "text/plain")])
+        );
+        assert_eq!(hop_headers(&sent, &from, &to, true), headers(&[("Accept", "image/*"), ("accept-language", "it")]));
     }
 
     // On the same host the headers stay; when the body is dropped (a 303, or a POST turned
@@ -534,13 +546,31 @@ mod tests {
     }
 
     // The client of the skills ignores the system proxy: through a proxy the address of the
-    // site would be resolved by the proxy, out of reach of the public-address check.
+    // site would be resolved by the proxy, out of reach of the public-address check. Checked in
+    // a child process, the only one with `HTTPS_PROXY`: the other tests never see it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn no_system_proxy() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "net::tests::no_system_proxy_child", "--nocapture", "--test-threads=1"])
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("PERSONAL_PROVA_FIGLIO", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("figlio: address con il proxy"), "{stdout}");
+    }
+
+    // Run only by `no_system_proxy`, in its own process; elsewhere it does nothing.
     #[tokio::test]
-    async fn no_system_proxy() {
-        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
+    async fn no_system_proxy_child() {
+        if std::env::var_os("PERSONAL_PROVA_FIGLIO").is_none() {
+            return;
+        }
         let err = fetch(&fake_client(&[("casa.personal-prova.invalid", "192.168.1.20")]), get("https://casa.personal-prova.invalid/"), &NetPolicy { allow: allow(), ..Default::default() }, &Pace::off()).await.unwrap_err();
-        std::env::remove_var("HTTPS_PROXY");
         assert_eq!(err.code(), Some(NetCode::Address), "{err}");
+        println!("figlio: address con il proxy");
     }
 
     // A failed lookup is a network error, not an address one.

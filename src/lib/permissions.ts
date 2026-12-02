@@ -20,9 +20,11 @@ export function describePermissions(m: Manifest): string[] {
 }
 
 /**
- * What an update would let the skill do that the installed version could not, in plain words
- * (the same rules as `same_or_fewer_permissions` in `crates/core/src/update.rs`): new sites,
- * new permissions, a pace (`net.pace`) that is looser. Empty when nothing widens.
+ * What an update would let the skill do that the installed version could not, in plain words:
+ * new sites, new permissions, a pace (`net.pace`) that is looser. Only these: the other
+ * changes that make `same_or_fewer_permissions` (`crates/core/src/update.rs`) ask (`kind`,
+ * `requires`, `provides`) are not described, and the dialog shows only the full list.
+ * Empty when nothing of these widens.
  */
 export function describeChanges(installed: Manifest, next: Manifest): string[] {
   const out: string[] = [];
