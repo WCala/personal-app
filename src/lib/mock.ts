@@ -70,6 +70,8 @@ async function fetchCatalog(): Promise<Catalog> {
       source: SOURCE,
       creator: s.author ?? index.maintainer ?? null,
       originChanged: null,
+      // The preview has no files to compare: the installed version again counts as the same.
+      reinstall: read<Installed>("local", "installed", s.id)?.version === s.version,
     })),
   };
   return {

@@ -26,18 +26,17 @@ pub const CHECK_EVERY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const COLLECTION: &str = "appUpdate";
 pub const DOC: &str = "main";
 
-/// One release that may be offered: its version (`X.Y.Z`, the tag without the `v`), whether
-/// GitHub marks it a pre-release, its notes (Markdown, cut), and whether it carries the APK.
+/// One release that may be offered: its version (`X.Y.Z`, the tag without the `v`), its
+/// notes (Markdown, cut), and whether it carries the APK.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Release {
     pub version: String,
-    pub prerelease: bool,
     pub notes: String,
     pub apk: bool,
 }
 
 /// What a check found: the highest release that is not a pre-release, and the highest of all.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Found {
     pub stable: Option<Release>,
     pub any: Option<Release>,
@@ -103,9 +102,9 @@ pub fn parse(bytes: &[u8]) -> Result<Found> {
             continue;
         }
         let apk = apk_name(version);
-        let release = Release { version: version.to_string(), prerelease: r.prerelease, notes: notes(r.body), apk: r.assets.iter().any(|a| a.name == apk) };
+        let release = Release { version: version.to_string(), notes: notes(r.body), apk: r.assets.iter().any(|a| a.name == apk) };
         let higher = |than: &Option<Release>| than.as_ref().is_none_or(|t| is_newer(&release.version, &t.version) == Some(true));
-        if !release.prerelease && higher(&found.stable) {
+        if !r.prerelease && higher(&found.stable) {
             found.stable = Some(release.clone());
         }
         if higher(&found.any) {
@@ -128,14 +127,19 @@ pub fn pick<'a>(found: &'a Found, trial: bool, wants_trial: bool, current: &str)
     (is_newer(&candidate.version, current) == Some(true)).then_some(candidate)
 }
 
-/// Where «Scarica» leads: on Android the package itself, when the release has it under its
-/// exact name; otherwise the page of the release. `None` for a version that is not `X.Y.Z`.
+/// Whether «Scarica» leads to the package itself: on Android, when the release has it under
+/// its exact name. Otherwise it leads to the page of the release.
+pub fn gives_apk(release: &Release, android: bool) -> bool {
+    android && release.apk
+}
+
+/// Where «Scarica» leads (`gives_apk`). `None` for a version that is not `X.Y.Z`.
 pub fn download_url(release: &Release, android: bool) -> Option<String> {
     let v = &release.version;
     if !is_version(v) {
         return None;
     }
-    Some(if android && release.apk {
+    Some(if gives_apk(release, android) {
         format!("https://github.com/{REPOSITORY}/releases/download/v{v}/{}", apk_name(v))
     } else {
         format!("https://github.com/{REPOSITORY}/releases/tag/v{v}")
@@ -215,7 +219,7 @@ mod tests {
     fn highest_of_each_channel() {
         let f = found(vec![entry("v0.1.9", true), entry("v0.2.0", true), entry("v0.1.10", false), entry("v0.1.3", false)]);
         assert_eq!(versions(&f), (Some("0.1.10"), Some("0.2.0")));
-        assert_eq!(f.any.as_ref().unwrap(), &Release { version: "0.2.0".into(), prerelease: true, notes: "Novità della v0.2.0".into(), apk: true });
+        assert_eq!(f.any.as_ref().unwrap(), &Release { version: "0.2.0".into(), notes: "Novità della v0.2.0".into(), apk: true });
         assert_eq!(versions(&found(vec![entry("v0.1.3", true)])), (None, Some("0.1.3")));
         assert_eq!(versions(&found(vec![entry("v1.0.0", false), entry("v0.9.0", true)])), (Some("1.0.0"), Some("1.0.0")));
         assert_eq!(found(vec![]), Found::default());
@@ -320,15 +324,15 @@ mod tests {
         assert!(is_due(Some(now + 1), now), "a clock set back does not stop the checks");
     }
 
-    fn release(version: &str, prerelease: bool) -> Release {
-        Release { version: version.into(), prerelease, notes: String::new(), apk: true }
+    fn release(version: &str) -> Release {
+        Release { version: version.into(), notes: String::new(), apk: true }
     }
 
     // A trial version is told about pre-releases unless it does not want them; a stable one
     // never, whatever the setting says; and only about versions newer than its own.
     #[test]
     fn channel_from_compiled_version() {
-        let f = Found { stable: Some(release("1.0.0", false)), any: Some(release("1.1.0", true)) };
+        let f = Found { stable: Some(release("1.0.0")), any: Some(release("1.1.0")) };
         let version = |r: Option<&Release>| r.map(|r| r.version.clone());
         assert_eq!(version(pick(&f, true, true, "0.1.3")), Some("1.1.0".into()));
         assert_eq!(version(pick(&f, true, false, "0.1.3")), Some("1.0.0".into()));
@@ -336,7 +340,7 @@ mod tests {
         assert_eq!(version(pick(&f, false, true, "0.9.0")), Some("1.0.0".into()));
         assert_eq!(version(pick(&f, true, true, "1.1.0")), None, "the same version is not news");
         assert_eq!(version(pick(&f, true, true, "2.0.0")), None, "never back");
-        let only_trial = Found { stable: None, any: Some(release("0.1.4", true)) };
+        let only_trial = Found { stable: None, any: Some(release("0.1.4")) };
         assert_eq!(version(pick(&only_trial, true, true, "0.1.3")), Some("0.1.4".into()));
         assert_eq!(version(pick(&only_trial, true, false, "0.1.3")), None);
         assert_eq!(version(pick(&Found::default(), true, true, "0.1.3")), None);
@@ -349,13 +353,14 @@ mod tests {
     // release has it, otherwise the page of the release.
     #[test]
     fn download_addresses() {
-        let with_apk = release("0.1.4", true);
-        let without = Release { apk: false, ..release("0.1.4", true) };
+        let with_apk = release("0.1.4");
+        let without = Release { apk: false, ..release("0.1.4") };
+        assert!(gives_apk(&with_apk, true) && !gives_apk(&without, true) && !gives_apk(&with_apk, false));
         assert_eq!(download_url(&with_apk, true).unwrap(), "https://github.com/WCala/personal-app/releases/download/v0.1.4/personal-0.1.4-android-universal.apk");
         assert_eq!(download_url(&without, true).unwrap(), "https://github.com/WCala/personal-app/releases/tag/v0.1.4");
         assert_eq!(download_url(&with_apk, false).unwrap(), "https://github.com/WCala/personal-app/releases/tag/v0.1.4");
         for bad in ["0.1.4/../../evil", "0.1", "0.1.4-rc1", "", "0.1.4?x"] {
-            assert_eq!(download_url(&release(bad, false), true), None, "{bad}");
+            assert_eq!(download_url(&release(bad), true), None, "{bad}");
         }
     }
 
@@ -370,7 +375,7 @@ mod tests {
     fn saved_result() {
         let store = Store::open_in_memory("dispositivo").unwrap();
         assert_eq!(saved(&store).unwrap(), None);
-        let f = Found { stable: Some(release("1.0.0", false)), any: Some(release("1.1.0", true)) };
+        let f = Found { stable: Some(release("1.0.0")), any: Some(release("1.1.0")) };
         save(&store, 1_764_547_200_000, &f).unwrap();
         assert_eq!(saved(&store).unwrap(), Some((1_764_547_200_000, f)));
         assert!(store.get(NS_LOCAL, COLLECTION, DOC).unwrap().is_some(), "in local: never synchronized");

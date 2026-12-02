@@ -92,7 +92,7 @@ function UpdateBar({ update, onOpen, onLater }: { update: AppUpdate; onOpen: () 
           <div className="update-notes" tabIndex={0} role="group" aria-label="Che cosa cambia" dangerouslySetInnerHTML={{ __html: notes }} />
         </details>
       )}
-      <div className="update-actions">
+      <div className="row">
         <button type="button" className="btn btn-primary" onClick={open}>
           Scarica
         </button>

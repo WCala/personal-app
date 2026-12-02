@@ -6,6 +6,9 @@
 //! - `--sync-porta=<n>`: la porta TCP preferita;
 //! - `--sync-scarto-ms=<n>`: l'orologio della sincronizzazione spostato di n ms (anche negativo);
 //! - `--sync-nome=<nome>`: il nome con cui il dispositivo si presenta.
+//!
+//! Also here, for the same builds only: the address the tests give to the app's update check
+//! (`updates_url`), from an environment variable or, on Android, from a file.
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};

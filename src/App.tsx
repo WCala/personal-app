@@ -53,7 +53,8 @@ export default function App() {
   const [appUpdate, setAppUpdate] = useState<AppUpdate | null>(null);
   const [updateLater, setUpdateLater] = useState(false);
   const ring = useRef<HTMLButtonElement>(null);
-  // What had the focus when the catalog was opened from the Settings: it takes it back.
+  // What had the focus when the catalog was opened from the Settings: it takes it back
+  // (`closeMenu`). From anywhere else there is none, and the ring takes it as always.
   const menuOpener = useRef<HTMLElement | null>(null);
   const saveTimer = useRef<number>(0);
 
@@ -182,7 +183,9 @@ export default function App() {
 
   const closeMenu = useCallback(() => {
     setMenu(null);
-    (menuOpener.current?.isConnected ? menuOpener.current : ring.current)?.focus();
+    // The row's button may be gone with the problem it was there for: then the check's own.
+    const opener = menuOpener.current?.isConnected ? menuOpener.current : document.getElementById("file-check-button");
+    (opener ?? ring.current)?.focus();
     menuOpener.current = null;
   }, []);
 

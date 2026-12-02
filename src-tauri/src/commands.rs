@@ -239,6 +239,9 @@ pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<V
             v["creator"] = json!(creator(&s.entry, view.maintainers[s.source].as_deref(), registry));
             v["originChanged"] = json!(s.origin_changed);
             v["updatePlan"] = json!(update_plan(&state, s, registry));
+            // Whether «Reinstalla» would be accepted for it (`may_reinstall`): the interface
+            // offers the button only then. `skill_install` checks again on what it installs.
+            v["reinstall"] = json!(FILE_CHECK && may_reinstall(&state, s, registry));
             v["originElsewhere"] = json!(view.suggested.get(&s.entry.manifest.id).filter(|o| **o != registry.source().label()));
             v
         })
@@ -322,7 +325,9 @@ pub async fn skill_install(
     // «Reinstalla» showed no permissions: only the installed version again, from the same
     // repository, with nothing more it may do and the same files (`may_reinstall`), and never
     // while it is open.
-    if reinstall.unwrap_or(false) {
+    let reinstall = reinstall.unwrap_or(false);
+    let open = || Error::Permission("Chiudi la skill prima di reinstallarla".into());
+    if reinstall {
         if !may_reinstall(&state, skill, &registry) {
             return Err(Error::Permission(
                 "Nel catalogo questa skill non è più quella installata: aprila nel catalogo; se lì non si aggiorna, disinstallala tenendo i dati e installala di nuovo".into(),
@@ -330,18 +335,16 @@ pub async fn skill_install(
         }
         // Open now: nothing to download; `while_closed` below holds for the swap itself.
         if state.open_skill.is_open(&id) {
-            return Err(Error::Permission("Chiudi la skill prima di reinstallarla".into()));
+            return Err(open());
         }
-        let icon = icon_alongside(&registry, &entry);
-        let prepared = state.installer.prepare(&registry, &entry, progress).await?;
-        match state.open_skill.while_closed(&id, || state.installer.commit(prepared)) {
-            None => return Err(Error::Permission("Chiudi la skill prima di reinstallarla".into())),
-            Some(swapped) => swapped?,
-        }
-        return record_install(&app, &state, &view, skill, icon.await.unwrap_or(None), false);
     }
     let icon = icon_alongside(&registry, &entry);
-    state.installer.install(&registry, &entry, progress).await?;
+    let prepared = state.installer.prepare(&registry, &entry, progress).await?;
+    if reinstall {
+        state.open_skill.while_closed(&id, || state.installer.commit(prepared)).ok_or_else(open)??;
+    } else {
+        state.installer.commit(prepared)?;
+    }
     record_install(&app, &state, &view, skill, icon.await.unwrap_or(None), false)
 }
 
@@ -546,6 +549,17 @@ fn update_turn(asked: &std::sync::atomic::AtomicBool, last: Option<u64>, now: u6
     app_update::is_due(last, now) && !asked.swap(true, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The address to ask now, if any: the check is on, there is an address, a check is due and
+/// this run has not asked yet.
+fn ask_now(state: &AppState) -> Result<Option<&str>> {
+    if !crate::settings::read(&state.store)?.app_updates.unwrap_or(true) {
+        return Ok(None);
+    }
+    let Some(url) = state.updates_url.as_deref() else { return Ok(None) };
+    let last = app_update::saved(&state.store)?.map(|(at, _)| at);
+    Ok(update_turn(&state.update_asked, last, wall_ms()).then_some(url))
+}
+
 /// Looks for a newer version of the app when it is due (at most once a day and once per run:
 /// one request to GitHub for the releases of the app's repository), and returns the notice to
 /// show, if any: `{ version, notes, download }`. Errors are silent: no notice, and the next
@@ -556,28 +570,19 @@ pub async fn app_update_check(state: State<'_, AppState>, token: String) -> Resu
     if !APP_UPDATES {
         return Ok(None);
     }
-    if crate::settings::read(&state.store)?.app_updates.unwrap_or(true) {
-        if let Some(url) = &state.updates_url {
-            let last = app_update::saved(&state.store)?.map(|(at, _)| at);
-            if update_turn(&state.update_asked, last, wall_ms()) {
-                let found = match app_update::client() {
-                    Ok(client) => app_update::check(&client, url).await,
-                    Err(e) => Err(e),
-                };
-                match found {
-                    // The time is saved only now: a check that failed is tried again at the next start.
-                    Ok(found) => app_update::save(&state.store, wall_ms(), &found)?,
-                    // Why, never what was answered: the status or the kind of error.
-                    Err(_e) => {
-                        #[cfg(debug_assertions)]
-                        eprintln!("[update] app: {_e}");
-                    }
-                }
+    if let Some(url) = ask_now(&state)? {
+        match async { app_update::check(&app_update::client()?, url).await }.await {
+            // The time is saved only now: a check that failed is tried again at the next start.
+            Ok(found) => app_update::save(&state.store, wall_ms(), &found)?,
+            // Why, never what was answered: the status or the kind of error.
+            Err(_e) => {
+                #[cfg(debug_assertions)]
+                eprintln!("[update] app: {_e}");
             }
         }
     }
     Ok(update_notice(&state.store, env!("CARGO_PKG_VERSION"))?.map(|r| {
-        let download = if cfg!(target_os = "android") && r.apk { "apk" } else { "page" };
+        let download = if app_update::gives_apk(&r, cfg!(target_os = "android")) { "apk" } else { "page" };
         json!({ "version": r.version, "notes": r.notes, "download": download })
     }))
 }
@@ -1279,11 +1284,14 @@ mod tests {
         assert!(store.get(NS_APP, "origins", "prova").unwrap().is_some());
     }
 
-    // Uninstalling takes the skill's file list away too, with or without its data.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // Uninstalling takes the skill's file list away too, with or without its data (where the
+    // lists exist).
     #[test]
     fn uninstall_forgets_file_list() {
         use personal_core::file_check::FILE_LISTS;
+        if !FILE_CHECK {
+            return;
+        }
         for delete_data in [false, true] {
             let store = archivio();
             store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova" })).unwrap();
@@ -1295,10 +1303,14 @@ mod tests {
         }
     }
 
+    /// This file without its tests.
+    fn source() -> &'static str {
+        include_str!("commands.rs").split("\n#[cfg(test)]").next().unwrap()
+    }
+
     /// The commands of this file, in order, each with the first statement of its body.
     fn commands() -> Vec<(&'static str, &'static str)> {
-        let source = include_str!("commands.rs").split("\n#[cfg(test)]").next().unwrap();
-        source
+        source()
             .split("#[tauri::command]")
             .skip(1)
             .map(|command| {
@@ -1330,8 +1342,7 @@ mod tests {
     // and the app's updates are commands of the app's page only.
     #[test]
     fn skill_methods_closed() {
-        let source = include_str!("commands.rs").split("\n#[cfg(test)]").next().unwrap();
-        let body = source.split("pub async fn skill_call(").nth(1).unwrap();
+        let body = source().split("pub async fn skill_call(").nth(1).unwrap();
         let methods: Vec<&str> = body.lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(method, _)| method)).collect();
         assert_eq!(methods, [
             "storage.get", "storage.put", "storage.delete", "storage.list", "net.fetch", "net.image", "net.sinceLastFetch",
@@ -1340,8 +1351,8 @@ mod tests {
     }
 
     fn found_releases() -> app_update::Found {
-        let release = |version: &str, prerelease| app_update::Release { version: version.into(), prerelease, notes: "## Novità".into(), apk: true };
-        app_update::Found { stable: Some(release("1.0.0", false)), any: Some(release("1.1.0", true)) }
+        let release = |version: &str| app_update::Release { version: version.into(), notes: "## Novità".into(), apk: true };
+        app_update::Found { stable: Some(release("1.0.0")), any: Some(release("1.1.0")) }
     }
 
     // The notice comes from the last saved check and the settings, worked out at every

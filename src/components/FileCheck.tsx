@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { describeChanges } from "../lib/permissions";
 import type { Backend, Catalog, CatalogSkill, FileCheck as Check, Installed } from "../lib/types";
 import SkillIcon from "./SkillIcon";
 
@@ -20,19 +19,15 @@ const count = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
- * What can be done about a skill whose files differ. The same version again, from the same
- * repository, asking for nothing more: «Reinstalla» (the backend checks it again on what it
- * installs, files included). Anything else goes through the catalog's card, which shows what
- * changes.
+ * What can be done about a skill whose files differ. Another version or another repository
+ * goes through the catalog's card, which shows what changes. The same version: «Reinstalla»
+ * if the backend says the catalog offers the installed one again, file for file
+ * (`reinstall`, which `skill_install` checks again); otherwise nothing from here.
  */
 function remedy(current: Installed | undefined, entry: CatalogSkill | undefined): "reinstall" | "card" | "stuck" | "gone" {
   if (!entry || !current) return "gone";
   if (entry.originChanged || entry.version !== current.version) return "card";
-  const same =
-    describeChanges(current.manifest, entry).length === 0 &&
-    [...entry.permissions].sort().join() === [...current.manifest.permissions].sort().join() &&
-    entry.kind === current.manifest.kind;
-  return same ? "reinstall" : "stuck";
+  return entry.reinstall ? "reinstall" : "stuck";
 }
 
 /**
@@ -63,11 +58,12 @@ export default function FileCheck({ backend, installed, onOpenCatalog }: Props) 
 
   // A skill installed, updated or removed elsewhere (the catalog's card, opened from here):
   // what the rows say is no longer true, so the check is done again.
+  // (Not for a reinstall from here, which checks again by itself.)
   const stamp = installed.map((s) => `${s.id}@${s.version}@${s.installedAt}`).join();
-  const shown = useRef(false);
-  shown.current = checks !== null;
+  const stale = useRef(false);
+  stale.current = checks !== null && progress === null;
   useEffect(() => {
-    if (!shown.current) return;
+    if (!stale.current) return;
     let alive = true;
     backend
       .verifySkills()
@@ -84,8 +80,10 @@ export default function FileCheck({ backend, installed, onOpenCatalog }: Props) 
     setError("");
     setFailed(null);
     try {
-      // The catalog only says whether a skill can be reinstalled: without it the check still counts.
-      const [found, offered] = await Promise.all([backend.verifySkills(), backend.catalog().catch(() => null)]);
+      const found = await backend.verifySkills();
+      // The catalog only says how a skill that differs can be put right: asked only then,
+      // and without it the check still counts.
+      const offered = found.some((c) => c.state === "differs") ? await backend.catalog().catch(() => null) : null;
       setChecks(found);
       setCatalog(offered);
     } catch (e) {
@@ -132,7 +130,7 @@ export default function FileCheck({ backend, installed, onOpenCatalog }: Props) 
       <h2>File delle skill</h2>
       <div className="row file-check-run">
         {/* Not `disabled` while it works: the focus would be lost, and with it the place in the page. */}
-        <button ref={button} type="button" className="btn" onClick={check} aria-disabled={working || undefined}>
+        <button ref={button} id="file-check-button" type="button" className="btn" onClick={check} aria-disabled={working || undefined}>
           {busy ? "Controllo…" : "Controlla i file delle skill"}
         </button>
       </div>
@@ -155,11 +153,12 @@ export default function FileCheck({ backend, installed, onOpenCatalog }: Props) 
             const current = installed.find((s) => s.id === c.id);
             const entry = catalog?.skills.find((s) => s.id === c.id);
             const what = c.state === "differs" ? (catalog ? remedy(current, entry) : "offline") : null;
+            const label = name(c.id);
             return (
               <li key={c.id}>
-                <SkillIcon src={current?.icon} name={name(c.id)} size={28} />
+                <SkillIcon src={current?.icon} name={label} size={28} />
                 <div>
-                  <strong>{name(c.id)}</strong>
+                  <strong>{label}</strong>
                   {c.state === "ok" && <small>A posto</small>}
                   {c.state === "unknown" && <small>Non controllabile: installata con una versione precedente dell'app</small>}
                   {c.state === "differs" && (
@@ -179,8 +178,8 @@ export default function FileCheck({ backend, installed, onOpenCatalog }: Props) 
                       )}
                       {what === "stuck" && (
                         <small>
-                          Nel catalogo questa versione chiede cose diverse da quella installata: non si reinstalla da qui. Disinstalla la skill
-                          tenendo i dati, poi installala di nuovo dal catalogo.
+                          Nel catalogo questa versione non è più quella installata (chiede altro, o ha altri file): non si reinstalla da qui.
+                          Disinstalla la skill tenendo i dati, poi installala di nuovo dal catalogo.
                         </small>
                       )}
                       {what === "gone" && <small>Non è più nel catalogo: non si può reinstallare da qui.</small>}
@@ -200,13 +199,13 @@ export default function FileCheck({ backend, installed, onOpenCatalog }: Props) 
                     className="btn"
                     onClick={() => reinstall(c.id)}
                     disabled={working}
-                    aria-label={progress?.id === c.id ? undefined : `Reinstalla ${name(c.id)}`}
+                    aria-label={progress?.id === c.id ? undefined : `Reinstalla ${label}`}
                   >
                     {progress?.id === c.id ? `Reinstallo… ${progress.done}/${progress.total}` : "Reinstalla"}
                   </button>
                 )}
                 {what === "card" && (
-                  <button type="button" className="btn" onClick={() => onOpenCatalog(c.id)} disabled={working} aria-label={`Apri nel catalogo: ${name(c.id)}`}>
+                  <button type="button" className="btn" onClick={() => onOpenCatalog(c.id)} disabled={working} aria-label={`Apri nel catalogo: ${label}`}>
                     Apri nel catalogo
                   </button>
                 )}

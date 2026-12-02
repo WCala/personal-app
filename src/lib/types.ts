@@ -46,6 +46,8 @@ export type CatalogSkill = Manifest & {
   originElsewhere?: string | null;
   /** For an installed skill: whether this version would update it by itself, or must ask. */
   updatePlan?: "none" | "auto" | "ask";
+  /** For an installed skill: this is the installed version again, file for file, so «Reinstalla» is accepted. */
+  reinstall?: boolean;
 };
 
 /** The updates `skillsUpdate` left to the user (the others it installed by itself). */
