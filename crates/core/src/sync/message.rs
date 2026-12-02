@@ -181,7 +181,7 @@ pub fn is_device_name(name: &str) -> bool {
     has_visible_text(name) && is_shown_as_written(name) && name.chars().count() <= MAX_NAME
 }
 
-/// Esadecimale minuscolo: l'unica forma che il protocollo scrive e accetta.
+/// Lowercase hex: the only form the protocol writes and accepts.
 pub(crate) fn hex(b: &[u8]) -> String {
     ::hex::encode(b)
 }
@@ -190,8 +190,8 @@ pub(crate) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-/// Esadecimale minuscolo, di esattamente N byte: `hex::decode` accetta anche le maiuscole,
-/// quindi la forma si controlla prima.
+/// Lowercase hex of exactly N bytes: `hex::decode` also accepts uppercase, so the form is
+/// checked first.
 pub(crate) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     if !is_hex(s, 2 * N) {
         return None;
@@ -362,9 +362,9 @@ mod tests {
         assert_eq!(hex(&[0x00, 0xab, 0x7f]), "00ab7f");
         assert_eq!(unhex::<3>("00ab7f"), Some([0x00, 0xab, 0x7f]));
         assert!(is_hex("00ab7f", 6));
-        for storto in ["00AB7F", "00aB7f", "00ab7", "00ab7f00", "", "00ab7g", "0xab7f", "00 b7f", "00abé"] {
-            assert_eq!(unhex::<3>(storto), None, "{storto}");
-            assert!(!is_hex(storto, 6), "{storto}");
+        for bad in ["00AB7F", "00aB7f", "00ab7", "00ab7f00", "", "00ab7g", "0xab7f", "00 b7f", "00abé"] {
+            assert_eq!(unhex::<3>(bad), None, "{bad}");
+            assert!(!is_hex(bad, 6), "{bad}");
         }
     }
 

@@ -63,14 +63,14 @@ mod tests {
     #[test]
     fn check_cases() {
         let s = Session::default();
-        assert!(s.check("x").is_err(), "nessuna chiave consegnata");
+        assert!(s.check("x").is_err(), "no key claimed");
         let t = s.claim().unwrap();
         s.check(&t).unwrap();
         let mut wrong = t.clone().into_bytes();
         wrong[t.len() - 1] ^= 1;
-        assert!(s.check(std::str::from_utf8(&wrong).unwrap()).is_err(), "stessa lunghezza, un bit diverso");
-        assert!(s.check(&t[..t.len() - 1]).is_err(), "più corta");
-        assert!(s.check(&format!("{t}0")).is_err(), "più lunga");
+        assert!(s.check(std::str::from_utf8(&wrong).unwrap()).is_err(), "same length, one bit off");
+        assert!(s.check(&t[..t.len() - 1]).is_err(), "shorter");
+        assert!(s.check(&format!("{t}0")).is_err(), "longer");
         assert!(s.check("").is_err());
     }
 }
