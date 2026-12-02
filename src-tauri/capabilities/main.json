@@ -20,6 +20,7 @@
     "allow-skills-update",
     "allow-skill-update-notice",
     "allow-skill-update-log",
+    "allow-skill-verify",
     "allow-skill-uninstall",
     "allow-skill-export",
     "allow-skill-import",

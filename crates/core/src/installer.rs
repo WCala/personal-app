@@ -2,8 +2,81 @@
 
 use crate::error::{Error, Result};
 use crate::manifest::{is_safe_path, is_valid_id, Manifest};
-use crate::registry::{sha256_hex, IndexEntry, Registry, MAX_FILE};
+use crate::registry::{sha256_hex, FileEntry, IndexEntry, Registry, MAX_FILE, MAX_FILES};
 use std::path::{Path, PathBuf};
+
+/// The most entries of a skill's folder a check reads: a folder filled by something else must
+/// not keep the app busy.
+pub const MAX_ENTRIES: usize = 4 * MAX_FILES;
+
+/// What a check of an installed skill's folder found, against the list made at install
+/// (`Installer::listing`). Paths inside the skill's folder, sorted; all empty when it matches.
+#[derive(Debug, Default, PartialEq)]
+pub struct FileCheck {
+    /// Other bytes, or something that is not a file in its place.
+    pub changed: Vec<String>,
+    /// Anything that is not in the list: files, links, the rest.
+    pub extra: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+/// Something in a skill's folder that is not a real folder: its path with `/`, and its size
+/// when it is a regular file (`None` for a link or anything else).
+struct Found {
+    path: String,
+    size: Option<u64>,
+}
+
+/// What is inside `dir`, sorted by path. Real folders are walked; a link is never followed
+/// (`symlink_metadata`). `false` when it stopped at `MAX_ENTRIES`. A folder that is not there
+/// is empty; one that cannot be read is an entry itself.
+fn walk(dir: &Path) -> (Vec<Found>, bool) {
+    let mut found = Vec::new();
+    let mut seen = 0;
+    let mut whole = true;
+    let mut pending = vec![String::new()];
+    'folders: while let Some(prefix) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir.join(&prefix)) else {
+            if !prefix.is_empty() {
+                found.push(Found { path: prefix.trim_end_matches('/').to_string(), size: None });
+            }
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                whole = false;
+                break 'folders;
+            }
+            let path = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            match std::fs::symlink_metadata(entry.path()) {
+                Ok(m) if m.is_dir() => pending.push(format!("{path}/")),
+                Ok(m) if m.is_file() => found.push(Found { path, size: Some(m.len()) }),
+                _ => found.push(Found { path, size: None }),
+            }
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    (found, whole)
+}
+
+/// The sha256 and the size of a file, read in pieces.
+fn fingerprint(path: &Path) -> Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok((hex::encode(hasher.finalize()), size));
+        }
+        hasher.update(&buffer[..n]);
+        size += n as u64;
+    }
+}
 
 pub struct Installer {
     skills_dir: PathBuf,
@@ -182,6 +255,51 @@ impl Installer {
         Ok(())
     }
 
+    /// Every file of the installed skill as it is on disk, sorted by path: for the check
+    /// later (`check`). After an install that is every downloaded file plus the
+    /// `manifest.json` written here, whose sha256 is not the catalog's. Links are left out.
+    pub fn listing(&self, id: &str) -> Result<Vec<FileEntry>> {
+        let dir = self.dir(id)?;
+        let (found, whole) = walk(&dir);
+        if !whole {
+            return Err(Error::invalid("La cartella della skill ha troppi file"));
+        }
+        found
+            .into_iter()
+            .filter(|f| f.size.is_some())
+            .map(|f| {
+                let (sha256, size) = fingerprint(&dir.join(&f.path))?;
+                Ok(FileEntry { path: f.path, sha256, size })
+            })
+            .collect()
+    }
+
+    /// The skill's folder against `expected`, the list made at install. Only files found by
+    /// walking the folder are read, so a path of `expected` never leads outside it. When the
+    /// folder has more than `MAX_ENTRIES` entries the walk stops, and nothing is reported
+    /// missing: the whole folder has not been seen.
+    pub fn check(&self, id: &str, expected: &[FileEntry]) -> Result<FileCheck> {
+        let dir = self.dir(id)?;
+        let (found, whole) = walk(&dir);
+        let mut out = FileCheck::default();
+        for e in expected {
+            match found.binary_search_by(|f| f.path.as_str().cmp(&e.path)) {
+                Err(_) if whole => out.missing.push(e.path.clone()),
+                Err(_) => {}
+                Ok(i) => {
+                    let same = found[i].size == Some(e.size)
+                        && fingerprint(&dir.join(&e.path)).is_ok_and(|(sha256, _)| sha256.eq_ignore_ascii_case(&e.sha256));
+                    if !same {
+                        out.changed.push(e.path.clone());
+                    }
+                }
+            }
+        }
+        let known: std::collections::HashSet<&str> = expected.iter().map(|e| e.path.as_str()).collect();
+        out.extra = found.into_iter().map(|f| f.path).filter(|p| !known.contains(p.as_str())).collect();
+        Ok(out)
+    }
+
     pub fn uninstall(&self, id: &str) -> Result<()> {
         let dir = self.dir(id)?;
         if dir.exists() {
@@ -194,7 +312,7 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{FileEntry, Source};
+    use crate::registry::Source;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_repo(dir: &Path, tamper: bool) -> IndexEntry {
@@ -294,6 +412,104 @@ mod tests {
         left.sort();
         assert_eq!(left, ["nota", "prova"]);
         assert_eq!(std::fs::read_to_string(skills.join("prova/index.html")).unwrap(), "vecchia");
+    }
+
+    async fn installed(data: &Path) -> (Installer, Vec<FileEntry>) {
+        let repo = tempfile::tempdir().unwrap();
+        let entry = make_repo(repo.path(), false);
+        let registry = Registry::new(Source::Local(repo.path().into())).unwrap();
+        let installer = Installer::new(data.join("skills")).unwrap();
+        installer.install(&registry, &entry, |_, _| {}).await.unwrap();
+        let list = installer.listing("prova").unwrap();
+        (installer, list)
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    // The list made after an install has every file as it is on disk, the rewritten
+    // manifest.json too (its sha256 is not the catalog's), and the folder matches it.
+    #[tokio::test]
+    async fn listing_after_install() {
+        let data = tempfile::tempdir().unwrap();
+        let (installer, list) = installed(data.path()).await;
+        let paths: Vec<&str> = list.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["assets/app.js", "index.html", "manifest.json"]);
+        let manifest = std::fs::read(data.path().join("skills/prova/manifest.json")).unwrap();
+        assert_eq!(list[2], FileEntry { path: "manifest.json".into(), sha256: sha256_hex(&manifest), size: manifest.len() as u64 });
+        assert_eq!(list[0].sha256, sha256_hex(b"console.log(1)"));
+        assert_eq!(installer.check("prova", &list).unwrap(), FileCheck::default());
+    }
+
+    // A file with other bytes is changed, whether its size changed or not.
+    #[tokio::test]
+    async fn check_changed() {
+        let data = tempfile::tempdir().unwrap();
+        let (installer, list) = installed(data.path()).await;
+        let skill = data.path().join("skills/prova");
+        std::fs::write(skill.join("assets/app.js"), "console.log(2)").unwrap();
+        std::fs::write(skill.join("index.html"), "<h1>ciao a tutti</h1>").unwrap();
+        let found = installer.check("prova", &list).unwrap();
+        assert_eq!(found, FileCheck { changed: names(&["assets/app.js", "index.html"]), ..Default::default() });
+    }
+
+    // Files that are not in the list, in any folder, and files of the list that are gone.
+    #[tokio::test]
+    async fn check_extra_missing() {
+        let data = tempfile::tempdir().unwrap();
+        let (installer, list) = installed(data.path()).await;
+        let skill = data.path().join("skills/prova");
+        std::fs::write(skill.join("nuovo.js"), "1").unwrap();
+        std::fs::create_dir_all(skill.join("altra/sotto")).unwrap();
+        std::fs::write(skill.join("altra/sotto/x.txt"), "x").unwrap();
+        std::fs::remove_file(skill.join("index.html")).unwrap();
+        let found = installer.check("prova", &list).unwrap();
+        assert_eq!(found, FileCheck { changed: vec![], extra: names(&["altra/sotto/x.txt", "nuovo.js"]), missing: names(&["index.html"]) });
+        // The folder gone: every file is missing.
+        std::fs::remove_dir_all(&skill).unwrap();
+        assert_eq!(installer.check("prova", &list).unwrap().missing, names(&["assets/app.js", "index.html", "manifest.json"]));
+    }
+
+    // A link is never followed: in place of a file it is a changed file even when it leads to
+    // the same bytes, a linked folder is one extra entry and nothing inside it is read, and a
+    // new list leaves links out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_links() {
+        use std::os::unix::fs::symlink;
+        let data = tempfile::tempdir().unwrap();
+        let (installer, list) = installed(data.path()).await;
+        let skill = data.path().join("skills/prova");
+        let outside = data.path().join("fuori");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("uguale.js"), "console.log(1)").unwrap();
+        std::fs::write(outside.join("segreto.txt"), "segreto").unwrap();
+        std::fs::remove_file(skill.join("assets/app.js")).unwrap();
+        symlink(outside.join("uguale.js"), skill.join("assets/app.js")).unwrap();
+        symlink(outside.join("segreto.txt"), skill.join("letto.txt")).unwrap();
+        symlink(&outside, skill.join("cartella")).unwrap();
+        let found = installer.check("prova", &list).unwrap();
+        assert_eq!(found, FileCheck { changed: names(&["assets/app.js"]), extra: names(&["cartella", "letto.txt"]), missing: vec![] });
+        let paths: Vec<String> = installer.listing("prova").unwrap().into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, ["index.html", "manifest.json"]);
+    }
+
+    // A folder filled by someone else: the check stops at `MAX_ENTRIES` entries, and then it
+    // does not say which files are missing (it has not seen the whole folder).
+    #[tokio::test]
+    async fn check_capped() {
+        let data = tempfile::tempdir().unwrap();
+        let (installer, list) = installed(data.path()).await;
+        let filled = data.path().join("skills/prova/aaa");
+        std::fs::create_dir_all(&filled).unwrap();
+        for n in 0..MAX_ENTRIES + 50 {
+            std::fs::write(filled.join(format!("{n}.txt")), "").unwrap();
+        }
+        let found = installer.check("prova", &list).unwrap();
+        assert!(found.extra.len() >= MAX_ENTRIES - 10 && found.extra.len() <= MAX_ENTRIES, "{}", found.extra.len());
+        assert!(found.missing.is_empty());
+        assert!(installer.listing("prova").is_err());
     }
 
     // A text file of an installed skill: its first bytes; none when missing; never outside

@@ -75,6 +75,8 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         "skillBase": skill_base,
         // Whether skill:// serves only the open skill (`skill_open`): Linux and Android.
         "openSkillOnly": OPEN_SKILL_ONLY,
+        // Whether the files of the installed skills can be checked here (`skill_verify`).
+        "fileCheck": FILE_CHECK,
         "registryLocked": AppState::env_registries().is_some(),
         // Fino alla fase 4: pagine della sincronizzazione solo nella build di sviluppo, e
         // funzionanti solo su Linux (altrove dicono «Non ancora disponibile»).
@@ -279,6 +281,7 @@ pub async fn skill_install(
     id: String,
     allow_origin_change: bool,
     without_asking: bool,
+    reinstall: Option<bool>,
 ) -> Result<Value> {
     state.session.check(&token)?;
     // Sempre dal catalogo aggiornato: si installa la versione che l'utente sta vedendo.
@@ -307,15 +310,40 @@ pub async fn skill_install(
 
     let progress_app = app.clone();
     let progress_id = id.clone();
+    let progress = move |done, total| {
+        let _ = progress_app.emit("install-progress", json!({ "id": progress_id, "done": done, "total": total }));
+    };
     let _one_at_a_time = state.install_lock.lock().await;
+    // «Reinstalla» showed no permissions: only the installed version again, from the same
+    // repository, with nothing more it may do (`may_reinstall`), and never while it is open.
+    if reinstall.unwrap_or(false) {
+        if !may_reinstall(&state, skill, &registry) {
+            return Err(Error::Permission("La versione nel catalogo è cambiata: apri la scheda per vedere che cosa chiede".into()));
+        }
+        let icon = icon_alongside(&registry, &entry);
+        let prepared = state.installer.prepare(&registry, &entry, progress).await?;
+        match state.open_skill.while_closed(&id, || state.installer.commit(prepared)) {
+            None => return Err(Error::Permission("Chiudi la skill prima di reinstallarla".into())),
+            Some(swapped) => swapped?,
+        }
+        return record_install(&app, &state, &view, skill, icon.await.unwrap_or(None), false);
+    }
     let icon = icon_alongside(&registry, &entry);
-    state
-        .installer
-        .install(&registry, &entry, move |done, total| {
-            let _ = progress_app.emit("install-progress", json!({ "id": progress_id, "done": done, "total": total }));
-        })
-        .await?;
+    state.installer.install(&registry, &entry, progress).await?;
     record_install(&app, &state, &view, skill, icon.await.unwrap_or(None), false)
+}
+
+/// Whether the catalog's version of an installed skill is the installed one again
+/// (`update::is_reinstall`): against the approved manifest, the one on disk, or the copy in
+/// the skill's record when that file is the damaged one.
+fn may_reinstall(state: &AppState, skill: &personal_core::catalog::CatalogEntry, registry: &Registry) -> bool {
+    let id = &skill.entry.manifest.id;
+    let Ok(Some(doc)) = state.store.get(NS_LOCAL, "installed", id) else { return false };
+    let Some(installed) = state.installer.manifest(id).ok().or_else(|| serde_json::from_value::<Manifest>(doc.data["manifest"].clone()).ok()) else {
+        return false;
+    };
+    skill.origin_changed.is_none()
+        && personal_core::update::is_reinstall(&installed, doc.data["source"]["label"].as_str(), &skill.entry.manifest, &registry.source().label())
 }
 
 /// The skill's icon, read while its files download.
@@ -353,7 +381,33 @@ fn record_install(
     notify(app, NS_LOCAL, "installed", &m.id);
     #[cfg(all(target_os = "linux", debug_assertions))]
     crate::sync::installed(&m.id);
+    // The files as they are on disk now, for `skill_verify`. The skill is already in place:
+    // a list that cannot be written does not make the install fail.
+    if FILE_CHECK {
+        if let Err(_e) = personal_core::file_check::save(&state.store, &state.installer, &m.id, &m.version) {
+            #[cfg(debug_assertions)]
+            eprintln!("[files] {}: list not written: {_e}", m.id);
+        }
+    }
     Ok(installed_record(state, record))
+}
+
+/// Checking the files of the installed skills only where it can be tried: Linux and Android.
+/// Elsewhere (Windows, untested) no list is written and the check finds nothing to do.
+const FILE_CHECK: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// Checks the files of every installed skill against the list made when it was installed
+/// (`file_check.rs`): what is changed, extra or missing. It only reads, and never while an
+/// install, an update or an uninstall is under way. Nothing comes from the interface but the
+/// session key: no id, no path.
+#[tauri::command]
+pub async fn skill_verify(state: State<'_, AppState>, token: String) -> Result<Value> {
+    state.session.check(&token)?;
+    if !FILE_CHECK {
+        return Ok(json!([]));
+    }
+    let _one_at_a_time = state.install_lock.lock().await;
+    Ok(json!(personal_core::file_check::verify(&state.store, &state.installer)?))
 }
 
 /// Automatic updates only where the backend knows which skill is open (`open_skill.rs`):
@@ -469,6 +523,9 @@ pub fn skill_update_notice(state: State<'_, AppState>, token: String, id: String
 /// suoi dati, senza lapidi: spariscono da qui, e a un altro dispositivo non arriva nulla.
 fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
     store.delete(NS_LOCAL, "installed", id)?;
+    if FILE_CHECK {
+        personal_core::file_check::forget(store, id)?;
+    }
     if delete_data {
         store.drop_namespace(&skill_ns(id))?;
         // Senza più dati, la skill non è più legata a un repository.
@@ -1141,6 +1198,66 @@ mod tests {
         assert!(store.get(NS_LOCAL, "installed", "prova").unwrap().is_none());
         assert_eq!(store.get(&ns, "note", "a").unwrap().unwrap().data, json!(1));
         assert!(store.get(NS_APP, "origins", "prova").unwrap().is_some());
+    }
+
+    // Uninstalling takes the skill's file list away too, with or without its data.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn uninstall_forgets_file_list() {
+        use personal_core::file_check::FILE_LISTS;
+        for delete_data in [false, true] {
+            let store = archivio();
+            store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova" })).unwrap();
+            store.put(NS_LOCAL, FILE_LISTS, "prova", &json!({ "version": "1.0.0", "files": [] })).unwrap();
+            store.put(NS_LOCAL, FILE_LISTS, "altra", &json!({ "version": "1.0.0", "files": [] })).unwrap();
+            forget_skill(&store, "prova", delete_data).unwrap();
+            assert!(store.get(NS_LOCAL, FILE_LISTS, "prova").unwrap().is_none());
+            assert!(store.get(NS_LOCAL, FILE_LISTS, "altra").unwrap().is_some());
+        }
+    }
+
+    /// The commands of this file, in order, each with the first statement of its body.
+    fn commands() -> Vec<(&'static str, &'static str)> {
+        let source = include_str!("commands.rs").split("\n#[cfg(test)]").next().unwrap();
+        source
+            .split("#[tauri::command]")
+            .skip(1)
+            .map(|command| {
+                let name = command.split("fn ").nth(1).unwrap().split('(').next().unwrap();
+                let body = command.split_once(" {\n").unwrap().1;
+                let first = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("use ")).unwrap();
+                (name, first)
+            })
+            .collect()
+    }
+
+    // Every command asks for the session key before anything else (`session_claim` hands it
+    // out): a frame of a skill, which does not have it, gets nothing from any of them.
+    #[test]
+    fn commands_check_session_first() {
+        let commands = commands();
+        for (name, first) in &commands {
+            if *name != "session_claim" {
+                assert_eq!(*first, "state.session.check(&token)?;", "{name}");
+            }
+        }
+        let names: Vec<&str> = commands.iter().map(|(name, _)| *name).collect();
+        for new in ["skill_verify"] {
+            assert!(names.contains(&new), "{new}");
+        }
+    }
+
+    // What a skill can ask through the bridge is a closed list: checking the skills' files
+    // and the app's updates are commands of the app's page only.
+    #[test]
+    fn skill_methods_closed() {
+        let source = include_str!("commands.rs").split("\n#[cfg(test)]").next().unwrap();
+        let body = source.split("pub async fn skill_call(").nth(1).unwrap();
+        let methods: Vec<&str> = body.lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(method, _)| method)).collect();
+        assert_eq!(methods, [
+            "storage.get", "storage.put", "storage.delete", "storage.list", "net.fetch", "net.image", "net.sinceLastFetch",
+            "app.openExternal", "app.paese", "settings.get", "settings.set",
+        ]);
     }
 
     fn installata(store: &Store) {

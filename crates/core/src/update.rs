@@ -64,6 +64,17 @@ pub fn plan(installed: &Manifest, installed_origin: Option<&str>, candidate: &Ma
     UpdatePlan::Auto
 }
 
+/// Whether `candidate` is the installed version again, to be put back without a question: the
+/// same skill and version, from the repository it was installed from, with nothing more it may
+/// do than the approved manifest (`installed`). A catalog can change a manifest and keep the
+/// version number: then this is not the same version again.
+pub fn is_reinstall(installed: &Manifest, installed_origin: Option<&str>, candidate: &Manifest, candidate_origin: &str) -> bool {
+    installed.id == candidate.id
+        && installed.version == candidate.version
+        && installed_origin == Some(candidate_origin)
+        && same_or_fewer_permissions(installed, candidate)
+}
+
 /// The automatic updates of this device, in `local` (never synchronized): one document each,
 /// the last `UPDATE_LOG_KEEP` per skill. The backend writes it where it updates by itself; the
 /// skill's settings page shows it; the skill does not read it.
@@ -331,6 +342,35 @@ mod tests {
             m.platforms = vec!["android".into()];
         });
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &other, REPO), UpdatePlan::Auto);
+    }
+
+    // The same version again, from the same repository, with nothing more it may do: it may
+    // be reinstalled without a question. Not another version, another repository or an
+    // unknown one, and not a manifest changed under the same version number.
+    #[test]
+    fn reinstall_rules() {
+        let installed = manifest("1.1.4");
+        assert!(is_reinstall(&installed, Some(REPO), &manifest("1.1.4"), REPO));
+        assert!(is_reinstall(&installed, Some(REPO), &with("1.1.4", |m| m.net.allow.truncate(1)), REPO));
+        for (why, candidate) in [
+            ("newer", manifest("1.1.5")),
+            ("older", manifest("1.1.3")),
+            ("a permission more", with("1.1.4", |m| m.permissions.push("notifications".into()))),
+            ("a host more", with("1.1.4", |m| m.net.allow.push("api.example.com".into()))),
+            ("something required", with("1.1.4", |m| m.requires.push("conto".into()))),
+            ("another kind", with("1.1.4", |m| m.kind = Kind::Connector)),
+            ("another skill", with("1.1.4", |m| m.id = "altra".into())),
+        ] {
+            assert!(!is_reinstall(&installed, Some(REPO), &candidate, REPO), "{why}");
+        }
+        assert!(!is_reinstall(&installed, Some(REPO), &manifest("1.1.4"), "Altro/repo"));
+        assert!(!is_reinstall(&installed, None, &manifest("1.1.4"), REPO));
+        // A looser pace under the same version number: fewer seconds, or the domain gone.
+        let paced = |seconds: Option<u64>| with("1.1.4", |m| m.net.pace = seconds.map(|s| ("example.com".to_string(), s)).into_iter().collect());
+        assert!(is_reinstall(&paced(Some(5)), Some(REPO), &paced(Some(5)), REPO));
+        assert!(is_reinstall(&paced(Some(5)), Some(REPO), &paced(Some(6)), REPO));
+        assert!(!is_reinstall(&paced(Some(5)), Some(REPO), &paced(Some(4)), REPO));
+        assert!(!is_reinstall(&paced(Some(5)), Some(REPO), &paced(None), REPO));
     }
 
     // Two different skills are never one the update of the other.
