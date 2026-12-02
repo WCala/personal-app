@@ -520,6 +520,19 @@ fn revocation_scoped_to_known_pairing() {
     assert_eq!(out.rejected, 1);
 }
 
+// The key of a revocation is 64 lowercase hex digits, nothing else.
+#[test]
+fn revocation_key_form() {
+    let store = store_with_peer("pc0000000001", &["tel000000001", "tab000000001"]);
+    let paired: i64 = store.conn().query_row("SELECT paired_at FROM sync_peers WHERE device_id = 'tab000000001'", [], |r| r.get(0)).unwrap();
+    let buona = "ab".repeat(32);
+    for chiave in [json!(buona.to_uppercase()), json!(&buona[..62]), json!(format!("{buona}02")), json!(format!("{}g", &buona[..63])), json!(format!("0x{}", &buona[2..])), json!(2)] {
+        let out = apply(&store, "tel000000001", vec![doc("app", "revoked", "tab000000001", json!({ "quando": paired + 1, "chiave": chiave }), "tel000000001")]);
+        assert_eq!((out.applied, out.rejected), (0, 1), "{chiave}");
+    }
+    let out = apply(&store, "tel000000001", vec![doc("app", "revoked", "tab000000001", json!({ "quando": paired + 1, "chiave": buona }), "tel000000001")]);
+    assert_eq!((out.applied, out.rejected), (1, 0));
+}
 
 // ---- Modello dello stato (ADR 0005) ---------------------------------------------------------
 

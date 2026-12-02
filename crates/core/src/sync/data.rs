@@ -3,7 +3,7 @@
 //! interruttori e conflitti, e il passo che esegue le decisioni di `stato::next`.
 
 use super::identity::{self, Peer};
-use super::message::{hex, is_repository, is_version, skill_id_of, FullRequest, Generation, Item, NsStato, SkillInfo};
+use super::message::{hex, is_hex, is_repository, is_version, skill_id_of, FullRequest, Generation, Item, NsStato, SkillInfo};
 use super::policy::{Anello, Ctx, Switch, Tipo, Verdict};
 use super::stato::{self, Abbinato, Azione, Esito, Evento, Fatti, Riga, Verdetto};
 use crate::backup::{self, Backup, MAX_BACKUP_BYTES, RAW_VALUE_KEY};
@@ -607,7 +607,7 @@ fn apply_items(conn: &Connection, env: &Ambiente, ctx: &Ctx, peer: &Peer, items:
         // diretta (le regole hanno già escluso chi riceve e chi consegna).
         if it.ns == NS_APP && it.collection == "revoked" {
             let d = it.data.as_ref();
-            let key = d.and_then(|v| v.get("chiave")).and_then(Value::as_str).filter(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            let key = d.and_then(|v| v.get("chiave")).and_then(Value::as_str).filter(|k| is_hex(k, 64));
             let when = d.and_then(|v| v.get("quando")).and_then(Value::as_i64);
             let (Some(key), Some(when)) = (key, when) else {
                 out.rejected += 1;
