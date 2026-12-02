@@ -18,7 +18,9 @@
 
 use blake2::digest::{KeyInit, Mac};
 use blake2::Blake2sMac256;
+use super::message::{hex, unhex};
 use std::net::Ipv4Addr;
+use subtle::ConstantTimeEq;
 
 pub const MAX_PACKET: usize = 512;
 pub const MAX_LABELS: usize = 8;
@@ -26,11 +28,17 @@ const TAG: usize = 16;
 const QUERY: &str = "PSYNC1";
 const REPLY: &str = "PSYNC1R";
 
-fn mac(key: &[u8; 32], parts: &[&[u8]]) -> [u8; TAG] {
+/// Il MAC con chiave sulle parti, ancora da chiudere.
+fn keyed(key: &[u8; 32], parts: &[&[u8]]) -> Blake2sMac256 {
     let mut m = <Blake2sMac256 as KeyInit>::new_from_slice(key).expect("chiave di 32 byte");
     for p in parts {
         Mac::update(&mut m, p);
     }
+    m
+}
+
+/// I primi 16 byte del MAC.
+fn truncated(m: Blake2sMac256) -> [u8; TAG] {
     let full = Mac::finalize(m).into_bytes();
     let mut out = [0u8; TAG];
     out.copy_from_slice(&full[..TAG]);
@@ -39,28 +47,16 @@ fn mac(key: &[u8; 32], parts: &[&[u8]]) -> [u8; TAG] {
 
 /// L'etichetta di un abbinato per questo nonce, da questo indirizzo e porta.
 pub fn label(key: &[u8; 32], nonce: &[u8; 16], from: Ipv4Addr, port: u16) -> [u8; TAG] {
-    mac(key, &[b"personal-sync/1 label", nonce, &from.octets(), &port.to_be_bytes()])
+    truncated(keyed(key, &[b"personal-sync/1 label", nonce, &from.octets(), &port.to_be_bytes()]))
+}
+
+fn reply_state(key: &[u8; 32], nonce: &[u8; 16], addr: Ipv4Addr, port: u16) -> Blake2sMac256 {
+    keyed(key, &[b"personal-sync/1 reply", nonce, &addr.octets(), &port.to_be_bytes()])
 }
 
 /// Il MAC della risposta: lega nonce, indirizzo e porta di chi risponde.
 pub fn reply_mac(key: &[u8; 32], nonce: &[u8; 16], addr: Ipv4Addr, port: u16) -> [u8; TAG] {
-    mac(key, &[b"personal-sync/1 reply", nonce, &addr.octets(), &port.to_be_bytes()])
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// Esadecimale minuscolo, di esattamente N byte.
-fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if s.len() != 2 * N || !s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
+    truncated(reply_state(key, nonce, addr, port))
 }
 
 /// Solo cifre, senza zeri davanti, tra 1 e 65535.
@@ -108,19 +104,15 @@ impl Query {
     }
 
     /// La chiave, tra le nostre, che ha prodotto una delle etichette (in tempo costante per
-    /// ogni confronto: il MAC lo confronta `verify`).
+    /// ogni confronto: l'etichetta si calcola una volta per chiave e si confronta con
+    /// `subtle`, il MAC della risposta lo verifica `verify`).
     /// `from`: l'indirizzo da cui è arrivata la domanda.
     pub fn matching<'k, T>(&self, keys: &'k [(T, [u8; 32])], from: Ipv4Addr) -> Option<&'k (T, [u8; 32])> {
         keys.iter().find(|(_, k)| {
             let mine = label(k, &self.nonce, from, self.port);
-            self.labels.iter().any(|l| ct_eq(l, &mine))
+            self.labels.iter().any(|l| bool::from(l.ct_eq(&mine)))
         })
     }
-}
-
-/// Confronto in tempo costante.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +145,7 @@ impl Reply {
 
     /// Se la risposta, arrivata da `from`, l'ha scritta chi ha questa chiave per questo nonce.
     pub fn verify(&self, key: &[u8; 32], nonce: &[u8; 16], from: Ipv4Addr) -> bool {
-        ct_eq(&self.mac, &reply_mac(key, nonce, from, self.port))
+        reply_state(key, nonce, from, self.port).verify_truncated_left(&self.mac).is_ok()
     }
 }
 
@@ -197,6 +189,34 @@ mod tests {
         assert!(!Reply { port: 47823, ..back.clone() }.verify(&K1, &N, ip));
         assert!(!back.verify(&K1, &[8; 16], ip));
         assert!(!back.verify(&K2, &N, ip));
+    }
+
+    // A label or a reply MAC one bit off is refused; a truncated one does not even parse.
+    #[test]
+    fn bit_flipped_truncated() {
+        let io = Ipv4Addr::new(192, 168, 1, 30);
+        let q = Query::new(&[K1], N, io, 47821);
+        assert!(q.matching(&[("a", K1)], io).is_some());
+        let mut storta = q.clone();
+        storta.labels[0][TAG - 1] ^= 1;
+        assert!(storta.matching(&[("a", K1)], io).is_none());
+        // Più etichette: basta quella giusta, in qualunque posizione.
+        let altre = Query { labels: vec![storta.labels[0], q.labels[0]], ..q.clone() };
+        assert!(altre.matching(&[("a", K1)], io).is_some());
+
+        let ip = Ipv4Addr::new(192, 168, 1, 20);
+        let r = Reply::new(&K1, &N, ip, 47822);
+        assert!(r.verify(&K1, &N, ip));
+        let mut mac = r.mac;
+        mac[0] ^= 0x80;
+        assert!(!Reply { mac, ..r.clone() }.verify(&K1, &N, ip));
+
+        let byte = r.to_bytes();
+        assert_eq!(Reply::parse(&byte[..byte.len() - 1]), None, "una cifra in meno");
+        assert_eq!(Reply::parse(&byte[..byte.len() - 2]), None, "un byte in meno");
+        let domanda = String::from_utf8(q.to_bytes()).unwrap();
+        let l = domanda.split(' ').nth(2).unwrap();
+        assert_eq!(Query::parse(domanda.replace(l, &l[..l.len() - 2]).as_bytes()), None, "etichetta troncata");
     }
 
     #[test]

@@ -25,6 +25,15 @@ getrandom = "0.3"
 # La stessa versione che porta snow: il MAC con chiave di BLAKE2s per le etichette della
 # ricerca in rete (fase 3).
 blake2 = { version = "=0.10.6", default-features = false }
+# The version already in the tree (from snow, curve25519-dalek, digest): constant-time
+# comparison of the search labels (`sync/discovery.rs`).
+subtle = { version = "=2.6.1", default-features = false }
+# The version already in the tree (from zbus on Linux; on Android one crate more, with no
+# dependencies): the hex of the sync protocol (`sync/message.rs`).
+hex = { version = "=0.4.3", default-features = false, features = ["alloc"] }
+# The version already in the tree (from tauri, through cookie): the calendar date of a
+# backup (`backup::local_time`). No formatting features: the string is built with format!.
+time = { version = "=0.3.55", default-features = false }
 
 # La rete della sincronizzazione (fase 3) c'è solo su Linux: interfacce e socket.
 [target.'cfg(target_os = "linux")'.dependencies]

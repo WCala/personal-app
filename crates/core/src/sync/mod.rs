@@ -33,7 +33,7 @@ pub use pair::PairCode;
 use crate::error::Error;
 use crate::store::{wall_ms, Store, NS_APP};
 use frame::Channel;
-use message::{Msg, MAX_ITEMS};
+use message::{hex, unhex, Msg, MAX_ITEMS};
 use noise::{HsError, Mode};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -1049,27 +1049,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Joining<'_, S> {
         if let Some(why) = self.eng.pair_problem(&self.key, &h.device_id)? {
             return Err(why);
         }
-        let search_key = h.chiave_ricerca.as_deref().and_then(unhex32).ok_or(SyncError::Protocol("manca la chiave di ricerca"))?;
+        let search_key = h.chiave_ricerca.as_deref().and_then(unhex::<32>).ok_or(SyncError::Protocol("manca la chiave di ricerca"))?;
         identity::insert_peer(&self.eng.store.conn(), &self.key, &h.device_id, &h.name, &h.epoca, &search_key, self.eng.now())?;
         self.eng.log_event("abbinamento_accettato", Some(&h.device_id), None);
         session::send(&mut self.ch, &Msg::Bye).await?;
         Ok(identity::peer_by_key(&self.eng.store.conn(), &self.key)?.ok_or(SyncError::NotPaired)?)
     }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 #[cfg(test)]
