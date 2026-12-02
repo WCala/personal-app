@@ -27,25 +27,24 @@ pub fn options() -> &'static DevOptions {
 
 /// Where the app's update check asks in a development build: the address in
 /// `PERSONAL_E2E_AGGIORNAMENTI`, or on Android (where an APK cannot be given a variable) in
-/// the file `e2e-aggiornamenti` of the data folder. Only an address on this machine counts;
-/// without one, a development build asks nobody. The program that is distributed has neither
-/// name (`app:rilascio` checks).
+/// the file `e2e-aggiornamenti` of the data folder. Only an address on this machine counts
+/// (in the emulator the tests bring it to the PC with `adb reverse`); without one, a
+/// development build asks nobody. The program that is distributed has neither name
+/// (`app:rilascio` checks).
 pub fn updates_url(data_dir: &Path) -> Option<String> {
     let given = if cfg!(target_os = "android") {
         std::fs::read_to_string(data_dir.join("e2e-aggiornamenti")).ok()
     } else {
         std::env::var("PERSONAL_E2E_AGGIORNAMENTI").ok()
     }?;
-    local_address(given.trim(), cfg!(target_os = "android"))
+    local_address(given.trim())
 }
 
-/// `address` if it is http on this machine: 127.0.0.1, or 10.0.2.2 (the machine that hosts
-/// the emulator) when `emulator`.
-fn local_address(address: &str, emulator: bool) -> Option<String> {
+/// `address` if it is http on this machine (127.0.0.1), without credentials.
+fn local_address(address: &str) -> Option<String> {
     let url = tauri::Url::parse(address).ok()?;
-    let host = url.host_str()?;
-    let here = host == "127.0.0.1" || (emulator && host == "10.0.2.2");
-    (url.scheme() == "http" && here && url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
+    let here = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
+    (here && url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
 }
 
 fn parse(args: impl Iterator<Item = String>) -> DevOptions {
@@ -82,8 +81,7 @@ mod tests {
     // The tests' address for the app's update check: only http on this machine.
     #[test]
     fn updates_address_local_only() {
-        assert_eq!(local_address("http://127.0.0.1:8765/releases?per_page=10", false).as_deref(), Some("http://127.0.0.1:8765/releases?per_page=10"));
-        assert_eq!(local_address("http://10.0.2.2:8765/releases", true).as_deref(), Some("http://10.0.2.2:8765/releases"));
+        assert_eq!(local_address("http://127.0.0.1:8765/releases?per_page=10").as_deref(), Some("http://127.0.0.1:8765/releases?per_page=10"));
         for no in [
             "http://10.0.2.2:8765/releases",
             "https://api.github.com/repos/a/b/releases",
@@ -95,7 +93,7 @@ mod tests {
             "127.0.0.1:8765",
             "",
         ] {
-            assert_eq!(local_address(no, false), None, "{no}");
+            assert_eq!(local_address(no), None, "{no}");
         }
     }
 }
