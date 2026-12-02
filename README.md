@@ -11,9 +11,11 @@ Android (Tauri 2: React + Three.js interface, Rust backend).
 - Home with ambient lights, a 3D mascot and the ring that opens the list of skills.
 - A catalog that adds up the skills of several repositories, reloaded by itself every 30 seconds while open.
 - For each skill: who created it and which repository it comes from.
-- A card for each skill with the description taken from its README and the button to download it.
+- A card for each skill with the description taken from its README (up to the line `<!-- personal:end -->`, if there is one) and the button to download it.
 - Installation that checks the hash of every file and asks for the permissions.
 - Skill updates: on Linux and Android a newer version installs by itself when it comes from the same repository and asks for nothing more (never while the skill is open; it can be turned off in Settings); any other update shows a dot on the skill's icon and «Aggiorna» in the skill.
+- A check of the installed skills' files, on Linux and Android: from Settings the app checks the files on the device against the list made at installation, says which are changed, extra or missing, and reinstalls the skill. It finds files damaged or changed after installation; it does not protect against a program that can already write to the app's data.
+- A notice of the app's own updates, on Linux and Android: at start, at most once a day, the app asks GitHub for the list of its versions and, if there is a newer one, says so on the Home. GitHub receives the device's IP address and the app's version; it can be turned off in Settings. «Scarica» opens the browser: the app downloads and installs nothing by itself.
 - Skills run in an isolated frame, with private storage and network limited to the declared hosts.
 - Profile (editable mascot) and Settings (color, country, repositories).
 - The user's country, derived from the device's language or chosen in Settings: skills read it without asking for permissions.
