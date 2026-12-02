@@ -344,6 +344,8 @@ code {
 
 .update-bar {
   display: grid;
+  /* One column that never grows with what is inside (a long line in the notes). */
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   width: min(100%, 560px);
   padding: 14px 16px;
@@ -376,8 +378,12 @@ code {
   padding: 2px 4px;
   margin-left: -4px;
   border-radius: 8px;
-  color: var(--accent-deep);
+  /* Ink, not the user's colour: with a light one the text would not be readable. */
+  color: var(--ink);
   font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: var(--accent);
+  text-underline-offset: 3px;
   cursor: pointer;
 }
 
@@ -879,13 +885,25 @@ input:disabled {
   margin-top: 10px;
 }
 
-.file-check-summary:empty {
-  display: none;
+/* A live region: it stays in the page while empty, or what arrives in it is not announced. */
+.file-check-summary {
+  margin: 0;
+  font-weight: 600;
 }
 
-.file-check-summary {
-  margin: 0 0 10px;
-  font-weight: 600;
+.file-check-summary:not(:empty) {
+  margin-bottom: 10px;
+}
+
+/* The check's button stays focusable while it works (`aria-disabled`), and its label may
+   wrap when the text is enlarged. */
+.file-check-run .btn {
+  white-space: normal;
+}
+
+.btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: default;
 }
 
 /* The update log: one entry per version, with the skill's own notes under it. */
@@ -923,6 +941,21 @@ input:disabled {
 
 .update-notes p {
   margin: 4px 0;
+}
+
+/* Any other heading the notes may have is text of the same size. */
+.update-notes :is(h1, h4, h5, h6) {
+  margin: 10px 0 2px;
+  font: 700 15px var(--body);
+  letter-spacing: 0;
+}
+
+/* Notes shown as plain text (`renderNotes` when the Markdown cannot be read) wrap like the rest. */
+.update-notes pre {
+  margin: 4px 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- Scheda di una skill ---------- */

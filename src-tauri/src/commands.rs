@@ -320,10 +320,17 @@ pub async fn skill_install(
     };
     let _one_at_a_time = state.install_lock.lock().await;
     // «Reinstalla» showed no permissions: only the installed version again, from the same
-    // repository, with nothing more it may do (`may_reinstall`), and never while it is open.
+    // repository, with nothing more it may do and the same files (`may_reinstall`), and never
+    // while it is open.
     if reinstall.unwrap_or(false) {
         if !may_reinstall(&state, skill, &registry) {
-            return Err(Error::Permission("La versione nel catalogo è cambiata: apri la scheda per vedere che cosa chiede".into()));
+            return Err(Error::Permission(
+                "Nel catalogo questa skill non è più quella installata: aprila nel catalogo; se lì non si aggiorna, disinstallala tenendo i dati e installala di nuovo".into(),
+            ));
+        }
+        // Open now: nothing to download; `while_closed` below holds for the swap itself.
+        if state.open_skill.is_open(&id) {
+            return Err(Error::Permission("Chiudi la skill prima di reinstallarla".into()));
         }
         let icon = icon_alongside(&registry, &entry);
         let prepared = state.installer.prepare(&registry, &entry, progress).await?;
@@ -338,17 +345,11 @@ pub async fn skill_install(
     record_install(&app, &state, &view, skill, icon.await.unwrap_or(None), false)
 }
 
-/// Whether the catalog's version of an installed skill is the installed one again
-/// (`update::is_reinstall`): against the approved manifest, the one on disk, or the copy in
-/// the skill's record when that file is the damaged one.
+/// Whether the catalog's version of an installed skill is the installed one again, file for
+/// file (`file_check::may_reinstall`), and not one bound to another repository.
 fn may_reinstall(state: &AppState, skill: &personal_core::catalog::CatalogEntry, registry: &Registry) -> bool {
-    let id = &skill.entry.manifest.id;
-    let Ok(Some(doc)) = state.store.get(NS_LOCAL, "installed", id) else { return false };
-    let Some(installed) = state.installer.manifest(id).ok().or_else(|| serde_json::from_value::<Manifest>(doc.data["manifest"].clone()).ok()) else {
-        return false;
-    };
     skill.origin_changed.is_none()
-        && personal_core::update::is_reinstall(&installed, doc.data["source"]["label"].as_str(), &skill.entry.manifest, &registry.source().label())
+        && personal_core::file_check::may_reinstall(&state.store, &skill.entry, &registry.source().label()).unwrap_or(false)
 }
 
 /// The skill's icon, read while its files download.
@@ -599,13 +600,15 @@ pub fn app_update_open(app: AppHandle, state: State<'_, AppState>, token: String
 /// suoi dati, senza lapidi: spariscono da qui, e a un altro dispositivo non arriva nulla.
 fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
     store.delete(NS_LOCAL, "installed", id)?;
-    if FILE_CHECK {
-        personal_core::file_check::forget(store, id)?;
-    }
     if delete_data {
         store.drop_namespace(&skill_ns(id))?;
         // Senza più dati, la skill non è più legata a un repository.
         store.delete(NS_APP, "origins", id)?;
+    }
+    // Last, and never the reason the rest is not done: without the skill the list is only
+    // a leftover, and the next install writes a new one.
+    if FILE_CHECK {
+        let _ = personal_core::file_check::forget(store, id);
     }
     Ok(())
 }

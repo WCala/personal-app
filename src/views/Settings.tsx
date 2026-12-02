@@ -31,6 +31,17 @@ export default function Settings({ settings, info, backend, installed, onChange,
   const [openSync, setOpenSync] = useState<"devices" | "skills" | null>(null);
   useBack(openSync !== null, () => setOpenSync(null));
   const [countryError, setCountryError] = useState("");
+  const [updatesError, setUpdatesError] = useState("");
+  // One of the two choices about the app's own updates: if it is not saved, the box goes
+  // back by itself, and the reason is said.
+  const chooseUpdates = async (patch: Partial<SettingsData>) => {
+    setUpdatesError("");
+    try {
+      await onChange(patch);
+    } catch (err) {
+      setUpdatesError(`L'impostazione non è stata salvata. ${err instanceof Error ? err.message : String(err)} Riprova.`);
+    }
+  };
   // Dalle impostazioni di una skill «Indietro» di Android riporta alle Impostazioni.
   useBack(openSkill !== null, () => setOpenSkill(null));
   // Tornando dalle impostazioni di una skill il fuoco riprende dal suo bottone.
@@ -226,10 +237,17 @@ export default function Settings({ settings, info, backend, installed, onChange,
         <div className="field">
           <h2>Aggiornamenti dell'app</h2>
           <label className="check">
-            <input type="checkbox" checked={settings.appUpdates} onChange={(e) => onChange({ appUpdates: e.target.checked })} />
+            <input
+              type="checkbox"
+              checked={settings.appUpdates}
+              aria-describedby="app-updates-help"
+              onChange={(e) => chooseUpdates({ appUpdates: e.target.checked })}
+            />
             Controlla gli aggiornamenti dell'app
           </label>
-          <p className="help">All'avvio, al massimo una volta al giorno. GitHub riceve l'indirizzo IP del dispositivo e la versione dell'app.</p>
+          <p className="help" id="app-updates-help">
+            All'avvio, al massimo una volta al giorno. GitHub riceve l'indirizzo IP del dispositivo e la versione dell'app.
+          </p>
           {/* A stable version is never told about trial ones: the choice exists only on a trial version. */}
           {info.trial && (
             <>
@@ -238,12 +256,21 @@ export default function Settings({ settings, info, backend, installed, onChange,
                   type="checkbox"
                   checked={settings.appPrereleases}
                   disabled={!settings.appUpdates}
-                  onChange={(e) => onChange({ appPrereleases: e.target.checked })}
+                  aria-describedby="app-prereleases-help"
+                  onChange={(e) => chooseUpdates({ appPrereleases: e.target.checked })}
                 />
                 Avvisa anche delle versioni di prova
               </label>
-              <p className="help">La {info.version} è una versione di prova. Senza questo avviso sentirai solo delle versioni stabili.</p>
+              <p className="help" id="app-prereleases-help">
+                La {info.version} è una versione di prova. Se la togli, l'app ti avvisa solo delle versioni stabili.
+                {!settings.appUpdates && " Vale solo con il controllo degli aggiornamenti acceso."}
+              </p>
             </>
+          )}
+          {updatesError && (
+            <p className="notice is-error" role="alert">
+              {updatesError}
+            </p>
           )}
         </div>
       )}

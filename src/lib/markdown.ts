@@ -79,9 +79,23 @@ export function cutReadme(markdown: string): string {
  */
 export const NOTES_TAGS = ["p", "br", "ul", "ol", "li", "strong", "em", "b", "i", "code", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr"];
 
+/** More than 32 quote or list markers at the start of one line: nesting nobody writes by hand. */
+const TOO_DEEP = /^(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)])){33}/m;
+
 export function renderNotes(markdown: string): string {
-  const html = marked.parse(markdown, { async: false, gfm: true }) as string;
-  return DOMPurify.sanitize(html, { ALLOWED_TAGS: NOTES_TAGS, ALLOWED_ATTR: [] });
+  try {
+    if (TOO_DEEP.test(markdown)) throw new Error("too deep");
+    const html = marked.parse(markdown, { async: false, gfm: true }) as string;
+    // `data-*` and `aria-*` pass DOMPurify's attribute list unless they are turned off too.
+    return DOMPurify.sanitize(html, { ALLOWED_TAGS: NOTES_TAGS, ALLOWED_ATTR: [], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false });
+  } catch {
+    // This runs while React draws the app's page, on text the app has saved: an exception
+    // here would leave the page blank at every start. On text nested thousands of times
+    // (`>` or `- ` repeated) `marked` throws where the stack is small, and elsewhere makes
+    // thousands of elements one inside the other: then the notes are shown as plain text.
+    const text = markdown.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return `<pre>${text}</pre>`;
+  }
 }
 
 /**

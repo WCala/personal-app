@@ -32,6 +32,10 @@ struct Found {
 /// is empty; one that cannot be read is an entry itself.
 fn walk(dir: &Path) -> (Vec<Found>, bool) {
     let mut found = Vec::new();
+    // A link in place of the folder itself is not followed either: nothing is there.
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return (found, true);
+    }
     let mut seen = 0;
     let mut whole = true;
     let mut pending = vec![String::new()];
@@ -60,11 +64,12 @@ fn walk(dir: &Path) -> (Vec<Found>, bool) {
     (found, whole)
 }
 
-/// The sha256 and the size of a file, read in pieces.
+/// The sha256 and the size of a file, read in pieces; an error for one larger than any file
+/// of a skill (`MAX_FILE`), which is not read to the end.
 fn fingerprint(path: &Path) -> Result<(String, u64)> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = std::fs::File::open(path)?.take(MAX_FILE as u64 + 1);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut size = 0u64;
@@ -75,6 +80,9 @@ fn fingerprint(path: &Path) -> Result<(String, u64)> {
         }
         hasher.update(&buffer[..n]);
         size += n as u64;
+        if size > MAX_FILE as u64 {
+            return Err(Error::invalid("File troppo grande per una skill"));
+        }
     }
 }
 
@@ -493,6 +501,33 @@ mod tests {
         assert_eq!(found, FileCheck { changed: names(&["assets/app.js"]), extra: names(&["cartella", "letto.txt"]), missing: vec![] });
         let paths: Vec<String> = installer.listing("prova").unwrap().into_iter().map(|f| f.path).collect();
         assert_eq!(paths, ["index.html", "manifest.json"]);
+    }
+
+    // The skill's folder replaced by a link to another one: nothing behind it is walked or
+    // read, and every file of the list is missing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_folder_is_link() {
+        let data = tempfile::tempdir().unwrap();
+        let (installer, list) = installed(data.path()).await;
+        let skill = data.path().join("skills/prova");
+        let moved = data.path().join("altrove");
+        std::fs::rename(&skill, &moved).unwrap();
+        std::fs::write(moved.join("in-piu.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&moved, &skill).unwrap();
+        let found = installer.check("prova", &list).unwrap();
+        assert_eq!(found, FileCheck { missing: names(&["assets/app.js", "index.html", "manifest.json"]), ..Default::default() });
+        assert!(installer.listing("prova").unwrap().is_empty());
+    }
+
+    // A file larger than any file of a skill is not read to the end: no list is made of it.
+    #[tokio::test]
+    async fn listing_huge_file() {
+        let data = tempfile::tempdir().unwrap();
+        let (installer, _) = installed(data.path()).await;
+        let huge = std::fs::File::create(data.path().join("skills/prova/enorme.bin")).unwrap();
+        huge.set_len(MAX_FILE as u64 + 1).unwrap();
+        assert!(installer.listing("prova").is_err());
     }
 
     // A folder filled by someone else: the check stops at `MAX_ENTRIES` entries, and then it

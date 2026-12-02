@@ -175,11 +175,15 @@ pub fn save(store: &Store, now: u64, found: &Found) -> Result<()> {
 }
 
 /// The last check that went well: its time and what it found. Read back as outside input: a
-/// release whose version is not `X.Y.Z` counts as absent.
+/// release whose version is not `X.Y.Z` counts as absent, and its notes are cut and cleaned
+/// again.
 pub fn saved(store: &Store) -> Result<Option<(u64, Found)>> {
     let Some(doc) = store.get(NS_LOCAL, COLLECTION, DOC)? else { return Ok(None) };
     let Some(checked_at) = doc.data["checkedAt"].as_u64() else { return Ok(None) };
-    let release = |name: &str| serde_json::from_value::<Release>(doc.data[name].clone()).ok().filter(|r| is_version(&r.version));
+    let release = |name: &str| {
+        let r = serde_json::from_value::<Release>(doc.data[name].clone()).ok().filter(|r| is_version(&r.version))?;
+        Some(Release { notes: notes(Some(r.notes.clone())), ..r })
+    };
     Ok(Some((checked_at, Found { stable: release("stable"), any: release("any") })))
 }
 
@@ -355,6 +359,7 @@ mod tests {
         }
     }
 
+    // The request asks the app's own repository for ten releases, and nothing else.
     #[test]
     fn request_address() {
         assert_eq!(releases_url(), "https://api.github.com/repos/WCala/personal-app/releases?per_page=10");
@@ -375,6 +380,11 @@ mod tests {
         assert_eq!(saved(&store).unwrap(), Some((5, Found::default())));
         store.put(NS_LOCAL, COLLECTION, DOC, &json!({ "checkedAt": "ieri" })).unwrap();
         assert_eq!(saved(&store).unwrap(), None);
+        // Notes written into the store by something else are cut and cleaned like new ones.
+        let long = json!({ "checkedAt": 5, "any": { "version": "1.0.0", "prerelease": false, "notes": format!("a\u{202E}{}", "b".repeat(MAX_NOTES)), "apk": false } });
+        store.put(NS_LOCAL, COLLECTION, DOC, &long).unwrap();
+        let notes = saved(&store).unwrap().unwrap().1.any.unwrap().notes;
+        assert_eq!((notes.len(), notes.starts_with("ab")), (MAX_NOTES, true));
     }
 
     /// A server on this machine that answers one request with `response` after `wait`, and

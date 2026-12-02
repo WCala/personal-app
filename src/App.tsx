@@ -53,6 +53,8 @@ export default function App() {
   const [appUpdate, setAppUpdate] = useState<AppUpdate | null>(null);
   const [updateLater, setUpdateLater] = useState(false);
   const ring = useRef<HTMLButtonElement>(null);
+  // What had the focus when the catalog was opened from the Settings: it takes it back.
+  const menuOpener = useRef<HTMLElement | null>(null);
   const saveTimer = useRef<number>(0);
 
   const boot = useCallback(async () => {
@@ -180,7 +182,8 @@ export default function App() {
 
   const closeMenu = useCallback(() => {
     setMenu(null);
-    ring.current?.focus();
+    (menuOpener.current?.isConnected ? menuOpener.current : ring.current)?.focus();
+    menuOpener.current = null;
   }, []);
 
   // Da Profilo e Impostazioni «Indietro» riporta alla Home; dalla Home chiude l'app.
@@ -239,7 +242,10 @@ export default function App() {
             backend={backend}
             installed={installed}
             onChange={changeSettings}
-            onOpenCatalog={(id) => setMenu({ origin: centre(), skill: id })}
+            onOpenCatalog={(id) => {
+              menuOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+              setMenu({ origin: centre(), skill: id });
+            }}
           />
         ) : (
           <Home

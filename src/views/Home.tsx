@@ -77,15 +77,15 @@ function UpdateBar({ update, onOpen, onLater }: { update: AppUpdate; onOpen: () 
     try {
       await onOpen();
     } catch (e) {
-      setError(`Il browser non si è aperto. ${e instanceof Error ? e.message : String(e)}`);
+      setError(`Il browser non si è aperto. ${e instanceof Error ? e.message : String(e)} Riprova.`);
     }
   };
   return (
-    <section className="update-bar" aria-label="Aggiornamento dell'app">
-      <p className="update-title">
+    <section className="update-bar" aria-labelledby="update-title">
+      <h2 id="update-title" className="update-title">
         <span className="update-dot" aria-hidden="true" />
         È uscita la versione {update.version}
-      </p>
+      </h2>
       {notes && (
         <details>
           <summary>Che cosa cambia</summary>
