@@ -71,7 +71,7 @@ pub(crate) struct Identity {
 pub(crate) fn random_token() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| Error::invalid("Generatore casuale non disponibile"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(super::message::hex(&bytes))
 }
 
 pub(crate) fn random_secret() -> Result<[u8; 32]> {
@@ -320,6 +320,15 @@ pub fn fingerprint(handshake_hash: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 32 lowercase hex digits, a different one each time.
+    #[test]
+    fn random_token_form() {
+        use crate::sync::message::is_token;
+        let (a, b) = (random_token().unwrap(), random_token().unwrap());
+        assert!(is_token(&a) && is_token(&b), "{a} {b}");
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn la_chiave_privata_non_si_stampa() {
