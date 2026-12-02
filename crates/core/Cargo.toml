@@ -22,9 +22,9 @@ snow = { version = "0.10", default-features = false, features = ["use-curve25519
 tokio = { version = "1", default-features = false, features = ["io-util", "time", "sync", "macros", "rt", "net"] }
 # La stessa versione che porta snow: epoca, generazioni e segreto del codice.
 getrandom = "0.3"
-# La stessa versione che porta snow: il MAC con chiave di BLAKE2s per le etichette della
-# ricerca in rete (fase 3).
-blake2 = { version = "=0.10.6", default-features = false }
+# Già nell'albero (da snow); la versione segue il lockfile: il MAC con chiave di BLAKE2s per
+# le etichette della ricerca in rete (fase 3).
+blake2 = { version = "0.10.6", default-features = false }
 # Already in the tree (from snow, curve25519-dalek, digest); the version follows the
 # lockfile: constant-time comparison of the search labels (`sync/discovery.rs`).
 subtle = { version = "2.6", default-features = false }
@@ -41,8 +41,9 @@ time = { version = "0.3.55", default-features = false }
 # La rete della sincronizzazione (fase 3) c'è solo su Linux: interfacce e socket.
 [target.'cfg(target_os = "linux")'.dependencies]
 if-addrs = "0.13"
-# La stessa versione già nell'albero (da reqwest): SO_REUSEADDR e SO_BROADCAST prima del bind.
-socket2 = "=0.6.5"
+# Già nell'albero (da reqwest e tokio); la versione segue il lockfile: SO_REUSEADDR e
+# SO_BROADCAST prima del bind.
+socket2 = "0.6.5"
 # Already in the tree; the version follows the lockfile: CLOCK_BOOTTIME and getuid for the
 # timer of the pace (`pace.rs`), a clock shared by every process of the user.
 libc = "0.2.191"
