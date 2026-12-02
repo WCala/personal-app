@@ -382,22 +382,18 @@ pub fn local_time(epoch_secs: u64, offset_min: i32) -> Result<(String, String)> 
     if !(-840..=840).contains(&offset_min) {
         return Err(Error::invalid("Fuso orario non valido"));
     }
-    let local = epoch_secs as i64 + i64::from(offset_min) * 60;
-    let (days, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
-    // Dal numero di giorni dall'epoca alla data del calendario gregoriano, contando per
-    // «ere» di 400 anni che iniziano il primo marzo (così il 29 febbraio è l'ultimo giorno).
-    let z = days + 719_468;
-    let (era, day_of_era) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let march_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
-    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let utc_offset = time::UtcOffset::from_whole_seconds(offset_min * 60).expect("within ±14 hours, checked above");
+    // Without `large-dates`, time stops at year 9999.
+    let local = i64::try_from(epoch_secs)
+        .ok()
+        .and_then(|secs| time::OffsetDateTime::from_unix_timestamp(secs).ok())
+        .and_then(|utc| utc.checked_to_offset(utc_offset))
+        .ok_or_else(|| Error::invalid("Data fuori dall'intervallo"))?;
 
-    let date = format!("{year:04}-{month:02}-{day:02}");
+    let (year, month, day) = local.to_calendar_date();
+    let date = format!("{year:04}-{:02}-{day:02}", u8::from(month));
     let (sign, offset) = (if offset_min < 0 { '-' } else { '+' }, offset_min.abs());
-    let time = format!("{:02}:{:02}:{:02}{sign}{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60, offset / 60, offset % 60);
+    let time = format!("{:02}:{:02}:{:02}{sign}{:02}:{:02}", local.hour(), local.minute(), local.second(), offset / 60, offset % 60);
     Ok((format!("{date}T{time}"), date))
 }
 
@@ -907,6 +903,15 @@ mod tests {
         assert!(local_time(0, 841).is_err());
         assert!(local_time(0, -841).is_err());
         assert!(local_time(0, i32::MIN).is_err());
+    }
+
+    // A date past year 9999, or seconds that do not fit, give an error and never a panic.
+    #[test]
+    fn out_of_range() {
+        assert_eq!(local_time(253_402_300_799, 0).unwrap().1, "9999-12-31");
+        for secs in [253_402_300_799, 253_402_300_800, i64::MAX as u64, u64::MAX] {
+            assert!(local_time(secs, 60).is_err(), "{secs}");
+        }
     }
 
     #[test]

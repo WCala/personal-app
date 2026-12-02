@@ -3,7 +3,7 @@
 //! interruttori e conflitti, e il passo che esegue le decisioni di `stato::next`.
 
 use super::identity::{self, Peer};
-use super::message::{is_repository, is_version, skill_id_of, FullRequest, Generation, Item, NsStato, SkillInfo};
+use super::message::{hex, is_repository, is_version, skill_id_of, FullRequest, Generation, Item, NsStato, SkillInfo};
 use super::policy::{Anello, Ctx, Switch, Tipo, Verdict};
 use super::stato::{self, Abbinato, Azione, Esito, Evento, Fatti, Riga, Verdetto};
 use crate::backup::{self, Backup, MAX_BACKUP_BYTES, RAW_VALUE_KEY};
@@ -1103,8 +1103,4 @@ pub(crate) fn write_switch(store: &Store, id: &str, s: &Switch) -> Result<()> {
     }
     store.put(NS_APP, "sync_skill", id, &switch_json(s))?;
     Ok(())
-}
-
-pub(crate) fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }

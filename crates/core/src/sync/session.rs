@@ -149,7 +149,7 @@ fn take_hello(eng: &SyncEngine, peer: &Peer, h: &Hello) -> Result<(Peer, bool), 
     let updated = identity::peer_by_key(&conn, &peer.public)?.ok_or(SyncError::NotPaired)?;
     drop(conn);
     // Ciò che il suo hello cambia per le skill (un'unione che non lo aspetta più).
-    let chiave = data::hex(&peer.public);
+    let chiave = message::hex(&peer.public);
     data::per_tutte(&eng.ambiente(), &Evento::Hello { da: &chiave })?;
     for id in diventate {
         eng.evento(&id, &Evento::DiventaUguale { da: &chiave })?;
@@ -220,7 +220,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<'_, '_, S> {
         let l = &self.eng.opts.limits;
         let (items, bytes) = (l.page_items, l.page_bytes);
         let ctx = self.ctx()?;
-        let peer_hex = data::hex(&self.peer.public);
+        let peer_hex = message::hex(&self.peer.public);
         let mut sent_full = std::collections::HashMap::new();
         for req in self.their.da_ricevere.clone() {
             let mut dopo = req.dopo.clone();

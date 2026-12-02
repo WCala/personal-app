@@ -181,8 +181,24 @@ pub fn is_device_name(name: &str) -> bool {
     has_visible_text(name) && is_shown_as_written(name) && name.chars().count() <= MAX_NAME
 }
 
+/// Lowercase hex: the only form the protocol writes and accepts.
+pub(crate) fn hex(b: &[u8]) -> String {
+    ::hex::encode(b)
+}
+
 fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// Lowercase hex of exactly N bytes: `hex::decode` also accepts uppercase, so the form is
+/// checked first.
+pub(crate) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if !is_hex(s, 2 * N) {
+        return None;
+    }
+    let mut out = [0u8; N];
+    ::hex::decode_to_slice(s, &mut out).ok()?;
+    Some(out)
 }
 
 /// L'epoca di un archivio e la generazione di una skill: 32 cifre esadecimali.
@@ -337,6 +353,18 @@ mod tests {
             generazioni: vec![],
             chiave_ricerca: None,
             stati: vec![],
+        }
+    }
+
+    // The protocol writes and accepts only lowercase hex of the exact length.
+    #[test]
+    fn hex_cases() {
+        assert_eq!(hex(&[0x00, 0xab, 0x7f]), "00ab7f");
+        assert_eq!(unhex::<3>("00ab7f"), Some([0x00, 0xab, 0x7f]));
+        assert!(is_hex("00ab7f", 6));
+        for bad in ["00AB7F", "00aB7f", "00ab7", "00ab7f00", "", "00ab7g", "0xab7f", "00 b7f", "00abé"] {
+            assert_eq!(unhex::<3>(bad), None, "{bad}");
+            assert!(!is_hex(bad, 6), "{bad}");
         }
     }
 

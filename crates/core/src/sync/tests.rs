@@ -688,7 +688,7 @@ fn receive_end_restarts_pages() {
     let mut r = stato::Riga::nuova("skill:note");
     r.fase = stato::Fase::Ricezione;
     r.verso = Some(g('2'));
-    let tel_hex = data::hex(&[1u8; 32]);
+    let tel_hex = message::hex(&[1u8; 32]);
     r.da.insert(tel_hex.clone(), Default::default());
     r.dal_seq = Some(0);
     stato::salva(&store.conn(), &r).unwrap();
@@ -860,7 +860,7 @@ fn writes_during_receive_end() {
         let env = amb(&store);
         let mut conn = store.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let tel = data::hex(&[1u8; 32]);
+        let tel = message::hex(&[1u8; 32]);
         let p = data::passo(&tx, &env, "skill:note", &stato::Evento::Fine { da: &tel, generazione: &g('2') }).unwrap();
         assert!(p.sost.is_some() && !p.backup_fallito);
         tx.commit().unwrap();
@@ -885,7 +885,7 @@ fn pc_in_ricezione() -> (Store, Peer, policy::Ctx, data::Limits) {
     let mut r = stato::Riga::nuova("skill:note");
     r.fase = stato::Fase::Ricezione;
     r.verso = Some(g('2'));
-    r.da.insert(data::hex(&[1u8; 32]), Default::default());
+    r.da.insert(message::hex(&[1u8; 32]), Default::default());
     r.dal_seq = Some(crate::store::last_seq(&store.conn()).unwrap());
     r.appoggio_dal = Some(crate::store::wall_ms());
     stato::salva(&store.conn(), &r).unwrap();
@@ -1116,7 +1116,7 @@ fn removed_sender_keeps_m() {
     let (store, peer, ctx, lim) = pc_in_ricezione();
     store.conn().execute("INSERT INTO sync_appoggio_m (ns, collection, id) VALUES ('skill:note', 'note', 'c')", []).unwrap();
     pagina_completa(&store, &amb(&store), &peer, &ctx, &lim, &[doc("skill:note", "note", "a", json!({ "v": 1 }), "tel000000001")], None, false);
-    let tel = data::hex(&peer.public);
+    let tel = message::hex(&peer.public);
     {
         let env = amb(&store);
         let mut conn = store.conn();

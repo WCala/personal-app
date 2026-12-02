@@ -9,6 +9,7 @@
 
 use personal_core::{Error, Result};
 use std::sync::Mutex;
+use subtle::ConstantTimeEq;
 
 #[derive(Default)]
 pub struct Session {
@@ -29,10 +30,8 @@ impl Session {
 
     pub fn check(&self, token: &str) -> Result<()> {
         let t = self.token.lock().unwrap();
-        let ok = t.as_deref().is_some_and(|expected| {
-            expected.len() == token.len()
-                && expected.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-        });
+        // The length of the key is not a secret: `ct_eq` returns false at once if it differs.
+        let ok = t.as_deref().is_some_and(|expected| expected.as_bytes().ct_eq(token.as_bytes()).into());
         if ok { Ok(()) } else { Err(Error::Permission("sessione non valida".into())) }
     }
 
@@ -57,5 +56,21 @@ mod tests {
         s.reset();
         assert!(s.check(&t).is_err(), "la vecchia chiave non vale più");
         assert_ne!(s.claim().unwrap(), t);
+    }
+
+    // Only the exact key passes: one changed character, a different length or no key
+    // claimed yet are all refused.
+    #[test]
+    fn check_cases() {
+        let s = Session::default();
+        assert!(s.check("x").is_err(), "no key claimed");
+        let t = s.claim().unwrap();
+        s.check(&t).unwrap();
+        let mut wrong = t.clone().into_bytes();
+        wrong[t.len() - 1] ^= 1;
+        assert!(s.check(std::str::from_utf8(&wrong).unwrap()).is_err(), "same length, one bit off");
+        assert!(s.check(&t[..t.len() - 1]).is_err(), "shorter");
+        assert!(s.check(&format!("{t}0")).is_err(), "longer");
+        assert!(s.check("").is_err());
     }
 }
