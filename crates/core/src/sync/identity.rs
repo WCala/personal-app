@@ -324,8 +324,9 @@ mod tests {
     // 32 lowercase hex digits, a different one each time.
     #[test]
     fn random_token_form() {
+        use crate::sync::message::is_token;
         let (a, b) = (random_token().unwrap(), random_token().unwrap());
-        assert!(super::super::message::is_token(&a) && super::super::message::is_token(&b), "{a} {b}");
+        assert!(is_token(&a) && is_token(&b), "{a} {b}");
         assert_ne!(a, b);
     }
 
