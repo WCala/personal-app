@@ -1,5 +1,7 @@
 import type { Manifest } from "./types";
 
+const READ_NOTIFICATIONS = "Leggere le notifiche delle app che sceglierai";
+
 const PLATFORM_NAMES: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "macOS", android: "Android" };
 
 /** I permessi di una skill, detti in parole semplici. Vuoto = non chiede nulla di particolare. */
@@ -14,7 +16,7 @@ export function describePermissions(m: Manifest): string[] {
     );
   }
   if (m.permissions.includes("notifications")) {
-    out.push("Leggere le notifiche delle app che sceglierai");
+    out.push(READ_NOTIFICATIONS);
   }
   return out;
 }
@@ -39,7 +41,7 @@ export function describeChanges(installed: Manifest, next: Manifest): string[] {
     else if (after < before) out.push(`Chiedere a ${domain} ogni ${seconds(after)} invece di ${before}`);
   }
   if (next.permissions.includes("notifications") && !installed.permissions.includes("notifications")) {
-    out.push("Leggere le notifiche delle app che sceglierai");
+    out.push(READ_NOTIFICATIONS);
   }
   return out;
 }

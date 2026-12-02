@@ -93,13 +93,13 @@ pub fn next_hop(from: &Url, location: Option<&str>, allow: &[String]) -> Result<
 /// token or a key for one host never reaches another. When the body is dropped (a 303, or a
 /// POST turned into GET) the `content-*` go too, on any host.
 pub fn hop_headers(headers: &BTreeMap<String, String>, from: &Url, to: &Url, body_dropped: bool) -> BTreeMap<String, String> {
-    let same_host = from.host_str().map(str::to_ascii_lowercase) == to.host_str().map(str::to_ascii_lowercase);
+    // `Url` already gives the host of an https address in lowercase.
+    let same_host = from.host_str() == to.host_str();
     headers
         .iter()
         .filter(|(k, _)| {
             let name = k.to_ascii_lowercase();
-            let content = name.starts_with("content-");
-            if content {
+            if name.starts_with("content-") {
                 !body_dropped
             } else {
                 same_host || matches!(name.as_str(), "accept" | "accept-language")
