@@ -54,6 +54,14 @@
     });
   }
 
+  // A refusal of the app: the message, and for `net.*` the code and the wait in ms.
+  function refusal(msg) {
+    var error = new Error(msg.error || "Richiesta non riuscita");
+    if (typeof msg.code === "string") error.code = msg.code;
+    if (typeof msg.retryAfterMs === "number") error.retryAfterMs = msg.retryAfterMs;
+    return error;
+  }
+
   function applyTheme(theme) {
     if (!theme) return;
     var root = document.documentElement;
@@ -73,7 +81,7 @@
       if (!entry) return;
       pending.delete(msg.id);
       if (msg.ok) entry.resolve(msg.result);
-      else entry.reject(new Error(msg.error || "Richiesta non riuscita"));
+      else entry.reject(refusal(msg));
       return;
     }
     if (msg.event === "theme") {
@@ -188,6 +196,8 @@
        * hosts as `fetch`.
        */
       sinceLastFetch: function (url) { return call("net.sinceLastFetch", { url: String(url) }); },
+      // An image from a host in `net.allow`, as `{ dataUrl, type, bytes }`; the app checks it.
+      image: function (url) { return call("net.image", { url: String(url) }); },
     },
 
     app: {

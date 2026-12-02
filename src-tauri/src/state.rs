@@ -93,6 +93,8 @@ pub struct AppState {
     pub opens: OpenLimiter,
     /// When each skill last started a request to each host, for `net.sinceLastFetch`.
     pub fetch_clock: personal_core::fetch_clock::FetchClock,
+    /// The turns of the domains a skill paces (`net.pace`, `pace.rs`).
+    pub pace: personal_core::pace::Pace,
     /// One install at a time, by hand or automatic: they share the temporary folder.
     pub install_lock: tauri::async_runtime::Mutex<()>,
     /// Automatic updates that failed in this run, (id, version): not downloaded again until
@@ -134,11 +136,12 @@ impl AppState {
             _lock: lock,
             store: Arc::new(store),
             installer: Installer::new(data_dir.join("skills"))?,
-            net: personal_core::net::client()?,
+            net: personal_core::net::skill_client(skills_resolver())?,
             session: Session::default(),
             open_skill: OpenSkill::default(),
             opens: OpenLimiter::default(),
             fetch_clock: personal_core::fetch_clock::FetchClock::new(std::time::Instant::now()),
+            pace: personal_core::pace::Pace::for_this_device(),
             install_lock: tauri::async_runtime::Mutex::new(()),
             failed_updates: Default::default(),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
@@ -340,4 +343,17 @@ mod tests {
         let many: Vec<String> = (0..30).map(|i| format!("u/r{i}")).collect();
         assert_eq!(registries_from(Some(&json!({ "registries": many }))).len(), 20);
     }
+}
+
+/// The resolver of the skills' requests. In development builds only, `PERSONAL_E2E_RETE=nessuna`
+/// gives the tests one that answers no name: nothing a skill asks can leave the machine. The
+/// program that is distributed does not contain it (`app:rilascio` checks the name).
+fn skills_resolver() -> personal_core::public_ip::PublicOnly {
+    #[cfg(debug_assertions)]
+    if std::env::var("PERSONAL_E2E_RETE").as_deref() == Ok("nessuna") {
+        return personal_core::public_ip::PublicOnly::with_lookup(|host: String| async move {
+            Err(std::io::Error::other(format!("prova: nessuna rete per {host}")))
+        });
+    }
+    personal_core::public_ip::PublicOnly::system()
 }

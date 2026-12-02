@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { backendError } from "./backend-error";
 import type { AppInfo, Backend, Catalog, Installed, StoreChange } from "./types";
 
 // La chiave di sessione viene consegnata una sola volta per caricamento della pagina,
@@ -28,7 +29,7 @@ async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise
   try {
     return await invoke<T>(cmd, { token: await session, ...args });
   } catch (e) {
-    throw new Error(typeof e === "string" ? e : (e as Error)?.message ?? "Operazione non riuscita");
+    throw backendError(e);
   }
 }
 
@@ -57,6 +58,7 @@ export const backend: Backend = {
   uninstall: (id, deleteData) => call("skill_uninstall", { id, deleteData }),
   skillsUpdate: (refresh) => call("skills_update", { refresh }),
   skillUpdateNotice: (id) => call("skill_update_notice", { id }),
+  skillUpdateLog: (id) => call("skill_update_log", { id }),
   // Lo scarto dal tempo universale, in minuti a est: il backend non conosce il fuso del dispositivo.
   exportSkill: (id) => call("skill_export", { id, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   importSkill: (id, mode, originTicket) => call("skill_import", { id, mode, originTicket: originTicket ?? null }),

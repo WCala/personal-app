@@ -12,6 +12,7 @@ const COMMANDS: &[&str] = &[
     "skill_install",
     "skills_update",
     "skill_update_notice",
+    "skill_update_log",
     "skill_uninstall",
     "skill_export",
     "skill_import",

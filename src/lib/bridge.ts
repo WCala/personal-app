@@ -102,7 +102,9 @@ export function attachBridge(
     );
     if (!outcome.current) return;
     const reply = { id: msg.id, doc };
-    send(outcome.ok ? { ...reply, ok: true, result: outcome.result } : { ...reply, ok: false, error: outcome.error });
+    // A refusal of `net.*` carries its code and wait with the message (`inflight.ts`, `refusal`).
+    const { current: _current, ...answer } = outcome;
+    send({ ...reply, ...answer });
   };
   window.addEventListener("message", onMessage);
 

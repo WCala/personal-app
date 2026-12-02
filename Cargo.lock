@@ -2825,7 +2825,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "personal"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "http",
  "personal-core",
@@ -2844,12 +2844,13 @@ dependencies = [
 
 [[package]]
 name = "personal-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "blake2",
  "getrandom 0.3.4",
  "if-addrs",
+ "libc",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",

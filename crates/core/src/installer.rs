@@ -71,6 +71,23 @@ impl Installer {
         Ok(m)
     }
 
+    /// A text file of the installed skill (`path` inside its folder), its first `max` bytes
+    /// as text; `None` when the skill has no such file.
+    pub fn text_file(&self, id: &str, path: &str, max: usize) -> Result<Option<String>> {
+        use std::io::Read;
+        if !is_safe_path(path) {
+            return Err(Error::invalid("Percorso non valido"));
+        }
+        let file = match std::fs::File::open(self.dir(id)?.join(path)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(max as u64).read_to_end(&mut bytes)?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
     pub fn is_present(&self, id: &str, version: &str) -> bool {
         self.manifest(id).map(|m| m.version == version).unwrap_or(false)
     }
@@ -277,5 +294,22 @@ mod tests {
         left.sort();
         assert_eq!(left, ["nota", "prova"]);
         assert_eq!(std::fs::read_to_string(skills.join("prova/index.html")).unwrap(), "vecchia");
+    }
+
+    // A text file of an installed skill: its first bytes; none when missing; never outside
+    // the skill's folder.
+    #[test]
+    fn text_file() {
+        let data = tempfile::tempdir().unwrap();
+        let skills = data.path().join("skills");
+        std::fs::create_dir_all(skills.join("prova")).unwrap();
+        std::fs::write(skills.join("prova/NOVITA.md"), "## 1.0.1\n- Una cosa").unwrap();
+        std::fs::write(skills.join("segreto.md"), "no").unwrap();
+        let installer = Installer::new(&skills).unwrap();
+        assert_eq!(installer.text_file("prova", "NOVITA.md", 1024).unwrap().as_deref(), Some("## 1.0.1\n- Una cosa"));
+        assert_eq!(installer.text_file("prova", "NOVITA.md", 8).unwrap().as_deref(), Some("## 1.0.1"));
+        assert_eq!(installer.text_file("prova", "README.md", 1024).unwrap(), None);
+        assert!(installer.text_file("prova", "../segreto.md", 1024).is_err());
+        assert!(installer.text_file("../skills", "segreto.md", 1024).is_err());
     }
 }

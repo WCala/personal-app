@@ -738,6 +738,43 @@ input:disabled {
   color: #8c1d18;
 }
 
+/* The update log: one entry per version, with the skill's own notes under it. */
+.update-log li {
+  align-items: start;
+  padding: 12px 16px;
+}
+
+.update-notes {
+  margin-top: 8px;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.update-notes h2,
+.update-notes h3 {
+  margin: 10px 0 2px;
+  font-size: 15px;
+}
+
+.update-notes ul,
+.update-notes ol {
+  margin: 4px 0;
+  padding-left: 1.25em;
+}
+
+/* The notes are a plain text list, not rows of the log (`.repos li`). */
+.update-notes li {
+  display: list-item;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.update-notes p {
+  margin: 4px 0;
+}
+
 /* ---------- Scheda di una skill ---------- */
 
 .detail-head {

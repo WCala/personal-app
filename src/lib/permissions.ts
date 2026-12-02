@@ -1,5 +1,7 @@
 import type { Manifest } from "./types";
 
+const READ_NOTIFICATIONS = "Leggere le notifiche delle app che sceglierai";
+
 const PLATFORM_NAMES: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "macOS", android: "Android" };
 
 /** I permessi di una skill, detti in parole semplici. Vuoto = non chiede nulla di particolare. */
@@ -14,7 +16,32 @@ export function describePermissions(m: Manifest): string[] {
     );
   }
   if (m.permissions.includes("notifications")) {
-    out.push("Leggere le notifiche delle app che sceglierai");
+    out.push(READ_NOTIFICATIONS);
+  }
+  return out;
+}
+
+/**
+ * What an update would let the skill do that the installed version could not, in plain words:
+ * new sites, new permissions, a pace (`net.pace`) that is looser. Only these: the other
+ * changes that make `same_or_fewer_permissions` (`crates/core/src/update.rs`) ask (`kind`,
+ * `requires`, `provides`) are not described, and the dialog shows only the full list.
+ * Empty when nothing of these widens.
+ */
+export function describeChanges(installed: Manifest, next: Manifest): string[] {
+  const out: string[] = [];
+  const oldHosts = new Set((installed.permissions.includes("net") ? installed.net?.allow ?? [] : []).map((h) => h.toLowerCase()));
+  const added = next.permissions.includes("net") ? (next.net?.allow ?? []).filter((h) => !oldHosts.has(h.toLowerCase())) : [];
+  if (added.length) out.push(`Collegarsi anche a ${added.join(", ")}`);
+  const seconds = (n: number) => `${n} ${n === 1 ? "secondo" : "secondi"}`;
+  const newPace = next.net?.pace ?? {};
+  for (const [domain, before] of Object.entries(installed.net?.pace ?? {})) {
+    const after = newPace[domain];
+    if (after === undefined) out.push(`Chiedere a ${domain} senza più aspettare ${seconds(before)} tra una richiesta e l'altra`);
+    else if (after < before) out.push(`Chiedere a ${domain} ogni ${seconds(after)} invece di ${before}`);
+  }
+  if (next.permissions.includes("notifications") && !installed.permissions.includes("notifications")) {
+    out.push(READ_NOTIFICATIONS);
   }
   return out;
 }

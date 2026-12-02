@@ -46,6 +46,19 @@ export function renderReadme(markdown: string, baseUrl: string | null): string {
 }
 
 /**
+ * What changed in a skill (its `NOVITA.md`): text written by others, shown in the app's own
+ * Settings. Nothing in it may load or open anything: only a short list of text tags, with no
+ * attributes at all (no `src`, `href`, `background`, `style`…); links and images keep only
+ * their text.
+ */
+export const NOTES_TAGS = ["p", "br", "ul", "ol", "li", "strong", "em", "b", "i", "code", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr"];
+
+export function renderNotes(markdown: string): string {
+  const html = marked.parse(markdown, { async: false, gfm: true }) as string;
+  return DOMPurify.sanitize(html, { ALLOWED_TAGS: NOTES_TAGS, ALLOWED_ATTR: [] });
+}
+
+/**
  * Puts every table in its own box that scrolls sideways, so a wide table never widens the
  * page. The box takes focus, so the keyboard can scroll it too; with more than one table
  * each box gets its own name. Runs after DOMPurify: the class and attributes are the app's,

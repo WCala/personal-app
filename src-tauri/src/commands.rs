@@ -12,7 +12,7 @@ use personal_core::net::NetRequest;
 use personal_core::settings;
 use personal_core::update::UpdatePlan;
 use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
-use personal_core::{Error, Result};
+use personal_core::{error::NetCode, Error, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -420,6 +420,7 @@ async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView,
         return Ok(false);
     }
     let registry = &view.repos[skill.source];
+    let from = state.installer.manifest(id)?.version;
     let icon = icon_alongside(registry, &skill.entry);
     let prepared = state.installer.prepare(registry, &skill.entry, |_, _| {}).await?;
     let icon = icon.await.unwrap_or(None);
@@ -428,7 +429,26 @@ async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView,
         Some(result) => result?,
     }
     record_install(app, state, view, skill, icon, true)?;
+    // What changed by itself, and from where (`update.rs`, `local/aggiornamenti`).
+    use personal_core::update::{changes_between, log_update, LoggedUpdate, CHANGES_FILE};
+    let to = skill.entry.manifest.version.clone();
+    let fingerprint = skill.entry.files.iter().find(|f| f.path == "manifest.json").map(|f| f.sha256.clone()).unwrap_or_default();
+    // The skill's own words on what changed, kept with the entry (the file may change later).
+    // The update is already in place: a log that cannot be written does not make it fail.
+    let changes = state.installer.text_file(id, CHANGES_FILE, 256 * 1024).ok().flatten().map(|t| changes_between(&t, &from, &to)).unwrap_or_default();
+    let entry = LoggedUpdate { skill: id.clone(), da: from, a: to, data: wall_ms(), repository: personal_core::registry::portable_origin_with(&registry.source().label(), true).unwrap_or_else(|| registry.source().label()), impronta: fingerprint, novita: changes };
+    if let Err(e) = log_update(&state.store, &entry) {
+        eprintln!("[update] {id}: log not written: {e}");
+    }
     Ok(true)
+}
+
+/// The automatic updates of a skill on this device, newest first (`update.rs`): for its
+/// settings page.
+#[tauri::command]
+pub fn skill_update_log(state: State<'_, AppState>, token: String, id: String) -> Result<Value> {
+    state.session.check(&token)?;
+    Ok(json!(personal_core::update::update_log(&state.store, &id)?))
 }
 
 /// The version a skill was updated to by itself, once: the first opening after the update
@@ -701,9 +721,29 @@ struct OpenParams {
 /// The same check for `net.fetch` and `net.sinceLastFetch`.
 fn allowed_url(manifest: &Manifest, raw: &str) -> Result<tauri::Url> {
     if !manifest.has_permission("net") {
-        return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()));
+        return Err(Error::Permission("questa skill non ha chiesto l'accesso alla rete".into()).coded(NetCode::Permission));
     }
     personal_core::net::check_url(raw, &manifest.net.allow)
+}
+
+/// The skill's network rules, with each paced domain at the strictest seconds declared for it
+/// by the skills installed here (`pace::strictest`): two skills on the same site keep the
+/// stricter rule. A manifest that cannot be read is left out.
+fn paced_net(state: &AppState, manifest: &Manifest) -> personal_core::manifest::NetPolicy {
+    let mut net = manifest.net.clone();
+    if net.pace.is_empty() {
+        return net;
+    }
+    let others: Vec<Manifest> = state
+        .store
+        .list(NS_LOCAL, "installed", None, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.id != manifest.id)
+        .filter_map(|d| state.installer.manifest(&d.id).ok())
+        .collect();
+    net.pace = personal_core::pace::strictest(&manifest.net.pace, others.iter().map(|m| &m.net.pace));
+    net
 }
 
 #[derive(Deserialize)]
@@ -823,6 +863,9 @@ pub async fn skill_call(
     #[cfg(all(target_os = "linux", debug_assertions))]
     crate::sync::opened(&skill_id);
 
+    // The start of a request of `net.*` (and of each redirect), for `net.sinceLastFetch`.
+    let started = |url: &tauri::Url| state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
+
     match method.as_str() {
         "storage.get" => {
             let p: StorageParams = serde_json::from_value(params)?;
@@ -847,11 +890,19 @@ pub async fn skill_call(
             Ok(json!(state.store.list(&ns, &p.collection, p.prefix.as_deref(), p.limit)?))
         }
         "net.fetch" => {
+            let net = paced_net(&state, &manifest);
             let req: NetRequest = serde_json::from_value(params)?;
             // The start of the request, for `net.sinceLastFetch`; only to an allowed host.
-            let url = allowed_url(&manifest, &req.url)?;
-            state.fetch_clock.record(&skill_id, url.host_str().unwrap_or_default(), std::time::Instant::now());
-            Ok(json!(personal_core::net::fetch(&state.net, req, &manifest.net.allow).await?))
+            allowed_url(&manifest, &req.url)?;
+            Ok(json!(personal_core::net::fetch_noting(&state.net, req, &net, &state.pace, &started).await?))
+        }
+        // An image as a `data:` address: the checks of `net.fetch`, 2 MB, 15 s, the type read
+        // from the bytes (`personal_core::net::image`).
+        "net.image" => {
+            let net = paced_net(&state, &manifest);
+            let p: OpenParams = serde_json::from_value(params)?;
+            allowed_url(&manifest, &p.url)?;
+            Ok(json!(personal_core::net::image_noting(&state.net, &p.url, &net, &state.pace, &started).await?))
         }
         // Milliseconds since this skill last started a request to that host on this device
         // (`fetch_clock.rs`): the same permission and hosts as `net.fetch`.
@@ -864,7 +915,8 @@ pub async fn skill_call(
         "app.openExternal" => {
             use tauri_plugin_opener::OpenerExt;
             let p: OpenParams = serde_json::from_value(params)?;
-            let url = allowed_url(&manifest, &p.url)?;
+            // The codes are a contract of `net.*` only: here the refusal stays as it was.
+            let url = allowed_url(&manifest, &p.url).map_err(Error::without_code)?;
             state.opens.check(&skill_id, std::time::Instant::now())?;
             app.opener()
                 .open_url(url.as_str(), None::<&str>)
@@ -913,21 +965,21 @@ mod tests {
     // A skill opens only https links to its own hosts.
     #[test]
     fn open_external_own_https_hosts() {
-        let m = manifest(&["net"], &["www.allkeyshop.com"]);
-        let url = allowed_url(&m, "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS").unwrap();
-        assert_eq!(url.as_str(), "https://www.allkeyshop.com/redirection/offer/eur/1?merchant=2&coupon=AKS");
+        let m = manifest(&["net"], &["www.personal-prova.invalid"]);
+        let url = allowed_url(&m, "https://www.personal-prova.invalid/pagina/1?negozio=2&codice=PROVA").unwrap();
+        assert_eq!(url.as_str(), "https://www.personal-prova.invalid/pagina/1?negozio=2&codice=PROVA");
     }
 
     // Links outside the declared hosts are rejected.
     #[test]
     fn open_external_undeclared_host() {
-        let m = manifest(&["net"], &["www.allkeyshop.com"]);
+        let m = manifest(&["net"], &["www.personal-prova.invalid"]);
         for bad in [
-            "http://www.allkeyshop.com/",
+            "http://www.personal-prova.invalid/",
             "https://example.com/",
-            "https://www.allkeyshop.com.evil.net/",
-            "https://user:pw@www.allkeyshop.com/",
-            "https://www.allkeyshop.com:8443/",
+            "https://www.personal-prova.invalid.evil.net/",
+            "https://user:pw@www.personal-prova.invalid/",
+            "https://www.personal-prova.invalid:8443/",
             "https://127.0.0.1/",
             "file:///etc/passwd",
             "javascript:alert(1)",
@@ -1351,8 +1403,8 @@ mod tests {
     #[test]
     fn senza_il_permesso_net_non_si_apre_niente() {
         // L'host è in elenco: a fermare la richiesta deve essere proprio il permesso mancante.
-        let m = manifest(&[], &["www.allkeyshop.com"]);
-        let errore = allowed_url(&m, "https://www.allkeyshop.com/").unwrap_err();
+        let m = manifest(&[], &["www.personal-prova.invalid"]);
+        let errore = allowed_url(&m, "https://www.personal-prova.invalid/").unwrap_err();
         assert!(errore.to_string().contains("non ha chiesto l'accesso alla rete"), "{errore}");
     }
 }

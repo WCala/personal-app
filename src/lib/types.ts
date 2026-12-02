@@ -24,7 +24,7 @@ export type Manifest = {
   entry: string;
   icon?: string | null;
   permissions: string[];
-  net?: { allow: string[] };
+  net?: { allow: string[]; pace?: Record<string, number> };
   platforms: string[];
   requires?: string[];
   provides?: { id: string; description: string }[];
@@ -167,6 +167,8 @@ export interface Backend {
   skillsUpdate(refresh: boolean): Promise<SkillUpdates>;
   /** The version a skill was updated to by itself, once (then it is gone). */
   skillUpdateNotice(id: string): Promise<string | null>;
+  /** The automatic updates of a skill on this device, newest first. */
+  skillUpdateLog(id: string): Promise<LoggedUpdate[]>;
   /** Il file lo sceglie l'utente nella finestra del sistema. `null` se annulla. */
   exportSkill(id: string): Promise<ExportOutcome | null>;
   importSkill(id: string, mode: ImportMode, originTicket?: string): Promise<ImportResult | null>;
@@ -183,3 +185,18 @@ export interface Backend {
   /** `sync-status` (rileggere lo stato) e `sync-pair-request` (solo l'id). */
   onSyncEvent(cb: (name: "sync-status" | "sync-pair-request", id: number | null) => void): () => void;
 }
+
+/** One automatic update of a skill (`local/aggiornamenti`, `crates/core/src/update.rs`). */
+export type LoggedUpdate = {
+  skill: string;
+  /** The version before and after. */
+  da: string;
+  a: string;
+  /** When, in milliseconds since 1970. */
+  data: number;
+  repository: string;
+  /** The sha256 of the catalog's manifest.json that was installed. */
+  impronta: string;
+  /** What changed, from the skill's `NOVITA.md`: Markdown, maybe empty. */
+  novita: string;
+};
