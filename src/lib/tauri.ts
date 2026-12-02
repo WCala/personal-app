@@ -44,12 +44,12 @@ export const backend: Backend = {
   catalogIcon: (id) => call("catalog_icon", { id }),
   installed: () => call<Installed[]>("installed_list"),
 
-  async install(id, onProgress, allowOriginChange = false, withoutAsking = false) {
+  async install(id, onProgress, allowOriginChange = false, withoutAsking = false, reinstall = false) {
     const stop = await listen<{ id: string; done: number; total: number }>("install-progress", (e) => {
       if (e.payload.id === id) onProgress(e.payload.done, e.payload.total);
     });
     try {
-      return await call<Installed>("skill_install", { id, allowOriginChange, withoutAsking });
+      return await call<Installed>("skill_install", { id, allowOriginChange, withoutAsking, reinstall });
     } finally {
       stop();
     }
@@ -59,6 +59,9 @@ export const backend: Backend = {
   skillsUpdate: (refresh) => call("skills_update", { refresh }),
   skillUpdateNotice: (id) => call("skill_update_notice", { id }),
   skillUpdateLog: (id) => call("skill_update_log", { id }),
+  verifySkills: () => call("skill_verify"),
+  appUpdateCheck: () => call("app_update_check"),
+  appUpdateOpen: () => call("app_update_open"),
   // Lo scarto dal tempo universale, in minuti a est: il backend non conosce il fuso del dispositivo.
   exportSkill: (id) => call("skill_export", { id, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   importSkill: (id, mode, originTicket) => call("skill_import", { id, mode, originTicket: originTicket ?? null }),

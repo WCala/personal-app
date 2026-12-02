@@ -87,6 +87,12 @@ export type AppInfo = {
   registryLocked: boolean;
   /** skill:// serves only the skill the app opened (`skillOpen`): Linux and Android. */
   openSkillOnly: boolean;
+  /** The files of the installed skills can be checked here (`verifySkills`): Linux and Android. */
+  fileCheck?: boolean;
+  /** The app looks for its own updates here (`appUpdateCheck`): Linux and Android. */
+  appUpdates?: boolean;
+  /** The version in use is a trial one (`0.y.z`): it may be told about pre-releases too. */
+  trial?: boolean;
   /** Le pagine «Dispositivi» e «Sincronizzazioni» ci sono (fino alla fase 4: solo in sviluppo). */
   syncPages?: boolean;
   /** La sincronizzazione funziona qui (fino alla fase 4: sviluppo su Linux). */
@@ -94,7 +100,16 @@ export type AppInfo = {
 };
 
 /** `country`: il paese scelto dall'utente; `null` = quello del dispositivo. */
-export type Settings = { accent: string; registries: string[]; country: string | null; autoUpdate: boolean };
+export type Settings = {
+  accent: string;
+  registries: string[];
+  country: string | null;
+  autoUpdate: boolean;
+  /** Look for newer versions of the app at start. */
+  appUpdates: boolean;
+  /** Tell about trial versions of the app too (only a trial version shows the choice). */
+  appPrereleases: boolean;
+};
 
 /** Il catalogo proposto finché l'utente non sceglie i suoi repository. Lo stesso valore è in `src-tauri/src/state.rs`. */
 export const DEFAULT_REGISTRY = "WCala/personal-skills";
@@ -141,7 +156,27 @@ export interface StoredSettings {
   registries: string[] | null;
   /** Update skills by themselves when nothing they may do changes; `null`: never chosen, on. */
   autoUpdate?: boolean | null;
+  /** `null`: never chosen, on. */
+  appUpdates?: boolean | null;
+  appPrereleases?: boolean | null;
 }
+
+/**
+ * What the check of an installed skill's files found (`crates/core/src/file_check.rs`).
+ * `unknown`: no list for the installed version, so nothing to compare with. The names are
+ * paths inside the skill's folder, at most 20 per kind; `more` counts the ones left out.
+ */
+export type FileCheck = {
+  id: string;
+  state: "ok" | "differs" | "unknown";
+  changed: string[];
+  extra: string[];
+  missing: string[];
+  more: number;
+};
+
+/** A newer version of the app. `download`: what «Scarica» opens, the package or the release's page. */
+export type AppUpdate = { version: string; notes: string; download: "apk" | "page" };
 
 export interface Backend {
   info(): Promise<AppInfo>;
@@ -161,7 +196,15 @@ export interface Backend {
     allowOriginChange?: boolean,
     /** The card did not ask for the permissions because the update was judged automatic. */
     withoutAsking?: boolean,
+    /** The installed version again: the backend refuses if the catalog's may do anything more. */
+    reinstall?: boolean,
   ): Promise<Installed>;
+  /** Checks the files of every installed skill against the list made when it was installed. */
+  verifySkills(): Promise<FileCheck[]>;
+  /** Looks for a newer version of the app when it is due; the notice to show, if any. */
+  appUpdateCheck(): Promise<AppUpdate | null>;
+  /** Opens the download of the version in the notice in the system browser. */
+  appUpdateOpen(): Promise<void>;
   uninstall(id: string, deleteData: boolean): Promise<void>;
   /** Updates the skills that may update by themselves; `refresh` reads the catalog again. */
   skillsUpdate(refresh: boolean): Promise<SkillUpdates>;

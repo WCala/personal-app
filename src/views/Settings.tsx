@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import FileCheck from "../components/FileCheck";
 import SkillIcon from "../components/SkillIcon";
 import { ACCENTS } from "../lib/color";
 import { COUNTRIES, countryInUse, countryName } from "../lib/countries";
@@ -14,6 +15,8 @@ type Props = {
   backend: Backend;
   installed: Installed[];
   onChange: (patch: Partial<SettingsData>) => Promise<void>;
+  /** Opens a skill's card in the catalog. */
+  onOpenCatalog: (id: string) => void;
 };
 
 const PLATFORMS: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "macOS", android: "Android", browser: "Anteprima nel browser" };
@@ -21,7 +24,7 @@ const PLATFORMS: Record<string, string> = { windows: "Windows", linux: "Linux", 
 const describe = (s: SourceStatus) =>
   s.ok ? `${s.name ? s.name + ". " : ""}${s.count === 1 ? "1 skill" : `${s.count} skill`}` : `Non si carica. ${s.error ?? ""}`;
 
-export default function Settings({ settings, info, backend, installed, onChange }: Props) {
+export default function Settings({ settings, info, backend, installed, onChange, onOpenCatalog }: Props) {
   // La skill di cui si stanno guardando le impostazioni, se una è aperta.
   const [openSkill, setOpenSkill] = useState<string | null>(null);
   // «Dispositivi» o «Sincronizzazioni», se una delle due è aperta.
@@ -218,6 +221,33 @@ export default function Settings({ settings, info, backend, installed, onChange 
         </div>
       )}
 
+      {/* Only where it can be tried (Linux and Android). */}
+      {info.appUpdates && (
+        <div className="field">
+          <h2>Aggiornamenti dell'app</h2>
+          <label className="check">
+            <input type="checkbox" checked={settings.appUpdates} onChange={(e) => onChange({ appUpdates: e.target.checked })} />
+            Controlla gli aggiornamenti dell'app
+          </label>
+          <p className="help">All'avvio, al massimo una volta al giorno. GitHub riceve l'indirizzo IP del dispositivo e la versione dell'app.</p>
+          {/* A stable version is never told about trial ones: the choice exists only on a trial version. */}
+          {info.trial && (
+            <>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={settings.appPrereleases}
+                  disabled={!settings.appUpdates}
+                  onChange={(e) => onChange({ appPrereleases: e.target.checked })}
+                />
+                Avvisa anche delle versioni di prova
+              </label>
+              <p className="help">La {info.version} è una versione di prova. Senza questo avviso sentirai solo delle versioni stabili.</p>
+            </>
+          )}
+        </div>
+      )}
+
       {withSettings.length > 0 && (
         <div className="field">
           <h2>Impostazioni delle skill</h2>
@@ -232,6 +262,8 @@ export default function Settings({ settings, info, backend, installed, onChange 
           </div>
         </div>
       )}
+
+      {info.fileCheck && <FileCheck backend={backend} installed={installed} onOpenCatalog={onOpenCatalog} />}
 
       <div className="field">
         <h2>Sincronizzazione tra dispositivi</h2>

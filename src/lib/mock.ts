@@ -4,7 +4,7 @@
 // sull'interfaccia; i controlli veri (impronte dei file, permessi, isolamento) stanno nel
 // backend Rust.
 
-import { SKILL_SETTINGS_COLLECTION, type AppInfo, type Backend, type Catalog, type CatalogSkill, type Installed, type LoggedUpdate, type SourceRef, type StoreChange } from "./types";
+import { SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type SourceRef, type StoreChange } from "./types";
 import { countryInUse, isCountryCode } from "./countries";
 import { allowedUrl } from "./permissions";
 
@@ -91,13 +91,16 @@ export const backend: Backend = {
     skillBase: `${REGISTRY}/skills/`,
     registryLocked: true,
     openSkillOnly: true,
+    fileCheck: true,
+    appUpdates: true,
+    trial: true,
   }),
   getDoc: async <T,>(scope: string, collection: string, id: string) => read<T>(scope, collection, id),
   putDoc: async (scope, collection, id, data) => void write(scope, collection, id, data),
   // Nel finto le impostazioni restano in un documento solo, come su Windows.
   settings: async () => {
-    const m = read<{ accent?: string; country?: string; registries?: string[] }>("app", "settings", "main") ?? {};
-    return { accent: m.accent ?? null, country: m.country ?? null, registries: m.registries ?? null };
+    const m = read<{ accent?: string; country?: string; registries?: string[]; appUpdates?: boolean; appPrereleases?: boolean }>("app", "settings", "main") ?? {};
+    return { accent: m.accent ?? null, country: m.country ?? null, registries: m.registries ?? null, appUpdates: m.appUpdates ?? null, appPrereleases: m.appPrereleases ?? null };
   },
   setSettings: async (patch) => {
     const next: Record<string, unknown> = { ...(read<Record<string, unknown>>("app", "settings", "main") ?? {}) };
@@ -146,6 +149,21 @@ export const backend: Backend = {
     };
     write("local", "installed", id, record);
     return record;
+  },
+
+  // The preview has no files to check and asks nobody for updates: it shows what an earlier
+  // page wrote in localStorage (`gp:local/anteprima/fileCheck` and `…/appUpdate`), so the
+  // states of the interface can be looked at. Without them: every skill fine, no notice.
+  async verifySkills() {
+    const given = read<FileCheck[]>("local", "anteprima", "fileCheck") ?? [];
+    return list("local", "installed").map((d) => given.find((c) => c.id === d.id) ?? { id: d.id, state: "ok", changed: [], extra: [], missing: [], more: 0 });
+  },
+  async appUpdateCheck() {
+    const m = read<{ appUpdates?: boolean }>("app", "settings", "main");
+    return m?.appUpdates === false ? null : read<AppUpdate>("local", "anteprima", "appUpdate");
+  },
+  async appUpdateOpen() {
+    throw new Error("Disponibile solo nell'app");
   },
 
   // In the browser preview skills are not updated by themselves.
