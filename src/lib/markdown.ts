@@ -6,7 +6,7 @@ import { marked } from "marked";
  * e lo ripuliamo; i percorsi relativi (immagini, link) vengono risolti sul repository.
  */
 export function renderReadme(markdown: string, baseUrl: string | null): string {
-  const html = marked.parse(markdown, { async: false, gfm: true }) as string;
+  const html = marked.parse(cutReadme(markdown), { async: false, gfm: true }) as string;
   const clean = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ["style", "form", "input", "button", "iframe", "video", "audio"],
@@ -43,6 +43,32 @@ export function renderReadme(markdown: string, baseUrl: string | null): string {
   if (first?.tagName === "H1") first.remove();
   wrapTables(doc);
   return doc.body.innerHTML;
+}
+
+/** The line that ends what the catalog card shows of a README: below it is for developers. */
+export const README_END = "<!-- personal:end -->";
+
+/**
+ * The README up to the first line that is exactly `README_END` (spaces at the sides aside),
+ * outside fenced code blocks (``` and ~~~); all of it when there is no such line. Works on
+ * the raw Markdown, before `marked`: DOMPurify removes comments.
+ */
+export function cutReadme(markdown: string): string {
+  let fence: { char: string; length: number } | null = null;
+  let offset = 0;
+  for (const line of markdown.split("\n")) {
+    const run = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.trimEnd());
+    if (fence) {
+      // Closed only by the same character, at least as many times, and nothing else.
+      if (run && run[1][0] === fence.char && run[1].length >= fence.length && !run[2].trim()) fence = null;
+    } else if (run && !(run[1][0] === "`" && run[2].includes("`"))) {
+      fence = { char: run[1][0], length: run[1].length };
+    } else if (line.trim() === README_END) {
+      return markdown.slice(0, offset);
+    }
+    offset += line.length + 1;
+  }
+  return markdown;
 }
 
 /**

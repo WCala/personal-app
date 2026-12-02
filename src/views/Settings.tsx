@@ -263,6 +263,8 @@ export default function Settings({ settings, info, backend, installed, onChange 
           <dd>{info.version}</dd>
           <dt>Codice del dispositivo</dt>
           <dd>{info.deviceId}</dd>
+          <dt>Caratteri</dt>
+          <dd>Bricolage Grotesque e Figtree, SIL Open Font License 1.1</dd>
         </dl>
       </div>
     </section>
