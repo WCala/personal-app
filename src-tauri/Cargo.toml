@@ -23,9 +23,9 @@ http = "1"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 sys-locale = "0.3.2"
-# The version already in the tree (from snow, curve25519-dalek, digest): constant-time
-# comparison of the session key (`session.rs`).
-subtle = { version = "=2.6.1", default-features = false }
+# Already in the tree (from snow, curve25519-dalek, digest); the version follows the
+# lockfile: constant-time comparison of the session key (`session.rs`).
+subtle = { version = "2.6", default-features = false }
 
 # Il QR dell'abbinamento (fase 3, solo Linux): solo la matrice dei moduli, che l'interfaccia
 # disegna su un canvas. Senza feature predefinite: niente immagini né SVG.
