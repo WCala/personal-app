@@ -6,9 +6,12 @@
 //! - `--sync-porta=<n>`: la porta TCP preferita;
 //! - `--sync-scarto-ms=<n>`: l'orologio della sincronizzazione spostato di n ms (anche negativo);
 //! - `--sync-nome=<nome>`: il nome con cui il dispositivo si presenta.
+//!
+//! Also here, for the same builds only: the address the tests give to the app's update check
+//! (`updates_url`), from an environment variable or, on Android, from a file.
 
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[derive(Debug, Default, Clone)]
@@ -23,6 +26,28 @@ pub struct DevOptions {
 pub fn options() -> &'static DevOptions {
     static OPTS: OnceLock<DevOptions> = OnceLock::new();
     OPTS.get_or_init(|| parse(std::env::args().skip(1)))
+}
+
+/// Where the app's update check asks in a development build: the address in
+/// `PERSONAL_E2E_AGGIORNAMENTI`, or on Android (where an APK cannot be given a variable) in
+/// the file `e2e-aggiornamenti` of the data folder. Only an address on this machine counts
+/// (in the emulator the tests bring it to the PC with `adb reverse`); without one, a
+/// development build asks nobody. The program that is distributed has neither name
+/// (`app:rilascio` checks).
+pub fn updates_url(data_dir: &Path) -> Option<String> {
+    let given = if cfg!(target_os = "android") {
+        std::fs::read_to_string(data_dir.join("e2e-aggiornamenti")).ok()
+    } else {
+        std::env::var("PERSONAL_E2E_AGGIORNAMENTI").ok()
+    }?;
+    local_address(given.trim())
+}
+
+/// `address` if it is http on this machine (127.0.0.1), without credentials.
+fn local_address(address: &str) -> Option<String> {
+    let url = tauri::Url::parse(address).ok()?;
+    let here = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
+    (here && url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
 }
 
 fn parse(args: impl Iterator<Item = String>) -> DevOptions {
@@ -54,5 +79,24 @@ mod tests {
         assert_eq!(o.skew_ms, -600_000);
         assert_eq!(o.name.as_deref(), Some("PC due"));
         assert_eq!(parse(["--dati=relativa".to_string()].into_iter()).data_dir, None);
+    }
+
+    // The tests' address for the app's update check: only http on this machine.
+    #[test]
+    fn updates_address_local_only() {
+        assert_eq!(local_address("http://127.0.0.1:8765/releases?per_page=10").as_deref(), Some("http://127.0.0.1:8765/releases?per_page=10"));
+        for no in [
+            "http://10.0.2.2:8765/releases",
+            "https://api.github.com/repos/a/b/releases",
+            "http://192.168.1.20/releases",
+            "http://localhost:8765/",
+            "http://127.0.0.1.personal-prova.invalid/",
+            "http://utente:parola@127.0.0.1:8765/",
+            "file:///etc/passwd",
+            "127.0.0.1:8765",
+            "",
+        ] {
+            assert_eq!(local_address(no), None, "{no}");
+        }
     }
 }

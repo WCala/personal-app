@@ -426,7 +426,7 @@ impl Registry {
     }
 }
 
-async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         if out.len() + chunk.len() > max {

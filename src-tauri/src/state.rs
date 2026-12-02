@@ -100,6 +100,11 @@ pub struct AppState {
     /// Automatic updates that failed in this run, (id, version): not downloaded again until
     /// the app restarts; the user can still try them by hand.
     pub failed_updates: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// Where the app asks for its own releases (`app_update.rs`): GitHub in the program that
+    /// is distributed; in a development build only the address the tests give, or none.
+    pub updates_url: Option<String>,
+    /// Whether that request has been made in this run of the app: one per run.
+    pub update_asked: std::sync::atomic::AtomicBool,
     /// Il paese ricavato all'avvio dalla lingua del sistema. Resta in memoria: nell'archivio
     /// va solo la scelta dell'utente, così la sincronizzazione non lo porta su un altro dispositivo.
     pub device_country: Option<String>,
@@ -144,6 +149,8 @@ impl AppState {
             pace: personal_core::pace::Pace::for_this_device(),
             install_lock: tauri::async_runtime::Mutex::new(()),
             failed_updates: Default::default(),
+            updates_url: updates_url(data_dir),
+            update_asked: Default::default(),
             device_country: personal_core::country::country_from_locales(sys_locale::get_locales()),
             settings_lock: Mutex::new(()),
             dialog_lock: Mutex::new(()),
@@ -342,6 +349,18 @@ mod tests {
     fn al_massimo_venti_repository() {
         let many: Vec<String> = (0..30).map(|i| format!("u/r{i}")).collect();
         assert_eq!(registries_from(Some(&json!({ "registries": many }))).len(), 20);
+    }
+}
+
+/// The address of the app's update check. A development build never asks GitHub: it asks only
+/// the address the tests give (`dev::updates_url`), and nobody without one.
+fn updates_url(data_dir: &Path) -> Option<String> {
+    #[cfg(debug_assertions)]
+    return crate::dev::updates_url(data_dir);
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = data_dir;
+        Some(personal_core::app_update::releases_url())
     }
 }
 

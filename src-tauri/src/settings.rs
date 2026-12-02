@@ -25,6 +25,12 @@ pub struct Settings {
     /// means never chosen: on.
     #[serde(rename = "autoUpdate")]
     pub auto_update: Option<bool>,
+    /// Look for newer versions of the app itself at start (`app_update.rs`). `None`: on.
+    #[serde(rename = "appUpdates")]
+    pub app_updates: Option<bool>,
+    /// Tell about trial versions of the app too; only a trial version asks. `None`: on.
+    #[serde(rename = "appPrereleases")]
+    pub app_prereleases: Option<bool>,
 }
 
 /// Una modifica: solo i campi presenti cambiano. `country: Some(None)` toglie la scelta.
@@ -39,6 +45,10 @@ pub struct Patch {
     pub registries: Option<Option<Vec<String>>>,
     #[serde(default, rename = "autoUpdate", deserialize_with = "some")]
     pub auto_update: Option<Option<bool>>,
+    #[serde(default, rename = "appUpdates", deserialize_with = "some")]
+    pub app_updates: Option<Option<bool>>,
+    #[serde(default, rename = "appPrereleases", deserialize_with = "some")]
+    pub app_prereleases: Option<Option<bool>>,
 }
 
 fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Option<Option<T>>, D::Error> {
@@ -72,6 +82,8 @@ pub fn read(store: &Store) -> Result<Settings> {
             country: text(value(store, NS_APP, "country")?),
             registries: list(value(store, NS_LOCAL, "registries")?.as_ref()),
             auto_update: value(store, NS_LOCAL, "autoUpdate")?.and_then(|v| v.as_bool()),
+            app_updates: value(store, NS_LOCAL, "appUpdates")?.and_then(|v| v.as_bool()),
+            app_prereleases: value(store, NS_LOCAL, "appPrereleases")?.and_then(|v| v.as_bool()),
         });
     }
     let main = store.get(NS_APP, "settings", "main")?.map(|d| d.data).unwrap_or(Value::Null);
@@ -80,6 +92,8 @@ pub fn read(store: &Store) -> Result<Settings> {
         country: main.get("country").and_then(Value::as_str).map(String::from),
         registries: list(main.get("registries")),
         auto_update: main.get("autoUpdate").and_then(Value::as_bool),
+        app_updates: main.get("appUpdates").and_then(Value::as_bool),
+        app_prereleases: main.get("appPrereleases").and_then(Value::as_bool),
     })
 }
 
@@ -102,6 +116,8 @@ pub fn write(store: &Store, p: &Patch) -> Result<()> {
             (NS_APP, "country", p.country.as_ref().map(|c| c.as_ref().map(|s| json!(s)))),
             (NS_LOCAL, "registries", p.registries.as_ref().map(|r| r.as_ref().map(|l| json!(l)))),
             (NS_LOCAL, "autoUpdate", p.auto_update.as_ref().map(|a| a.map(|b| json!(b)))),
+            (NS_LOCAL, "appUpdates", p.app_updates.as_ref().map(|a| a.map(|b| json!(b)))),
+            (NS_LOCAL, "appPrereleases", p.app_prereleases.as_ref().map(|a| a.map(|b| json!(b)))),
         ] {
             match v {
                 None => {}
@@ -122,6 +138,8 @@ pub fn write(store: &Store, p: &Patch) -> Result<()> {
         ("country", p.country.as_ref().map(|c| c.as_ref().map(|s| json!(s)))),
         ("registries", p.registries.as_ref().map(|r| r.as_ref().map(|l| json!(l)))),
         ("autoUpdate", p.auto_update.as_ref().map(|a| a.map(|b| json!(b)))),
+        ("appUpdates", p.app_updates.as_ref().map(|a| a.map(|b| json!(b)))),
+        ("appPrereleases", p.app_prereleases.as_ref().map(|a| a.map(|b| json!(b)))),
     ] {
         match v {
             None => {}
@@ -147,12 +165,31 @@ mod tests {
         let store = Store::open_in_memory("pc0000000001").unwrap();
         write(&store, &serde_json::from_value(json!({ "accent": "#123456", "country": "ES", "registries": ["a/b"] })).unwrap()).unwrap();
         write(&store, &serde_json::from_value(json!({ "country": null })).unwrap()).unwrap();
-        assert_eq!(read(&store).unwrap(), Settings { accent: Some("#123456".into()), country: None, registries: Some(vec!["a/b".into()]), auto_update: None });
+        assert_eq!(read(&store).unwrap(), Settings { accent: Some("#123456".into()), country: None, registries: Some(vec!["a/b".into()]), ..Default::default() });
         write(&store, &serde_json::from_value(json!({ "autoUpdate": false })).unwrap()).unwrap();
         assert_eq!(read(&store).unwrap().auto_update, Some(false));
         for bad in [json!({ "accent": "rosso" }), json!({ "country": "es" }), json!({ "registries": [""] })] {
             assert!(write(&store, &serde_json::from_value(bad).unwrap()).is_err());
         }
+    }
+
+    // Whether the app looks for its own updates, and for trial versions too: never chosen
+    // until written, kept on this device only, and each changed without touching the other.
+    #[test]
+    fn app_update_choices() {
+        let store = Store::open_in_memory("pc0000000001").unwrap();
+        let s = read(&store).unwrap();
+        assert_eq!((s.app_updates, s.app_prereleases), (None, None));
+        write(&store, &serde_json::from_value(json!({ "appUpdates": false })).unwrap()).unwrap();
+        write(&store, &serde_json::from_value(json!({ "appPrereleases": false })).unwrap()).unwrap();
+        write(&store, &serde_json::from_value(json!({ "appUpdates": true })).unwrap()).unwrap();
+        let s = read(&store).unwrap();
+        assert_eq!((s.app_updates, s.app_prereleases), (Some(true), Some(false)));
+        if SPLIT {
+            assert!(store.get(NS_LOCAL, "settings", "appUpdates").unwrap().is_some());
+            assert!(store.get(NS_APP, "settings", "appUpdates").unwrap().is_none(), "of this device: never synchronized");
+        }
+        assert!(serde_json::from_value::<Patch>(json!({ "appUpdates": "sì" })).is_err());
     }
 
     // On Linux the settings are kept split, and the old ones are migrated.

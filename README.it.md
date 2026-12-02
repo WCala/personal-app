@@ -11,9 +11,11 @@ e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
 - Home con luci d'ambiente, mascotte 3D e l'anello che apre l'elenco delle skill.
 - Catalogo che somma le skill di più repository, ricaricato da solo ogni 30 secondi mentre è aperto.
 - Per ogni skill: chi l'ha creata e da quale repository arriva.
-- Scheda di ogni skill con la descrizione presa dal suo README e il bottone per scaricarla.
+- Scheda di ogni skill con la descrizione presa dal suo README (fino alla riga `<!-- personal:end -->`, se c'è) e il bottone per scaricarla.
 - Installazione con controllo dell'impronta di ogni file e richiesta dei permessi.
 - Aggiornamenti delle skill: su Linux e Android una versione più alta si installa da sola quando arriva dallo stesso repository e non chiede nulla di più (mai mentre la skill è aperta; si spegne nelle Impostazioni); ogni altro aggiornamento mostra un pallino sull'icona della skill e «Aggiorna» nella skill.
+- Controllo dei file delle skill installate, su Linux e Android: dalle Impostazioni l'app ricontrolla i file sul dispositivo contro l'elenco fatto all'installazione, dice quali sono cambiati, in più o mancanti, e reinstalla la skill. Trova file rovinati o cambiati dopo l'installazione; non protegge da un programma che può già scrivere nei dati dell'app.
+- Avviso degli aggiornamenti dell'app, su Linux e Android: all'avvio, al massimo una volta al giorno, l'app chiede a GitHub l'elenco delle sue versioni e, se ce n'è una più nuova, lo dice in Home. GitHub riceve l'indirizzo IP del dispositivo e la versione dell'app; si spegne nelle Impostazioni. «Scarica» apre il browser: l'app non scarica e non installa nulla da sé.
 - Skill eseguite in un riquadro isolato, con archivio privato e rete limitata agli host dichiarati.
 - Profilo (mascotte modificabile) e Impostazioni (colore, paese, repository).
 - Paese dell'utente, ricavato dalla lingua del dispositivo o scelto nelle Impostazioni: le skill lo leggono senza chiedere permessi.

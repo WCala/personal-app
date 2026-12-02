@@ -9,7 +9,7 @@ import { useBack } from "./lib/useBack";
 import { backendReady } from "./lib/backend";
 import { applyAccent, DEFAULT_ACCENT, isHexColor } from "./lib/color";
 import { countryInUse, isCountryCode } from "./lib/countries";
-import { DEFAULT_REGISTRY, type AppInfo, type AvatarConfig, type Backend, type Installed, type Settings as SettingsData, type StoredSettings } from "./lib/types";
+import { DEFAULT_REGISTRY, type AppInfo, type AppUpdate, type AvatarConfig, type Backend, type Installed, type Settings as SettingsData, type StoredSettings } from "./lib/types";
 import Home from "./views/Home";
 import Profile from "./views/Profile";
 import Settings from "./views/Settings";
@@ -34,6 +34,8 @@ const normalizeSettings = (raw: unknown): SettingsData => {
     registries,
     country: isCountryCode(r.country) ? r.country : null,
     autoUpdate: r.autoUpdate !== false,
+    appUpdates: r.appUpdates !== false,
+    appPrereleases: r.appPrereleases !== false,
   };
 };
 
@@ -47,7 +49,13 @@ export default function App() {
   const [menu, setMenu] = useState<MenuState>(null);
   // The updates left to the user (a new permission, or automatic updates off): id → version.
   const [updates, setUpdates] = useState<Record<string, string>>({});
+  // A newer version of the app, and whether «Non ora» has put the notice away until the next start.
+  const [appUpdate, setAppUpdate] = useState<AppUpdate | null>(null);
+  const [updateLater, setUpdateLater] = useState(false);
   const ring = useRef<HTMLButtonElement>(null);
+  // What had the focus when the catalog was opened from the Settings: it takes it back
+  // (`closeMenu`). From anywhere else there is none, and the ring takes it as always.
+  const menuOpener = useRef<HTMLElement | null>(null);
   const saveTimer = useRef<number>(0);
 
   const boot = useCallback(async () => {
@@ -96,6 +104,16 @@ export default function App() {
     wasSkill.current = view.name === "skill";
   }, [view.name, checkUpdates]);
 
+  // The app's own updates, in the background: at start (the backend asks GitHub at most once
+  // a day and once per run), and again from what it has saved when one of the two choices
+  // changes. Nothing waits for it, and an error shows nothing.
+  useEffect(() => {
+    app?.backend
+      .appUpdateCheck()
+      .then(setAppUpdate)
+      .catch(() => {});
+  }, [app, settings.appUpdates, settings.appPrereleases]);
+
   // Quando l'archivio cambia (oggi da qui, domani anche da un altro dispositivo)
   // l'interfaccia rilegge ciò che mostra.
   useEffect(() => {
@@ -131,6 +149,8 @@ export default function App() {
         if ("registries" in patch) changed.registries = next.registries;
         if ("country" in patch) changed.country = next.country ?? null;
         if ("autoUpdate" in patch) changed.autoUpdate = next.autoUpdate;
+        if ("appUpdates" in patch) changed.appUpdates = next.appUpdates;
+        if ("appPrereleases" in patch) changed.appPrereleases = next.appPrereleases;
         await app!.backend.setSettings(changed);
       } catch (e) {
         // Non salvato: l'interfaccia torna a ciò che c'è nell'archivio, che è ciò che vedono le skill.
@@ -163,7 +183,10 @@ export default function App() {
 
   const closeMenu = useCallback(() => {
     setMenu(null);
-    ring.current?.focus();
+    // The row's button may be gone with the problem it was there for: then the check's own.
+    const opener = menuOpener.current?.isConnected ? menuOpener.current : document.getElementById("file-check-button");
+    (opener ?? ring.current)?.focus();
+    menuOpener.current = null;
   }, []);
 
   // Da Profilo e Impostazioni «Indietro» riporta alla Home; dalla Home chiude l'app.
@@ -216,13 +239,29 @@ export default function App() {
         ) : view.name === "profile" ? (
           <Profile avatar={avatar} accent={settings.accent} onChange={changeAvatar} />
         ) : view.name === "settings" ? (
-          <Settings settings={settings} info={info} backend={backend} installed={installed} onChange={changeSettings} />
+          <Settings
+            settings={settings}
+            info={info}
+            backend={backend}
+            installed={installed}
+            onChange={changeSettings}
+            onOpenCatalog={(id) => {
+              menuOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+              setMenu({ origin: centre(), skill: id });
+            }}
+          />
         ) : (
           <Home
             avatar={avatar}
             accent={settings.accent}
             installed={installed}
             updates={updates}
+            appUpdate={updateLater ? null : appUpdate}
+            onAppUpdateOpen={() => backend.appUpdateOpen()}
+            onAppUpdateLater={() => {
+              setUpdateLater(true);
+              ring.current?.focus();
+            }}
             ringRef={ring}
             onOpenMenu={(origin) => setMenu({ origin })}
             onOpenSkill={(id) => setView({ name: "skill", id })}

@@ -11,6 +11,7 @@ use personal_core::registry::{IndexEntry, Registry};
 use personal_core::net::NetRequest;
 use personal_core::settings;
 use personal_core::update::UpdatePlan;
+use personal_core::app_update;
 use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC};
 use personal_core::{error::NetCode, Error, Result};
 use serde::Deserialize;
@@ -75,6 +76,12 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         "skillBase": skill_base,
         // Whether skill:// serves only the open skill (`skill_open`): Linux and Android.
         "openSkillOnly": OPEN_SKILL_ONLY,
+        // Whether the files of the installed skills can be checked here (`skill_verify`).
+        "fileCheck": FILE_CHECK,
+        // Whether the app looks for its own updates here, and whether this version is a trial
+        // one (`0.y.z`), which may be told about pre-releases too (`app_update.rs`).
+        "appUpdates": APP_UPDATES,
+        "trial": app_update::is_trial(env!("CARGO_PKG_VERSION")),
         "registryLocked": AppState::env_registries().is_some(),
         // Fino alla fase 4: pagine della sincronizzazione solo nella build di sviluppo, e
         // funzionanti solo su Linux (altrove dicono «Non ancora disponibile»).
@@ -232,6 +239,9 @@ pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<V
             v["creator"] = json!(creator(&s.entry, view.maintainers[s.source].as_deref(), registry));
             v["originChanged"] = json!(s.origin_changed);
             v["updatePlan"] = json!(update_plan(&state, s, registry));
+            // Whether «Reinstalla» would be accepted for it (`may_reinstall`): the interface
+            // offers the button only then. `skill_install` checks again on what it installs.
+            v["reinstall"] = json!(FILE_CHECK && may_reinstall(&state, s, registry));
             v["originElsewhere"] = json!(view.suggested.get(&s.entry.manifest.id).filter(|o| **o != registry.source().label()));
             v
         })
@@ -279,6 +289,7 @@ pub async fn skill_install(
     id: String,
     allow_origin_change: bool,
     without_asking: bool,
+    reinstall: Option<bool>,
 ) -> Result<Value> {
     state.session.check(&token)?;
     // Sempre dal catalogo aggiornato: si installa la versione che l'utente sta vedendo.
@@ -307,15 +318,41 @@ pub async fn skill_install(
 
     let progress_app = app.clone();
     let progress_id = id.clone();
+    let progress = move |done, total| {
+        let _ = progress_app.emit("install-progress", json!({ "id": progress_id, "done": done, "total": total }));
+    };
     let _one_at_a_time = state.install_lock.lock().await;
+    // «Reinstalla» showed no permissions: only the installed version again, from the same
+    // repository, with nothing more it may do and the same files (`may_reinstall`), and never
+    // while it is open.
+    let reinstall = reinstall.unwrap_or(false);
+    let open = || Error::Permission("Chiudi la skill prima di reinstallarla".into());
+    if reinstall {
+        if !may_reinstall(&state, skill, &registry) {
+            return Err(Error::Permission(
+                "Nel catalogo questa skill non è più quella installata: aprila nel catalogo; se lì non si aggiorna, disinstallala tenendo i dati e installala di nuovo".into(),
+            ));
+        }
+        // Open now: nothing to download; `while_closed` below holds for the swap itself.
+        if state.open_skill.is_open(&id) {
+            return Err(open());
+        }
+    }
     let icon = icon_alongside(&registry, &entry);
-    state
-        .installer
-        .install(&registry, &entry, move |done, total| {
-            let _ = progress_app.emit("install-progress", json!({ "id": progress_id, "done": done, "total": total }));
-        })
-        .await?;
+    let prepared = state.installer.prepare(&registry, &entry, progress).await?;
+    if reinstall {
+        state.open_skill.while_closed(&id, || state.installer.commit(prepared)).ok_or_else(open)??;
+    } else {
+        state.installer.commit(prepared)?;
+    }
     record_install(&app, &state, &view, skill, icon.await.unwrap_or(None), false)
+}
+
+/// Whether the catalog's version of an installed skill is the installed one again, file for
+/// file (`file_check::may_reinstall`), and not one bound to another repository.
+fn may_reinstall(state: &AppState, skill: &personal_core::catalog::CatalogEntry, registry: &Registry) -> bool {
+    skill.origin_changed.is_none()
+        && personal_core::file_check::may_reinstall(&state.store, &skill.entry, &registry.source().label()).unwrap_or(false)
 }
 
 /// The skill's icon, read while its files download.
@@ -353,7 +390,33 @@ fn record_install(
     notify(app, NS_LOCAL, "installed", &m.id);
     #[cfg(all(target_os = "linux", debug_assertions))]
     crate::sync::installed(&m.id);
+    // The files as they are on disk now, for `skill_verify`. The skill is already in place:
+    // a list that cannot be written does not make the install fail.
+    if FILE_CHECK {
+        if let Err(_e) = personal_core::file_check::save(&state.store, &state.installer, &m.id, &m.version) {
+            #[cfg(debug_assertions)]
+            eprintln!("[files] {}: list not written: {_e}", m.id);
+        }
+    }
     Ok(installed_record(state, record))
+}
+
+/// Checking the files of the installed skills only where it can be tried: Linux and Android.
+/// Elsewhere (Windows, untested) no list is written and the check finds nothing to do.
+const FILE_CHECK: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// Checks the files of every installed skill against the list made when it was installed
+/// (`file_check.rs`): what is changed, extra or missing. It only reads, and never while an
+/// install, an update or an uninstall is under way. Nothing comes from the interface but the
+/// session key: no id, no path.
+#[tauri::command]
+pub async fn skill_verify(state: State<'_, AppState>, token: String) -> Result<Value> {
+    state.session.check(&token)?;
+    if !FILE_CHECK {
+        return Ok(json!([]));
+    }
+    let _one_at_a_time = state.install_lock.lock().await;
+    Ok(json!(personal_core::file_check::verify(&state.store, &state.installer)?))
 }
 
 /// Automatic updates only where the backend knows which skill is open (`open_skill.rs`):
@@ -465,6 +528,79 @@ pub fn skill_update_notice(state: State<'_, AppState>, token: String, id: String
     Ok(doc.data["version"].as_str().map(String::from))
 }
 
+/// Notices of the app's own updates only where they can be tried: Linux and Android.
+/// Elsewhere (Windows, untested) nothing is asked and nothing is shown.
+const APP_UPDATES: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// The release to tell the user about: from the last saved check and the settings, worked out
+/// at every reading, so a switch turned off or a newer app leave no old notice behind.
+fn update_notice(store: &Store, current: &str) -> Result<Option<app_update::Release>> {
+    let settings = crate::settings::read(store)?;
+    if !settings.app_updates.unwrap_or(true) {
+        return Ok(None);
+    }
+    let Some((_, found)) = app_update::saved(store)? else { return Ok(None) };
+    Ok(app_update::pick(&found, app_update::is_trial(current), settings.app_prereleases.unwrap_or(true), current).cloned())
+}
+
+/// Whether to ask now: only when a check is due, and once per run of the app, whether the
+/// request then goes well or not (a page that reloads does not ask again).
+fn update_turn(asked: &std::sync::atomic::AtomicBool, last: Option<u64>, now: u64) -> bool {
+    app_update::is_due(last, now) && !asked.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The address to ask now, if any: the check is on, there is an address, a check is due and
+/// this run has not asked yet.
+fn ask_now(state: &AppState) -> Result<Option<&str>> {
+    if !crate::settings::read(&state.store)?.app_updates.unwrap_or(true) {
+        return Ok(None);
+    }
+    let Some(url) = state.updates_url.as_deref() else { return Ok(None) };
+    let last = app_update::saved(&state.store)?.map(|(at, _)| at);
+    Ok(update_turn(&state.update_asked, last, wall_ms()).then_some(url))
+}
+
+/// Looks for a newer version of the app when it is due (at most once a day and once per run:
+/// one request to GitHub for the releases of the app's repository), and returns the notice to
+/// show, if any: `{ version, notes, download }`. Errors are silent: no notice, and the next
+/// start tries again. Nothing comes from the interface but the session key.
+#[tauri::command]
+pub async fn app_update_check(state: State<'_, AppState>, token: String) -> Result<Option<Value>> {
+    state.session.check(&token)?;
+    if !APP_UPDATES {
+        return Ok(None);
+    }
+    if let Some(url) = ask_now(&state)? {
+        match async { app_update::check(&app_update::client()?, url).await }.await {
+            // The time is saved only now: a check that failed is tried again at the next start.
+            Ok(found) => app_update::save(&state.store, wall_ms(), &found)?,
+            // Why, never what was answered: the status or the kind of error.
+            Err(_e) => {
+                #[cfg(debug_assertions)]
+                eprintln!("[update] app: {_e}");
+            }
+        }
+    }
+    Ok(update_notice(&state.store, env!("CARGO_PKG_VERSION"))?.map(|r| {
+        let download = if app_update::gives_apk(&r, cfg!(target_os = "android")) { "apk" } else { "page" };
+        json!({ "version": r.version, "notes": r.notes, "download": download })
+    }))
+}
+
+/// «Scarica»: opens in the system browser the download of the version in the notice. The
+/// address is built here from constants and the version already checked (`download_url`);
+/// none comes from the interface, and it does not go through `open_external`.
+#[tauri::command]
+pub fn app_update_open(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<()> {
+    use tauri_plugin_opener::OpenerExt;
+    state.session.check(&token)?;
+    let release = if APP_UPDATES { update_notice(&state.store, env!("CARGO_PKG_VERSION"))? } else { None };
+    let Some(url) = release.and_then(|r| app_update::download_url(&r, cfg!(target_os = "android"))) else {
+        return Err(Error::invalid("Nessun aggiornamento da scaricare"));
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|e| Error::Invalid(format!("Impossibile aprire il link: {e}")))
+}
+
 /// Toglie la skill dall'elenco di questo dispositivo. Con `delete_data` cancella anche i
 /// suoi dati, senza lapidi: spariscono da qui, e a un altro dispositivo non arriva nulla.
 fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
@@ -473,6 +609,11 @@ fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
         store.drop_namespace(&skill_ns(id))?;
         // Senza più dati, la skill non è più legata a un repository.
         store.delete(NS_APP, "origins", id)?;
+    }
+    // Last, and never the reason the rest is not done: without the skill the list is only
+    // a leftover, and the next install writes a new one.
+    if FILE_CHECK {
+        let _ = personal_core::file_check::forget(store, id);
     }
     Ok(())
 }
@@ -1141,6 +1282,106 @@ mod tests {
         assert!(store.get(NS_LOCAL, "installed", "prova").unwrap().is_none());
         assert_eq!(store.get(&ns, "note", "a").unwrap().unwrap().data, json!(1));
         assert!(store.get(NS_APP, "origins", "prova").unwrap().is_some());
+    }
+
+    // Uninstalling takes the skill's file list away too, with or without its data (where the
+    // lists exist).
+    #[test]
+    fn uninstall_forgets_file_list() {
+        use personal_core::file_check::FILE_LISTS;
+        if !FILE_CHECK {
+            return;
+        }
+        for delete_data in [false, true] {
+            let store = archivio();
+            store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova" })).unwrap();
+            store.put(NS_LOCAL, FILE_LISTS, "prova", &json!({ "version": "1.0.0", "files": [] })).unwrap();
+            store.put(NS_LOCAL, FILE_LISTS, "altra", &json!({ "version": "1.0.0", "files": [] })).unwrap();
+            forget_skill(&store, "prova", delete_data).unwrap();
+            assert!(store.get(NS_LOCAL, FILE_LISTS, "prova").unwrap().is_none());
+            assert!(store.get(NS_LOCAL, FILE_LISTS, "altra").unwrap().is_some());
+        }
+    }
+
+    /// This file without its tests.
+    fn source() -> &'static str {
+        include_str!("commands.rs").split("\n#[cfg(test)]").next().unwrap()
+    }
+
+    /// The commands of this file, in order, each with the first statement of its body.
+    fn commands() -> Vec<(&'static str, &'static str)> {
+        source()
+            .split("#[tauri::command]")
+            .skip(1)
+            .map(|command| {
+                let name = command.split("fn ").nth(1).unwrap().split('(').next().unwrap();
+                let body = command.split_once(" {\n").unwrap().1;
+                let first = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("use ")).unwrap();
+                (name, first)
+            })
+            .collect()
+    }
+
+    // Every command asks for the session key before anything else (`session_claim` hands it
+    // out): a frame of a skill, which does not have it, gets nothing from any of them.
+    #[test]
+    fn commands_check_session_first() {
+        let commands = commands();
+        for (name, first) in &commands {
+            if *name != "session_claim" {
+                assert_eq!(*first, "state.session.check(&token)?;", "{name}");
+            }
+        }
+        let names: Vec<&str> = commands.iter().map(|(name, _)| *name).collect();
+        for new in ["skill_verify", "app_update_check", "app_update_open"] {
+            assert!(names.contains(&new), "{new}");
+        }
+    }
+
+    // What a skill can ask through the bridge is a closed list: checking the skills' files
+    // and the app's updates are commands of the app's page only.
+    #[test]
+    fn skill_methods_closed() {
+        let body = source().split("pub async fn skill_call(").nth(1).unwrap();
+        let methods: Vec<&str> = body.lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(method, _)| method)).collect();
+        assert_eq!(methods, [
+            "storage.get", "storage.put", "storage.delete", "storage.list", "net.fetch", "net.image", "net.sinceLastFetch",
+            "app.openExternal", "app.paese", "settings.get", "settings.set",
+        ]);
+    }
+
+    fn found_releases() -> app_update::Found {
+        let release = |version: &str| app_update::Release { version: version.into(), notes: "## Novità".into(), apk: true };
+        app_update::Found { stable: Some(release("1.0.0")), any: Some(release("1.1.0")) }
+    }
+
+    // The notice comes from the last saved check and the settings, worked out at every
+    // reading: a switch turned off or a newer app leave no old notice behind.
+    #[test]
+    fn update_notice_from_saved() {
+        let store = archivio();
+        let version = |store: &Store, current: &str| update_notice(store, current).unwrap().map(|r| r.version);
+        assert_eq!(version(&store, "0.1.3"), None, "nothing saved, nothing to say");
+        app_update::save(&store, 1, &found_releases()).unwrap();
+        assert_eq!(version(&store, "0.1.3"), Some("1.1.0".into()));
+        assert_eq!(version(&store, "1.0.0"), None, "a stable version ignores pre-releases");
+        assert_eq!(version(&store, "1.1.0"), None);
+        let set = |patch: Value| crate::settings::write(&store, &serde_json::from_value(patch).unwrap()).unwrap();
+        set(json!({ "appPrereleases": false }));
+        assert_eq!(version(&store, "0.1.3"), Some("1.0.0".into()));
+        set(json!({ "appUpdates": false }));
+        assert_eq!(version(&store, "0.1.3"), None, "off: not even the saved notice");
+    }
+
+    // One request per run of the app, whether it went well or not, and none when no check is due.
+    #[test]
+    fn once_per_run() {
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let day = app_update::CHECK_EVERY_MS;
+        assert!(!update_turn(&asked, Some(10 * day), 10 * day + 5), "not due: nothing asked, and the turn is still there");
+        assert!(update_turn(&asked, Some(10 * day), 11 * day));
+        assert!(!update_turn(&asked, Some(10 * day), 11 * day), "the page reloaded: not again in this run");
+        assert!(!update_turn(&asked, None, 12 * day));
     }
 
     fn installata(store: &Store) {
