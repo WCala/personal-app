@@ -382,7 +382,7 @@ pub fn local_time(epoch_secs: u64, offset_min: i32) -> Result<(String, String)> 
     if !(-840..=840).contains(&offset_min) {
         return Err(Error::invalid("Fuso orario non valido"));
     }
-    let utc_offset = time::UtcOffset::from_whole_seconds(offset_min * 60).map_err(|_| Error::invalid("Fuso orario non valido"))?;
+    let utc_offset = time::UtcOffset::from_whole_seconds(offset_min * 60).expect("within ±14 hours, checked above");
     // Without `large-dates`, time stops at year 9999.
     let local = i64::try_from(epoch_secs)
         .ok()
@@ -390,7 +390,8 @@ pub fn local_time(epoch_secs: u64, offset_min: i32) -> Result<(String, String)> 
         .and_then(|utc| utc.checked_to_offset(utc_offset))
         .ok_or_else(|| Error::invalid("Data fuori dall'intervallo"))?;
 
-    let date = format!("{:04}-{:02}-{:02}", local.year(), u8::from(local.month()), local.day());
+    let (year, month, day) = local.to_calendar_date();
+    let date = format!("{year:04}-{:02}-{day:02}", u8::from(month));
     let (sign, offset) = (if offset_min < 0 { '-' } else { '+' }, offset_min.abs());
     let time = format!("{:02}:{:02}:{:02}{sign}{:02}:{:02}", local.hour(), local.minute(), local.second(), offset / 60, offset % 60);
     Ok((format!("{date}T{time}"), date))

@@ -186,7 +186,7 @@ pub(crate) fn hex(b: &[u8]) -> String {
     ::hex::encode(b)
 }
 
-pub(crate) fn is_hex(s: &str, len: usize) -> bool {
+fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
