@@ -237,6 +237,13 @@
       get: function () { return call("settings.get"); },
       /** Cambia una voce. L'app rifiuta le voci non dichiarate e i valori fuori dai limiti. */
       set: function (id, value) { return call("settings.set", { id: String(id), value: value }); },
+      /**
+       * The elements of a `marks` setting: `[{ id, label, group, readOnly? }]`, the whole list.
+       * The app checks it, keeps it and shows it in its Settings, where the user marks each
+       * element "yes" or "no"; a list equal to the saved one changes nothing. Returns all the
+       * values, as `set`.
+       */
+      setOptions: function (id, options) { return call("settings.setOptions", { id: String(id), options: options }); },
     },
   };
 })();

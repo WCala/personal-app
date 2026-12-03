@@ -1,13 +1,25 @@
 /** Una voce di `settings` nel manifest: l'app la disegna e ne custodisce il valore. */
 export type SettingSpec = {
   id: string;
-  type: "boolean" | "number" | "text" | "choice" | "list";
+  type: "boolean" | "number" | "text" | "choice" | "list" | "marks";
   label: string;
-  default: unknown;
+  /** Every type but `marks`, which starts without marks. */
+  default?: unknown;
   min?: number;
   max?: number;
   options?: { value: string; label: string }[];
+  /** Only for `marks`: the groups its elements are shown in, in this order. */
+  groups?: MarkGroup[];
 };
+
+/** A group of a `marks` setting. `min`: how many of its elements must stay not marked "no". */
+export type MarkGroup = { id: string; label: string; note?: string; min?: number };
+
+/** An element of a `marks` setting, given by the skill while it runs. */
+export type MarkOption = { id: string; label: string; group: string; readOnly?: boolean };
+
+/** The value of a `marks` setting: an absent element has no mark. */
+export type Marks = Record<string, "yes" | "no">;
 
 export type SettingValues = Record<string, unknown>;
 
@@ -29,6 +41,10 @@ export type Manifest = {
   requires?: string[];
   provides?: { id: string; description: string }[];
   settings?: SettingSpec[];
+  /** The oldest app that can run this version of the skill. */
+  minAppVersion?: string;
+  /** Updating from a version below this one wipes the skill's data, after a confirmation. */
+  resetDataBelow?: string;
 };
 
 /** Il repository da cui arriva una skill. `home` è la sua pagina web, se ne ha una. */
@@ -48,6 +64,10 @@ export type CatalogSkill = Manifest & {
   updatePlan?: "none" | "auto" | "ask";
   /** For an installed skill: this is the installed version again, file for file, so «Reinstalla» is accepted. */
   reinstall?: boolean;
+  /** The app version this skill asks for, when this app is older: it cannot be installed here. */
+  needsApp?: string | null;
+  /** Installing this version wipes the data this device holds for the skill: ask first. */
+  resetsData?: boolean;
 };
 
 /** The updates `skillsUpdate` left to the user (the others it installed by itself). */
@@ -200,7 +220,11 @@ export interface Backend {
     withoutAsking?: boolean,
     /** The installed version again: the backend refuses if the catalog's may do anything more. */
     reinstall?: boolean,
+    /** The user confirmed that this version wipes the skill's data; without it the backend refuses. */
+    allowReset?: boolean,
   ): Promise<Installed>;
+  /** The lists of elements of a skill's `marks` settings, by setting id, as the skill last gave them. */
+  skillSettingOptions(id: string): Promise<Record<string, MarkOption[]>>;
   /** Checks the files of every installed skill against the list made when it was installed. */
   verifySkills(): Promise<FileCheck[]>;
   /** Looks for a newer version of the app when it is due; the notice to show, if any. */
@@ -244,4 +268,6 @@ export type LoggedUpdate = {
   impronta: string;
   /** What changed, from the skill's `NOVITA.md`: Markdown, maybe empty. */
   novita: string;
+  /** This update wiped the skill's data. */
+  azzerati?: boolean;
 };

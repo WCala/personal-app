@@ -20,6 +20,7 @@ type Props = {
     onProgress: (done: number, total: number) => void,
     allowOriginChange?: boolean,
     withoutAsking?: boolean,
+    allowReset?: boolean,
   ) => Promise<void>;
   onOpenSkill: (id: string) => void;
   onOpenSettings: () => void;
@@ -342,8 +343,9 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
     setError("");
     setProgress({ done: 0, total: 1 });
     try {
-      // La conferma mostrata prima del download copre anche il cambio di repository.
-      await onInstall(skill.id, (done, total) => setProgress({ done, total }), !!skill.originChanged, withoutAsking);
+      // La conferma mostrata prima del download copre anche il cambio di repository, and the
+      // wipe of the skill's data when this version asks for it (`resetsData`).
+      await onInstall(skill.id, (done, total) => setProgress({ done, total }), !!skill.originChanged, withoutAsking, !!skill.resetsData);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -385,13 +387,15 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
             <button type="button" className="btn" disabled>
               Non disponibile su questo dispositivo
             </button>
+          ) : skill.needsApp ? (
+            <p className="notice">Serve Personal {skill.needsApp}: aggiorna l'app</p>
           ) : (
             <button
               type="button"
               className="btn btn-primary"
               // An update that may do nothing more than the installed version asks nothing.
               // The backend checks it again on the version it installs (`withoutAsking`).
-              onClick={() => ((asks.length && skill.updatePlan !== "auto") || skill.originChanged ? setAsking(true) : install(asks.length > 0))}
+              onClick={() => ((asks.length && skill.updatePlan !== "auto") || skill.originChanged || skill.resetsData ? setAsking(true) : install(asks.length > 0))}
             >
               <Icon name="download" size={18} /> {isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica"}
             </button>
@@ -446,11 +450,23 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
 
       {asking && (
         <Confirm
-          title={asks.length ? `${skill.name} chiede di:` : `Scaricare ${skill.name} da un altro repository?`}
-          confirmLabel={asks.length ? "Consenti e scarica" : "Scarica"}
+          title={skill.resetsData ? `${skill.name} ${skill.version} azzera i suoi dati` : asks.length ? `${skill.name} chiede di:` : `Scaricare ${skill.name} da un altro repository?`}
+          confirmLabel={skill.resetsData ? (isUpdate ? "Aggiorna e azzera" : "Scarica e azzera") : asks.length ? "Consenti e scarica" : "Scarica"}
+          danger={!!skill.resetsData}
           onConfirm={() => install()}
           onCancel={() => setAsking(false)}
         >
+          {skill.resetsData && (
+            <>
+              <p>Impostazioni e contenuti salvati verranno cancellati da questo dispositivo. Non si può annullare.</p>
+              <p className="help">
+                {isUpdate
+                  ? "Per tenerne una copia: annulla, poi «Esporta i dati» dal menu della skill."
+                  : "Sono i dati che avevi tenuto quando hai disinstallato la skill."}
+              </p>
+              {asks.length > 0 && <p>{skill.name} chiede di:</p>}
+            </>
+          )}
           {changes.length > 0 && (
             <>
               <p>Rispetto alla versione installata, la {skill.version} chiede anche di:</p>

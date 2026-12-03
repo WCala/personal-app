@@ -173,8 +173,8 @@ export default function App() {
   );
 
   const install = useCallback(
-    async (id: string, onProgress: (done: number, total: number) => void, allowOriginChange = false, withoutAsking = false) => {
-      await app!.backend.install(id, onProgress, allowOriginChange, withoutAsking);
+    async (id: string, onProgress: (done: number, total: number) => void, allowOriginChange = false, withoutAsking = false, allowReset = false) => {
+      await app!.backend.install(id, onProgress, allowOriginChange, withoutAsking, false, allowReset);
       setUpdates(({ [id]: _done, ...rest }) => rest);
       setInstalled(await app!.backend.installed());
     },
