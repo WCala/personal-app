@@ -13,13 +13,13 @@ Android (Tauri 2: React + Three.js interface, Rust backend).
 - For each skill: who created it and which repository it comes from.
 - A card for each skill with the description taken from its README (up to the line `<!-- personal:end -->`, if there is one) and the button to download it.
 - Installation that checks the hash of every file and asks for the permissions.
-- Skill updates: on Linux and Android a newer version installs by itself when it comes from the same repository and asks for nothing more (never while the skill is open; it can be turned off in Settings); any other update shows a dot on the skill's icon and «Aggiorna» in the skill.
+- Skill updates: on Linux and Android a newer version installs by itself when it comes from the same repository and asks for nothing more (never while the skill is open; it can be turned off in Settings); any other update shows a dot on the skill's icon and «Aggiorna» in the skill. A version that asks for a newer app is not installed, and its card says which app it needs; a version that wipes the skill's data is never automatic: the app asks first.
 - A check of the installed skills' files, on Linux and Android: from Settings the app checks the files on the device against the list made at installation, says which are changed, extra or missing, and reinstalls the skill. It finds files damaged or changed after installation; it does not protect against a program that can already write to the app's data.
 - A notice of the app's own updates, on Linux and Android: at start, at most once a day, the app asks GitHub for the list of its versions and, if there is a newer one, says so on the Home. GitHub receives the device's IP address and the app's version; it can be turned off in Settings. «Scarica» opens the browser: the app downloads and installs nothing by itself.
 - Skills run in an isolated frame, with private storage and network limited to the declared hosts.
 - Profile (editable mascot) and Settings (color, country, repositories).
 - The user's country, derived from the device's language or chosen in Settings: skills read it without asking for permissions.
-- Skill settings: each skill declares its own in the manifest, and the app shows and keeps them.
+- Skill settings: each skill declares its own in the manifest, and the app shows and keeps them. For a list of things to mark one by one (yes, no, or nothing) the skill gives the elements while it runs.
 - Backup of a skill's data: from its «Altre azioni» menu you export it to a file and import it back, merging it with the data present or restoring it. If the file comes from a repository other than the installed skill's, the app asks before importing it.
 - Storage already prepared for syncing between devices; installed skills belong to each device.
 
@@ -149,7 +149,8 @@ Skills are downloaded code, so the app does not trust them:
 6. **Settings drawn by the app.** A skill declares its settings in the manifest; in Settings
    the app draws the entries, as text, without running any of the skill's code. Every value
    is checked by the backend against the approved manifest, and a skill cannot write
-   elsewhere what the app keeps (the collections whose name starts with `_`).
+   elsewhere what the app keeps (the collections whose name starts with `_`). The elements a
+   skill gives for a list of marks are checked the same way and shown as text.
 
 7. **Backup only from the app.** Exporting and importing a skill's data is done by the app,
    from its menu: a skill cannot start it, and you choose the file in the system's dialog.

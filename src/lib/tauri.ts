@@ -44,12 +44,12 @@ export const backend: Backend = {
   catalogIcon: (id) => call("catalog_icon", { id }),
   installed: () => call<Installed[]>("installed_list"),
 
-  async install(id, onProgress, allowOriginChange = false, withoutAsking = false, reinstall = false) {
+  async install(id, onProgress, allowOriginChange = false, withoutAsking = false, reinstall = false, allowReset) {
     const stop = await listen<{ id: string; done: number; total: number }>("install-progress", (e) => {
       if (e.payload.id === id) onProgress(e.payload.done, e.payload.total);
     });
     try {
-      return await call<Installed>("skill_install", { id, allowOriginChange, withoutAsking, reinstall });
+      return await call<Installed>("skill_install", { id, allowOriginChange, withoutAsking, reinstall, allowReset });
     } finally {
       stop();
     }
@@ -59,6 +59,7 @@ export const backend: Backend = {
   skillsUpdate: (refresh) => call("skills_update", { refresh }),
   skillUpdateNotice: (id) => call("skill_update_notice", { id }),
   skillUpdateLog: (id) => call("skill_update_log", { id }),
+  skillSettingOptions: (id) => call("skill_setting_options", { id }),
   verifySkills: () => call("skill_verify"),
   appUpdateCheck: () => call("app_update_check"),
   appUpdateOpen: () => call("app_update_open"),

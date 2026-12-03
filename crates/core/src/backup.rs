@@ -6,7 +6,7 @@
 
 use crate::error::{Error, Result};
 use crate::manifest::{is_shown_as_written, is_valid_id};
-use crate::store::{check_key, is_acceptable_hlc, is_hlc, is_reserved_collection, StoredDoc, MAX_DOC_BYTES, SETTINGS_COLLECTION, SETTINGS_DOC};
+use crate::store::{check_key, is_acceptable_hlc, is_hlc, is_reserved_collection, StoredDoc, MAX_DOC_BYTES, SETTINGS_COLLECTION, SETTINGS_DOC, SETTINGS_OPTIONS_DOC};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -241,7 +241,9 @@ fn doc_problem(collection: &str, id: &str, data: &Value, hlc: &str) -> Result<Op
     if let Err(e) = check_key(collection, id) {
         return Ok(Some(e.to_string()));
     }
-    let settings = collection == SETTINGS_COLLECTION && id == SETTINGS_DOC && data.is_object();
+    // The two documents of the settings: the values and the lists of the `marks` entries.
+    // Both are checked again at every reading (`settings::values`, `settings::options`).
+    let settings = collection == SETTINGS_COLLECTION && (id == SETTINGS_DOC || id == SETTINGS_OPTIONS_DOC) && data.is_object();
     Ok(if is_reserved_collection(collection) && !settings {
         Some("la raccolta è riservata all'app".into())
     } else if data.is_null() {
@@ -674,9 +676,15 @@ mod tests {
             let err = refused(&v);
             assert!(err.starts_with("Il backup contiene un documento non valido (il numero 2)") && err.contains(why), "{field}: {err}");
         }
-        // Le impostazioni sono un solo documento, ed è un oggetto.
+        // Le impostazioni sono due documenti (i valori e gli elenchi), e sono oggetti.
         let mut v = file();
         v["documenti"][0]["id"] = json!("altro");
+        assert!(refused(&v).contains("riservata all'app"));
+        v = file();
+        v["documenti"][0]["id"] = json!(SETTINGS_OPTIONS_DOC);
+        v["documenti"][0]["data"] = json!({ "stores": [{ "id": "61", "label": "Shop one", "group": "keys" }] });
+        assert_eq!(parse(&v).expect("the lists of the `marks` settings enter")[0].id, SETTINGS_OPTIONS_DOC);
+        v["documenti"][0]["data"] = json!([1, 2]);
         assert!(refused(&v).contains("riservata all'app"));
         v = file();
         v["documenti"][0]["data"] = json!([1, 2]);

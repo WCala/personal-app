@@ -161,6 +161,7 @@ pub fn run() {
             commands::skill_export,
             commands::skill_import,
             commands::skill_call,
+            commands::skill_setting_options,
             commands::skill_open,
             commands::open_external,
             commands::settings_read,

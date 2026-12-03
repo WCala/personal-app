@@ -4,11 +4,26 @@
 // sull'interfaccia; i controlli veri (impronte dei file, permessi, isolamento) stanno nel
 // backend Rust.
 
-import { SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type SourceRef, type StoreChange } from "./types";
+import { SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SourceRef, type StoreChange } from "./types";
 import { countryInUse, isCountryCode } from "./countries";
 import { allowedUrl } from "./permissions";
 
 const REGISTRY = "/demo-registry";
+const APP_VERSION = "0.1.4";
+/** Whether version `a` is below `b`, compared as numbers, as the backend does (`update.rs`). */
+function below(a: string, b: string): boolean {
+  const [x, y] = [a, b].map((v) => v.split(".").map(Number));
+  for (let i = 0; i < 4; i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d) return d < 0;
+  }
+  return false;
+}
+/** Whether installing `skill` wipes its data here: `resetDataBelow` above the installed version. */
+const resets = (skill: CatalogSkill) => {
+  const installed = read<Installed>("local", "installed", skill.id)?.version;
+  return !!skill.resetDataBelow && !!installed && below(installed, skill.resetDataBelow);
+};
 const SOURCE: SourceRef = { label: "anteprima", home: null };
 const key = (ns: string, collection: string, id: string) => `gp:${ns}/${collection}/${id}`;
 const listeners = new Set<(c: StoreChange) => void>();
@@ -72,6 +87,8 @@ async function fetchCatalog(): Promise<Catalog> {
       originChanged: null,
       // The preview has no files to compare: the installed version again counts as the same.
       reinstall: read<Installed>("local", "installed", s.id)?.version === s.version,
+      needsApp: s.minAppVersion && below(APP_VERSION, s.minAppVersion) ? s.minAppVersion : null,
+      resetsData: resets(s),
     })),
   };
   return {
@@ -87,7 +104,7 @@ const iconUrl = (s: { id: string; icon?: string | null }) => (s.icon ? `${REGIST
 export const backend: Backend = {
   info: async (): Promise<AppInfo> => ({
     platform: "browser",
-    version: "0.1.2",
+    version: APP_VERSION,
     deviceId: "anteprima",
     deviceCountry: deviceCountry(),
     skillBase: `${REGISTRY}/skills/`,
@@ -126,10 +143,14 @@ export const backend: Backend = {
 
   installed: async () => list("local", "installed").map((d) => ({ ...(d.data as Installed), present: true })),
 
-  async install(id, onProgress) {
+  async install(id, onProgress, _allowOriginChange, _withoutAsking, _reinstall, allowReset) {
     await fetchCatalog();
     const skill = cached!.skills.find((s) => s.id === id);
     if (!skill) throw new Error(`Non trovato: la skill «${id}» non è più nel catalogo`);
+    if (skill.needsApp) throw new Error(`Serve Personal ${skill.needsApp}: aggiorna l'app`);
+    const wipes = resets(skill);
+    if (wipes && allowReset !== skill.version) throw new Error(`Permesso mancante: ${skill.name} ${skill.version} azzera i suoi dati: serve una conferma`);
+    const from = read<Installed>("local", "installed", id)?.version ?? "";
     const total = skill.files?.length ?? 1;
     for (let done = 0; done <= total; done++) {
       onProgress(done, total);
@@ -149,6 +170,13 @@ export const backend: Backend = {
       creator,
       present: true,
     };
+    if (wipes) {
+      Object.keys(localStorage)
+        .filter((k) => k.startsWith(`gp:skill:${id}/`))
+        .forEach((k) => localStorage.removeItem(k));
+      const entry: LoggedUpdate = { skill: id, da: from, a: skill.version, data: Date.now(), repository: SOURCE.label, impronta: "", novita: "", azzerati: true };
+      write("local", "aggiornamenti", `${id}:${Date.now().toString(16).padStart(16, "0")}`, entry);
+    }
     write("local", "installed", id, record);
     return record;
   },
@@ -182,6 +210,9 @@ export const backend: Backend = {
   async skillUpdateNotice() {
     return null;
   },
+  async skillSettingOptions(id) {
+    return read<Record<string, MarkOption[]>>(`skill:${id}`, SKILL_SETTINGS_COLLECTION, "opzioni") ?? {};
+  },
   async uninstall(id, deleteData) {
     remove("local", "installed", id);
     if (deleteData) {
@@ -213,9 +244,10 @@ export const backend: Backend = {
     // I valori salvati sopra i predefiniti del manifest. I controlli veri (tipo, limiti)
     // li fa il backend Rust: nell'anteprima si salva ciò che arriva.
     const settingValues = () => ({
-      ...Object.fromEntries((installed.manifest.settings ?? []).map((s) => [s.id, s.default])),
+      ...Object.fromEntries((installed.manifest.settings ?? []).map((s) => [s.id, s.type === "marks" ? {} : s.default])),
       ...(read<Record<string, unknown>>(ns, SKILL_SETTINGS_COLLECTION, "main") ?? {}),
     });
+    const lists = () => read<Record<string, MarkOption[]>>(ns, SKILL_SETTINGS_COLLECTION, "opzioni") ?? {};
     if ((method === "storage.put" || method === "storage.delete") && p.collection.startsWith("_")) {
       throw new Error("Permesso mancante: le raccolte che iniziano con «_» sono riservate all'app");
     }
@@ -226,8 +258,21 @@ export const backend: Backend = {
         return settingValues();
       case "settings.set": {
         const { id, value } = params as { id: string; value: unknown };
-        if (!(installed.manifest.settings ?? []).some((s) => s.id === id)) throw new Error(`La skill non ha dichiarato l'impostazione «${id}»`);
+        const setting = (installed.manifest.settings ?? []).find((s) => s.id === id);
+        if (!setting) throw new Error(`La skill non ha dichiarato l'impostazione «${id}»`);
+        // Of the backend's checks the preview keeps one, to show its refusal: a group's minimum.
+        const under = setting.type === "marks" && (setting.groups ?? []).find((g) => {
+          const members = (Object.hasOwn(lists(), id) ? lists()[id] : []).filter((o) => o.group === g.id);
+          return g.min !== undefined && members.filter((o) => (value as Marks)[o.id] !== "no").length < Math.min(g.min, members.length);
+        });
+        if (under) throw new Error(`Impostazione «${id}»: in «${under.label}» deve restare almeno ${under.min} elemento non escluso`);
         return write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...settingValues(), [id]: value }).data;
+      }
+      case "settings.setOptions": {
+        const { id, options } = params as { id: string; options: MarkOption[] };
+        if (!(installed.manifest.settings ?? []).some((s) => s.id === id && s.type === "marks")) throw new Error(`La skill non ha dichiarato un'impostazione a segni «${id}»`);
+        if (JSON.stringify(lists()[id]) !== JSON.stringify(options)) write(ns, SKILL_SETTINGS_COLLECTION, "opzioni", { ...lists(), [id]: options });
+        return settingValues();
       }
       case "storage.get": {
         const raw = localStorage.getItem(key(ns, p.collection, p.id!));

@@ -33,6 +33,10 @@ pub fn skill_ns(id: &str) -> String {
 /// skill ha dichiarato nel manifest (documento `main`).
 pub const SETTINGS_COLLECTION: &str = "_impostazioni";
 pub const SETTINGS_DOC: &str = "main";
+/// In the same collection, the lists of elements of the `marks` settings, which the skill
+/// gives while it runs (`settings::with_options`): a document apart, so a list saved by one
+/// device does not overwrite a value chosen on another.
+pub const SETTINGS_OPTIONS_DOC: &str = "opzioni";
 
 /// Le raccolte che iniziano con `_` sono dell'app: una skill non le scrive con `storage`,
 /// altrimenti salterebbe i controlli fatti sul manifest.

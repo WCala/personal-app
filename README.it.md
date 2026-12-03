@@ -13,13 +13,13 @@ e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
 - Per ogni skill: chi l'ha creata e da quale repository arriva.
 - Scheda di ogni skill con la descrizione presa dal suo README (fino alla riga `<!-- personal:end -->`, se c'è) e il bottone per scaricarla.
 - Installazione con controllo dell'impronta di ogni file e richiesta dei permessi.
-- Aggiornamenti delle skill: su Linux e Android una versione più alta si installa da sola quando arriva dallo stesso repository e non chiede nulla di più (mai mentre la skill è aperta; si spegne nelle Impostazioni); ogni altro aggiornamento mostra un pallino sull'icona della skill e «Aggiorna» nella skill.
+- Aggiornamenti delle skill: su Linux e Android una versione più alta si installa da sola quando arriva dallo stesso repository e non chiede nulla di più (mai mentre la skill è aperta; si spegne nelle Impostazioni); ogni altro aggiornamento mostra un pallino sull'icona della skill e «Aggiorna» nella skill. Una versione che chiede un'app più nuova non si installa, e la sua scheda dice quale app serve; una versione che azzera i dati della skill non è mai automatica: l'app chiede prima.
 - Controllo dei file delle skill installate, su Linux e Android: dalle Impostazioni l'app ricontrolla i file sul dispositivo contro l'elenco fatto all'installazione, dice quali sono cambiati, in più o mancanti, e reinstalla la skill. Trova file rovinati o cambiati dopo l'installazione; non protegge da un programma che può già scrivere nei dati dell'app.
 - Avviso degli aggiornamenti dell'app, su Linux e Android: all'avvio, al massimo una volta al giorno, l'app chiede a GitHub l'elenco delle sue versioni e, se ce n'è una più nuova, lo dice in Home. GitHub riceve l'indirizzo IP del dispositivo e la versione dell'app; si spegne nelle Impostazioni. «Scarica» apre il browser: l'app non scarica e non installa nulla da sé.
 - Skill eseguite in un riquadro isolato, con archivio privato e rete limitata agli host dichiarati.
 - Profilo (mascotte modificabile) e Impostazioni (colore, paese, repository).
 - Paese dell'utente, ricavato dalla lingua del dispositivo o scelto nelle Impostazioni: le skill lo leggono senza chiedere permessi.
-- Impostazioni delle skill: ogni skill dichiara le sue nel manifest, e l'app le mostra e le custodisce.
+- Impostazioni delle skill: ogni skill dichiara le sue nel manifest, e l'app le mostra e le custodisce. Per un elenco di cose da segnare una per una (sì, no, o niente) gli elementi li fornisce la skill mentre gira.
 - Backup dei dati di una skill: dal suo menu «Altre azioni» li esporti in un file e li reimporti, unendoli a quelli presenti o ripristinandoli. Se il file viene da un repository diverso da quello della skill installata, l'app chiede prima di importarlo.
 - Archivio già pronto per la sincronizzazione tra dispositivi; le skill installate sono di ogni dispositivo.
 
@@ -148,7 +148,9 @@ Le skill sono codice scaricato, quindi l'app non si fida:
 6. **Impostazioni disegnate dall'app.** Una skill dichiara le sue impostazioni nel manifest;
    nelle Impostazioni le voci le disegna l'app, come testo, senza eseguire codice della
    skill. Ogni valore è controllato dal backend sul manifest approvato, e una skill non può
-   scrivere altrove ciò che l'app custodisce (le raccolte che iniziano con `_`).
+   scrivere altrove ciò che l'app custodisce (le raccolte che iniziano con `_`). Gli elementi
+   che una skill fornisce per un elenco di segni si controllano allo stesso modo e si
+   mostrano come testo.
 
 7. **Backup solo dall'app.** Esportare e importare i dati di una skill lo fa l'app, dal suo
    menu: una skill non può avviarlo, e il file lo scegli tu nella finestra del sistema. Il

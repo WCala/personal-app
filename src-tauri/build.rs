@@ -20,6 +20,7 @@ const COMMANDS: &[&str] = &[
     "skill_export",
     "skill_import",
     "skill_call",
+    "skill_setting_options",
     "skill_open",
     "open_external",
     "settings_read",
