@@ -72,6 +72,14 @@ pub struct Manifest {
     /// Le impostazioni che l'app mostra e custodisce per la skill (vedi `settings.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    /// The oldest app that can run this version of the skill ("0.1.4"): an older app does not
+    /// install it and does not update to it (`update::needs_newer_app`). Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_app_version: Option<String>,
+    /// Updating from a version below this one wipes the skill's data, after the user says yes
+    /// (`update::resets_data`). Optional; never above the skill's own version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_data_below: Option<String>,
 }
 
 fn default_entry() -> String {
@@ -227,6 +235,19 @@ impl Manifest {
         if let Err(e) = settings::check_declarations(&self.settings) {
             return bad(e);
         }
+        use crate::update::{is_newer, version_numbers};
+        if self.min_app_version.as_deref().is_some_and(|v| version_numbers(v).is_none()) {
+            return bad("`minAppVersion` deve essere una versione fatta di numeri (per esempio 0.1.4)".into());
+        }
+        if let Some(below) = &self.reset_data_below {
+            // Without numbers on both sides nobody could say when the reset applies.
+            if version_numbers(below).is_none() || version_numbers(&self.version).is_none() {
+                return bad("`resetDataBelow` vuole versioni fatte di numeri, la sua e quella della skill".into());
+            }
+            if is_newer(below, &self.version) == Some(true) {
+                return bad("`resetDataBelow` non può essere più alto della versione della skill".into());
+            }
+        }
         Ok(())
     }
 
@@ -356,6 +377,38 @@ mod tests {
         let mut m = base();
         m.name = "Città & caffè, 2ª edizione".into();
         m.validate().unwrap();
+    }
+
+    fn with_fields(extra: serde_json::Value) -> Result<Manifest> {
+        let mut json = serde_json::json!({ "id": "prova", "name": "Prova", "version": "1.2.0" });
+        json.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let m: Manifest = serde_json::from_value(json)?;
+        m.validate().map(|_| m)
+    }
+
+    // `minAppVersion`: optional, 1 to 4 numbers. Without it the saved manifest gains no field.
+    #[test]
+    fn min_app_version() {
+        assert_eq!(with_fields(serde_json::json!({ "minAppVersion": "0.1.4" })).unwrap().min_app_version.as_deref(), Some("0.1.4"));
+        with_fields(serde_json::json!({ "minAppVersion": "1" })).unwrap();
+        for bad in ["", "0.1.4-beta", "v0.1.4", "0..1", "1.2.3.4.5", "ultima"] {
+            assert!(with_fields(serde_json::json!({ "minAppVersion": bad })).is_err(), "{bad}");
+        }
+        let plain = serde_json::to_value(base()).unwrap();
+        assert!(plain.get("minAppVersion").is_none() && plain.get("resetDataBelow").is_none());
+    }
+
+    // `resetDataBelow`: a version of numbers, never above the skill's own, and only for a
+    // skill whose own version is made of numbers.
+    #[test]
+    fn reset_data_below() {
+        for ok in ["1.2.0", "1.2", "1.1.9", "0.1"] {
+            with_fields(serde_json::json!({ "resetDataBelow": ok })).unwrap();
+        }
+        for bad in ["1.2.1", "1.3", "2", "", "1.2.0-beta", "sempre"] {
+            assert!(with_fields(serde_json::json!({ "resetDataBelow": bad })).is_err(), "{bad}");
+        }
+        assert!(with_fields(serde_json::json!({ "version": "1.2.0-beta", "resetDataBelow": "1.0.0" })).is_err());
     }
 
     #[test]

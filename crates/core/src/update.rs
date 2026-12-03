@@ -5,7 +5,7 @@
 //! read, an unknown origin) the user is asked.
 use crate::error::Result;
 use crate::manifest::Manifest;
-use crate::store::{Store, NS_LOCAL};
+use crate::store::{skill_ns, Store, NS_LOCAL};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -20,14 +20,16 @@ pub enum UpdatePlan {
     Ask,
 }
 
+/// The numbers of a version like "1.10.2"; `None` when it is not made of 1 to 4 numbers.
+pub fn version_numbers(v: &str) -> Option<Vec<u64>> {
+    let parts: Vec<u64> = v.split('.').map(|p| if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) { None } else { p.parse().ok() }).collect::<Option<_>>()?;
+    (1..=4).contains(&parts.len()).then_some(parts)
+}
+
 /// `candidate` against `installed`, both versions like "1.10.2". `None` when one of the two
 /// is not made of 1 to 4 numbers: then nobody can say which is newer.
 pub fn is_newer(candidate: &str, installed: &str) -> Option<bool> {
-    let parse = |v: &str| -> Option<Vec<u64>> {
-        let parts: Vec<u64> = v.split('.').map(|p| if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) { None } else { p.parse().ok() }).collect::<Option<_>>()?;
-        (1..=4).contains(&parts.len()).then_some(parts)
-    };
-    let (mut a, mut b) = (parse(candidate)?, parse(installed)?);
+    let (mut a, mut b) = (version_numbers(candidate)?, version_numbers(installed)?);
     let len = a.len().max(b.len());
     a.resize(len, 0);
     b.resize(len, 0);
@@ -46,6 +48,19 @@ pub fn same_or_fewer_permissions(old: &Manifest, new: &Manifest) -> bool {
         && new.kind == old.kind
 }
 
+/// The app version `manifest` asks for (`minAppVersion`), when the app `app` is older: then
+/// the skill is neither installed nor updated here.
+pub fn needs_newer_app<'a>(manifest: &'a Manifest, app: &str) -> Option<&'a str> {
+    manifest.min_app_version.as_deref().filter(|min| is_newer(min, app) == Some(true))
+}
+
+/// Whether moving to `candidate` wipes the skill's data: it says so (`resetDataBelow`) and
+/// the data were written by `data_version`, a version below that one. A version that does not
+/// read as numbers counts as below: the user is asked, and decides.
+pub fn resets_data(data_version: &str, candidate: &Manifest) -> bool {
+    candidate.reset_data_below.as_deref().is_some_and(|below| is_newer(below, data_version) != Some(false))
+}
+
 /// What to do with `candidate`, from `candidate_origin`, for the installed skill that came
 /// from `installed_origin` (`None` when it is not known).
 pub fn plan(installed: &Manifest, installed_origin: Option<&str>, candidate: &Manifest, candidate_origin: &str) -> UpdatePlan {
@@ -61,6 +76,10 @@ pub fn plan(installed: &Manifest, installed_origin: Option<&str>, candidate: &Ma
     if installed_origin != Some(candidate_origin) || !same_or_fewer_permissions(installed, candidate) {
         return UpdatePlan::Ask;
     }
+    // An update that wipes the data never comes by itself.
+    if resets_data(&installed.version, candidate) {
+        return UpdatePlan::Ask;
+    }
     UpdatePlan::Auto
 }
 
@@ -73,6 +92,40 @@ pub fn is_reinstall(installed: &Manifest, installed_origin: Option<&str>, candid
         && installed.version == candidate.version
         && installed_origin == Some(candidate_origin)
         && same_or_fewer_permissions(installed, candidate)
+}
+
+/// A reset under way, in `local`: `{ version }`, the version whose install wipes the data.
+/// Written before the new files are swapped in and removed once the data are gone, so a
+/// reset cut short is finished before the skill opens again (`finish_reset`).
+pub const PENDING_RESET: &str = "pendingReset";
+/// The version that wrote the data of a skill uninstalled keeping its data, in `local`:
+/// `{ version }`. Installing the skill again compares it with `resetDataBelow`.
+pub const KEPT_DATA: &str = "keptData";
+
+pub fn mark_reset(store: &Store, id: &str, version: &str) -> Result<()> {
+    store.put(NS_LOCAL, PENDING_RESET, id, &serde_json::json!({ "version": version })).map(|_| ())
+}
+
+/// Finishes the reset of `id`, if one is under way. `installed`: the version on disk now. The
+/// data are wiped (every collection, no tombstones) only when the mark names that version:
+/// the new files are in place. A mark for another version is only removed: the swap never
+/// happened, and the data stay. Returns whether the data were wiped.
+pub fn finish_reset(store: &Store, id: &str, installed: Option<&str>) -> Result<bool> {
+    let Some(mark) = store.get(NS_LOCAL, PENDING_RESET, id)? else { return Ok(false) };
+    let wipe = installed.is_some() && mark.data["version"].as_str() == installed;
+    if wipe {
+        store.drop_namespace(&skill_ns(id))?;
+    }
+    store.delete(NS_LOCAL, PENDING_RESET, id)?;
+    Ok(wipe)
+}
+
+pub fn keep_data_version(store: &Store, id: &str, version: &str) -> Result<()> {
+    store.put(NS_LOCAL, KEPT_DATA, id, &serde_json::json!({ "version": version })).map(|_| ())
+}
+
+pub fn kept_data_version(store: &Store, id: &str) -> Result<Option<String>> {
+    Ok(store.get(NS_LOCAL, KEPT_DATA, id)?.and_then(|d| d.data["version"].as_str().map(String::from)))
 }
 
 /// The automatic updates of this device, in `local` (never synchronized): one document each,
@@ -95,6 +148,9 @@ pub struct LoggedUpdate {
     /// What changed, from the skill's `NOVITA.md` (`changes_between`): Markdown, maybe empty.
     #[serde(default)]
     pub novita: String,
+    /// Whether this update wiped the skill's data (`resets_data`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub azzerati: bool,
 }
 
 /// The file where a skill tells its users what changed, one `## <version>` section each.
@@ -161,6 +217,7 @@ mod tests {
             repository: "esempio/catalogo".into(),
             impronta: "ab".repeat(32),
             novita: String::new(),
+            azzerati: false,
         }
     }
 
@@ -227,6 +284,8 @@ mod tests {
             requires: vec![],
             provides: vec![Export { id: "desideri".into(), description: String::new() }],
             settings: vec![],
+            min_app_version: None,
+            reset_data_below: None,
         }
     }
 
@@ -371,6 +430,106 @@ mod tests {
         assert!(is_reinstall(&paced(Some(5)), Some(REPO), &paced(Some(6)), REPO));
         assert!(!is_reinstall(&paced(Some(5)), Some(REPO), &paced(Some(4)), REPO));
         assert!(!is_reinstall(&paced(Some(5)), Some(REPO), &paced(None), REPO));
+    }
+
+    // `minAppVersion`: the skill is for a newer app only when the app is older than that.
+    #[test]
+    fn newer_app_needed() {
+        let asks = |min: &str| with("1.0.0", |m| m.min_app_version = Some(min.into()));
+        assert_eq!(needs_newer_app(&asks("0.1.4"), "0.1.3"), Some("0.1.4"));
+        assert_eq!(needs_newer_app(&asks("0.2"), "0.1.9"), Some("0.2"));
+        assert_eq!(needs_newer_app(&asks("0.1.4"), "0.1.4"), None);
+        assert_eq!(needs_newer_app(&asks("0.1.4"), "0.1.10"), None);
+        assert_eq!(needs_newer_app(&asks("0.1.4"), "1.0.0"), None);
+        assert_eq!(needs_newer_app(&manifest("1.0.0"), "0.1.3"), None);
+    }
+
+    // `resetDataBelow`: only from a version below it, so once, also when versions are skipped.
+    #[test]
+    fn reset_below() {
+        let resetting = |version: &str| with(version, |m| m.reset_data_below = Some("1.2.0".into()));
+        assert!(resets_data("1.1.7", &resetting("1.2.0")));
+        assert!(resets_data("1.1.5", &resetting("1.3.0")), "versions skipped");
+        assert!(resets_data("1.1", &resetting("1.2.0")));
+        assert!(!resets_data("1.2.0", &resetting("1.2.1")), "the same value again");
+        assert!(!resets_data("1.2", &resetting("1.2.1")));
+        assert!(!resets_data("1.4.0", &resetting("1.5.0")));
+        assert!(!resets_data("1.1.7", &manifest("1.2.0")), "nothing asked");
+        // An installed version that does not read as numbers: asked, and wiped.
+        assert!(resets_data("1.1.7-beta", &resetting("1.2.0")));
+    }
+
+    // An update that wipes the data is never automatic; one that no longer does is.
+    #[test]
+    fn reset_never_by_itself() {
+        let resetting = |version: &str| with(version, |m| m.reset_data_below = Some("1.2.0".into()));
+        assert_eq!(plan(&manifest("1.1.7"), Some(REPO), &resetting("1.2.0"), REPO), UpdatePlan::Ask);
+        assert_eq!(plan(&manifest("1.1.5"), Some(REPO), &resetting("1.3.0"), REPO), UpdatePlan::Ask);
+        assert_eq!(plan(&resetting("1.2.0"), Some(REPO), &resetting("1.2.1"), REPO), UpdatePlan::Auto);
+        assert_eq!(plan(&resetting("1.2.0"), Some(REPO), &resetting("1.2.0"), REPO), UpdatePlan::None);
+    }
+
+    fn with_data(store: &Store) {
+        store.put("skill:prova", "note", "a", &serde_json::json!("uno")).unwrap();
+        store.put("skill:prova", crate::store::SETTINGS_COLLECTION, crate::store::SETTINGS_DOC, &serde_json::json!({ "soglia": 3 })).unwrap();
+        store.put("skill:altra", "note", "a", &serde_json::json!("resta")).unwrap();
+    }
+
+    fn left(store: &Store, ns: &str) -> usize {
+        store.export_ns(ns).unwrap().len()
+    }
+
+    // A reset is finished only when the installed version is the marked one: then every
+    // collection of that skill goes, the reserved ones too, and nothing else.
+    #[test]
+    fn reset_finished_once() {
+        let store = Store::open_in_memory("dispositivo").unwrap();
+        with_data(&store);
+        assert!(!finish_reset(&store, "prova", Some("1.2.0")).unwrap(), "no mark, nothing wiped");
+        assert_eq!(left(&store, "skill:prova"), 2);
+        mark_reset(&store, "prova", "1.2.0").unwrap();
+        assert!(finish_reset(&store, "prova", Some("1.2.0")).unwrap());
+        assert_eq!((left(&store, "skill:prova"), left(&store, "skill:altra")), (0, 1));
+        // Data written after the reset stay: the mark is gone.
+        store.put("skill:prova", "note", "b", &serde_json::json!("nuova")).unwrap();
+        assert!(!finish_reset(&store, "prova", Some("1.2.0")).unwrap());
+        assert_eq!(left(&store, "skill:prova"), 1);
+    }
+
+    // Cut short before the swap: the old version is still installed, the data stay and the
+    // mark goes. The same when the skill is no longer there.
+    #[test]
+    fn reset_cut_before_swap() {
+        let store = Store::open_in_memory("dispositivo").unwrap();
+        with_data(&store);
+        mark_reset(&store, "prova", "1.2.0").unwrap();
+        assert!(!finish_reset(&store, "prova", Some("1.1.7")).unwrap());
+        assert_eq!(left(&store, "skill:prova"), 2);
+        assert!(store.get(NS_LOCAL, PENDING_RESET, "prova").unwrap().is_none());
+        mark_reset(&store, "prova", "1.2.0").unwrap();
+        assert!(!finish_reset(&store, "prova", None).unwrap());
+        assert_eq!(left(&store, "skill:prova"), 2);
+    }
+
+    // The version of kept data lives in `local`, per skill.
+    #[test]
+    fn kept_data() {
+        let store = Store::open_in_memory("dispositivo").unwrap();
+        assert_eq!(kept_data_version(&store, "prova").unwrap(), None);
+        keep_data_version(&store, "prova", "1.1.7").unwrap();
+        assert_eq!(kept_data_version(&store, "prova").unwrap().as_deref(), Some("1.1.7"));
+        assert_eq!(kept_data_version(&store, "altra").unwrap(), None);
+        assert_eq!(store.list(NS_LOCAL, KEPT_DATA, None, None).unwrap().len(), 1);
+    }
+
+    // The log reads the entries written before `azzerati` existed, and writes it only when true.
+    #[test]
+    fn log_entry_reset_flag() {
+        let old = serde_json::to_value(logged("prova", 1)).unwrap();
+        assert!(old.get("azzerati").is_none());
+        assert!(!serde_json::from_value::<LoggedUpdate>(old).unwrap().azzerati);
+        let wiped = serde_json::to_value(LoggedUpdate { azzerati: true, ..logged("prova", 1) }).unwrap();
+        assert_eq!(wiped["azzerati"], true);
     }
 
     // Two different skills are never one the update of the other.

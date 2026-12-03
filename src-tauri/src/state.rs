@@ -137,10 +137,17 @@ impl AppState {
         // Le impostazioni in documenti separati (Linux e Android), prima di qualunque sessione
         // di sincronizzazione.
         crate::settings::migrate(&store)?;
+        let installer = Installer::new(data_dir.join("skills"))?;
+        // A reset of a skill's data cut short by a crash ends here, before anything opens
+        // (`update::finish_reset`); the files are settled: `Installer::new` has recovered them.
+        for mark in store.list(personal_core::store::NS_LOCAL, personal_core::update::PENDING_RESET, None, None)? {
+            let installed = installer.manifest(&mark.id).ok().map(|m| m.version);
+            personal_core::update::finish_reset(&store, &mark.id, installed.as_deref())?;
+        }
         Ok(Self {
             _lock: lock,
             store: Arc::new(store),
-            installer: Installer::new(data_dir.join("skills"))?,
+            installer,
             net: personal_core::net::skill_client(skills_resolver())?,
             session: Session::default(),
             open_skill: OpenSkill::default(),
