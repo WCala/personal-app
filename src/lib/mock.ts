@@ -149,7 +149,7 @@ export const backend: Backend = {
     if (!skill) throw new Error(`Non trovato: la skill «${id}» non è più nel catalogo`);
     if (skill.needsApp) throw new Error(`Serve Personal ${skill.needsApp}: aggiorna l'app`);
     const wipes = resets(skill);
-    if (wipes && !allowReset) throw new Error(`Permesso mancante: ${skill.name} ${skill.version} azzera i suoi dati: serve una conferma`);
+    if (wipes && allowReset !== skill.version) throw new Error(`Permesso mancante: ${skill.name} ${skill.version} azzera i suoi dati: serve una conferma`);
     const from = read<Installed>("local", "installed", id)?.version ?? "";
     const total = skill.files?.length ?? 1;
     for (let done = 0; done <= total; done++) {
@@ -262,7 +262,7 @@ export const backend: Backend = {
         if (!setting) throw new Error(`La skill non ha dichiarato l'impostazione «${id}»`);
         // Of the backend's checks the preview keeps one, to show its refusal: a group's minimum.
         const under = setting.type === "marks" && (setting.groups ?? []).find((g) => {
-          const members = (lists()[id] ?? []).filter((o) => o.group === g.id);
+          const members = (Object.hasOwn(lists(), id) ? lists()[id] : []).filter((o) => o.group === g.id);
           return g.min !== undefined && members.filter((o) => (value as Marks)[o.id] !== "no").length < Math.min(g.min, members.length);
         });
         if (under) throw new Error(`Impostazione «${id}»: in «${under.label}» deve restare almeno ${under.min} elemento non escluso`);

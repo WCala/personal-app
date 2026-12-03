@@ -71,7 +71,8 @@ const when = (ms: number) => {
 };
 
 /**
- * The versions the app installed by itself on this device, newest first, with what changed
+ * The updates recorded on this device (those the app made by itself, and those that wiped
+ * the skill's data), newest first, with what changed
  * as the skill tells it (its `NOVITA.md`, without images or links: `renderNotes`).
  */
 function UpdateLog({ skillId, backend }: { skillId: string; backend: Backend }) {
@@ -304,12 +305,14 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
       }
       case "marks": {
         const marks: Marks = value && typeof value === "object" ? (value as Marks) : {};
-        const list = lists[s.id] ?? [];
+        const list = Object.hasOwn(lists, s.id) ? lists[s.id] : [];
         // One tap puts the mark, a second tap on the same one takes it away. The whole map is
         // written, so while a save is under way another is not started (as for a list).
         const mark = (option: MarkOption, to: "yes" | "no") => {
           if (pending > 0) return;
           const { [option.id]: now, ...rest } = marks;
+          // The refusal of an earlier tap does not move under this row while the save is on its way.
+          setError(s.id, "");
           setTouched((prev) => ({ ...prev, [s.id]: option.id }));
           save(s.id, now === to ? rest : { ...rest, [option.id]: to });
         };
@@ -319,6 +322,7 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
             className={`mark is-${to}`}
             aria-pressed={marks[option.id] === to}
             aria-disabled={pending > 0 || undefined}
+            aria-describedby={invalid && touched[s.id] === option.id ? errorId : undefined}
             aria-label={`${option.label}: ${to === "yes" ? "sì" : "no"}`}
             onClick={() => mark(option, to)}
           >
@@ -346,7 +350,7 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
                       <li key={o.id}>
                         <div>{o.label}</div>
                         {!o.readOnly && (
-                          <div className="mark-pair" role="group" aria-label={o.label}>
+                          <div className="mark-pair">
                             {toggle(o, "yes")}
                             {toggle(o, "no")}
                           </div>

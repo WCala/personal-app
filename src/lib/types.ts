@@ -220,8 +220,8 @@ export interface Backend {
     withoutAsking?: boolean,
     /** The installed version again: the backend refuses if the catalog's may do anything more. */
     reinstall?: boolean,
-    /** The user confirmed that this version wipes the skill's data; without it the backend refuses. */
-    allowReset?: boolean,
+    /** The version the user confirmed, knowing it wipes the skill's data; the backend refuses another. */
+    allowReset?: string,
   ): Promise<Installed>;
   /** The lists of elements of a skill's `marks` settings, by setting id, as the skill last gave them. */
   skillSettingOptions(id: string): Promise<Record<string, MarkOption[]>>;

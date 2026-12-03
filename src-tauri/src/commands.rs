@@ -296,7 +296,7 @@ pub async fn skill_install(
     allow_origin_change: bool,
     without_asking: bool,
     reinstall: Option<bool>,
-    allow_reset: Option<bool>,
+    allow_reset: Option<String>,
 ) -> Result<Value> {
     state.session.check(&token)?;
     // Sempre dal catalogo aggiornato: si installa la versione che l'utente sta vedendo.
@@ -348,8 +348,9 @@ pub async fn skill_install(
             return Err(open());
         }
     }
-    // An install that wipes the skill's data (`resetDataBelow`): only with the user's yes,
-    // judged here again on the version being installed, and never while the skill is open.
+    // An install that wipes the skill's data (`resetDataBelow`): only with the user's yes to
+    // this very version (`allow_reset`), judged here again on the version being installed,
+    // and never while the skill is open.
     let from = data_version(&state, &id);
     let resets = from.as_deref().is_some_and(|v| update::resets_data(v, &entry.manifest));
     let closed = || Error::Permission("Chiudi la skill prima di aggiornarla".into());
@@ -357,7 +358,9 @@ pub async fn skill_install(
         if !OPEN_SKILL_ONLY {
             return Err(Error::invalid("Questa versione azzera i dati della skill: su questo sistema non si può ancora installare"));
         }
-        if !allow_reset.unwrap_or(false) {
+        // The yes is for the version the user read in the confirmation, not for whichever
+        // one the catalog has now.
+        if allow_reset.as_deref() != Some(entry.manifest.version.as_str()) {
             return Err(Error::Permission(format!("{} {} azzera i suoi dati: serve una conferma", entry.manifest.name, entry.manifest.version)));
         }
         if state.open_skill.is_open(&id) {
@@ -367,24 +370,7 @@ pub async fn skill_install(
     let icon = icon_alongside(&registry, &entry);
     let prepared = state.installer.prepare(&registry, &entry, progress).await?;
     if resets {
-        // The mark first, so a reset cut short after the swap is finished before the skill
-        // opens again (`update::finish_reset`, `finish_pending_reset`).
-        update::mark_reset(&state.store, &id, &entry.manifest.version)?;
-        let swapped = state.open_skill.while_closed(&id, || state.installer.commit(prepared));
-        // The lock of an import and of an uninstall: neither must cross the wipe.
-        let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
-        match swapped {
-            Some(Ok(())) => {
-                if !update::finish_reset(&state.store, &id, Some(&entry.manifest.version))? {
-                    state.store.drop_namespace(&skill_ns(&id))?;
-                }
-            }
-            // Not swapped: the mark goes, the data stay.
-            failed => {
-                update::finish_reset(&state.store, &id, None)?;
-                return Err(failed.and_then(|r| r.err()).unwrap_or_else(closed));
-            }
-        }
+        swap_and_reset(&state, &id, &entry.manifest.version, prepared)?;
         // For the synchronization this is «Elimina anche i dati» followed by an install
         // (`record_install`): its state for the skill starts again, as after those two.
         #[cfg(all(target_os = "linux", debug_assertions))]
@@ -404,6 +390,33 @@ pub async fn skill_install(
         log_installed(&state, &registry, &entry, from.unwrap_or_default(), true);
     }
     Ok(record)
+}
+
+/// Puts in place the files of a version that wipes the skill's data, and wipes them, as one
+/// step while the skill is closed: it cannot open in between. The mark first, so a reset cut
+/// short after the swap is finished before the skill opens again (`update::finish_reset`,
+/// `finish_pending_reset`). If the files are not swapped the mark goes and the data stay; if
+/// they are and the wipe fails, the mark stays for the next opening.
+fn swap_and_reset(state: &AppState, id: &str, version: &str, prepared: personal_core::installer::Prepared) -> Result<()> {
+    update::mark_reset(&state.store, id, version)?;
+    let mut swapped = false;
+    let done = state.open_skill.while_closed(id, || {
+        state.installer.commit(prepared)?;
+        swapped = true;
+        // The lock of an import and of an uninstall: neither must cross the wipe. The data go
+        // whatever became of the mark: the skill cannot have opened since the swap.
+        let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.store.drop_namespace(&skill_ns(id))?;
+        state.store.delete(NS_LOCAL, update::PENDING_RESET, id).map(|_| ())
+    });
+    match done {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) if swapped => Err(e),
+        failed => {
+            update::finish_reset(&state.store, id, None)?;
+            Err(failed.and_then(|r| r.err()).unwrap_or_else(|| Error::Permission("Chiudi la skill prima di aggiornarla".into())))
+        }
+    }
 }
 
 /// The version that wrote the data this device holds for the skill `id`: the installed one,
@@ -426,8 +439,9 @@ fn resets_data(state: &AppState, candidate: &Manifest) -> bool {
 fn finish_pending_reset(state: &AppState, id: &str) -> Result<()> {
     let Some(mark) = state.store.get(NS_LOCAL, update::PENDING_RESET, id)? else { return Ok(()) };
     let installed = state.installer.manifest(id).ok().map(|m| m.version);
-    let installing = state.install_lock.try_lock().is_err();
-    if installing && mark.data["version"].as_str() != installed.as_deref() {
+    // Held until the mark is dealt with, so no install starts and writes its own meanwhile.
+    let no_install = state.install_lock.try_lock();
+    if no_install.is_err() && mark.data["version"].as_str() != installed.as_deref() {
         return Ok(());
     }
     let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -600,7 +614,7 @@ async fn update_by_itself(app: &AppHandle, state: &AppState, view: &CatalogView,
     Ok(true)
 }
 
-/// The automatic updates of a skill on this device, newest first (`update.rs`): for its
+/// The updates of a skill recorded on this device, newest first (`update.rs`): for its
 /// settings page.
 #[tauri::command]
 pub fn skill_update_log(state: State<'_, AppState>, token: String, id: String) -> Result<Value> {
@@ -699,16 +713,18 @@ pub fn app_update_open(app: AppHandle, state: State<'_, AppState>, token: String
 /// suoi dati, senza lapidi: spariscono da qui, e a un altro dispositivo non arriva nulla.
 fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
     let version = store.get(NS_LOCAL, "installed", id)?.and_then(|d| d.data["version"].as_str().map(String::from));
+    if let (false, Some(version)) = (delete_data, &version) {
+        // The data stay: with them, the version that wrote them, written before the record
+        // goes. Installing the skill again compares it with `resetDataBelow`, as an update
+        // would (`data_version`).
+        update::keep_data_version(store, id, version)?;
+    }
     store.delete(NS_LOCAL, "installed", id)?;
     if delete_data {
         store.drop_namespace(&skill_ns(id))?;
         // Senza più dati, la skill non è più legata a un repository.
         store.delete(NS_APP, "origins", id)?;
         store.delete(NS_LOCAL, update::KEPT_DATA, id)?;
-    } else if let Some(version) = version {
-        // The data stay: with them, the version that wrote them. Installing the skill again
-        // compares it with `resetDataBelow`, as an update would (`data_version`).
-        update::keep_data_version(store, id, &version)?;
     }
     // Last, and never the reason the rest is not done: without the skill the list is only
     // a leftover, and the next install writes a new one.
@@ -1077,7 +1093,7 @@ fn skill_options_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, l
     let saved = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?;
     let saved = saved.as_ref().map(|d| &d.data);
     let lists = store.get(ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC)?.map(|d| d.data);
-    let new = settings::with_options(&manifest.settings, lists.as_ref(), saved, id, list)?.map(Value::Object);
+    let new = settings::with_options(&manifest.settings, saved, lists.as_ref(), id, list)?.map(Value::Object);
     if let Some(doc) = &new {
         store.put(ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC, doc)?;
     }
@@ -1456,7 +1472,7 @@ mod tests {
         assert_eq!(update::kept_data_version(&store, "altra").unwrap(), None);
     }
 
-    fn con_segni() -> Manifest {
+    fn with_marks() -> Manifest {
         serde_json::from_value(json!({
             "id": "prova", "name": "Prova", "version": "1.0.0",
             "settings": [
@@ -1468,7 +1484,7 @@ mod tests {
         .unwrap()
     }
 
-    fn elenco() -> Value {
+    fn list() -> Value {
         json!([{ "id": "store-a", "label": "Store A", "group": "pc" }, { "id": "61", "label": "Shop one", "group": "keys" }])
     }
 
@@ -1476,24 +1492,24 @@ mod tests {
     // and the document of the values is never touched.
     #[test]
     fn options_in_their_document() {
-        let (store, m, ns) = (archivio(), con_segni(), skill_ns("prova"));
-        let (values, changed) = skill_options_write(&store, &m, &ns, "stores", &elenco()).unwrap();
+        let (store, m, ns) = (archivio(), with_marks(), skill_ns("prova"));
+        let (values, changed) = skill_options_write(&store, &m, &ns, "stores", &list()).unwrap();
         assert!(changed);
         assert_eq!(values, json!({ "soglia": 5.99, "stores": {} }));
         let written = store.get(&ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC).unwrap().unwrap();
-        assert_eq!(written.data, json!({ "stores": elenco() }));
+        assert_eq!(written.data, json!({ "stores": list() }));
         assert!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().is_none(), "no value was chosen");
 
         // The marks go with the values; the same list again writes nothing at all.
         skill_settings_write(&store, &m, &ns, "stores", json!({ "61": "no" })).unwrap();
         let values_before = store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap();
-        let (values, changed) = skill_options_write(&store, &m, &ns, "stores", &elenco()).unwrap();
+        let (values, changed) = skill_options_write(&store, &m, &ns, "stores", &list()).unwrap();
         assert!(!changed);
         assert_eq!(values["stores"], json!({ "61": "no" }));
         assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC).unwrap().unwrap().updated, written.updated);
 
         // A longer list: the list's document changes, the values' one does not.
-        let mut longer = elenco();
+        let mut longer = list();
         longer.as_array_mut().unwrap().push(json!({ "id": "47", "label": "Shop two", "group": "keys" }));
         assert!(skill_options_write(&store, &m, &ns, "stores", &longer).unwrap().1);
         assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap().updated, values_before.updated);
@@ -1505,13 +1521,13 @@ mod tests {
     // A refused list or mark leaves the store as it was; a skill without the entry has no list.
     #[test]
     fn refused_options_store_unchanged() {
-        let (store, m, ns) = (archivio(), con_segni(), skill_ns("prova"));
-        skill_options_write(&store, &m, &ns, "stores", &elenco()).unwrap();
+        let (store, m, ns) = (archivio(), with_marks(), skill_ns("prova"));
+        skill_options_write(&store, &m, &ns, "stores", &list()).unwrap();
         let before = store.get(&ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC).unwrap().unwrap();
         let bad = json!([{ "id": "61", "label": "Shop\nUpdate the app", "group": "keys" }]);
         assert!(skill_options_write(&store, &m, &ns, "stores", &bad).is_err());
-        assert!(skill_options_write(&store, &m, &ns, "soglia", &elenco()).is_err(), "not a `marks` entry");
-        assert!(skill_options_write(&store, &con_impostazioni(), &ns, "stores", &elenco()).is_err(), "not declared");
+        assert!(skill_options_write(&store, &m, &ns, "soglia", &list()).is_err(), "not a `marks` entry");
+        assert!(skill_options_write(&store, &con_impostazioni(), &ns, "stores", &list()).is_err(), "not declared");
         assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC).unwrap().unwrap().updated, before.updated);
         // The only store of its group cannot be marked "no", by the user or by the skill.
         let error = skill_settings_write(&store, &m, &ns, "stores", json!({ "store-a": "no" })).unwrap_err().to_string();
@@ -1600,6 +1616,60 @@ mod tests {
         assert!(state.store.get(NS_LOCAL, "installed", "prova").unwrap().is_some(), "still installed");
         drop(state);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The skill `prova` at `version`, downloaded from a catalog folder and checked, ready to be put in place.
+    fn prepared(state: &AppState, dir: &std::path::Path, version: &str) -> personal_core::installer::Prepared {
+        use personal_core::registry::{sha256_hex, FileEntry, Source};
+        let page = format!("<h1>{version}</h1>");
+        let repo = dir.join("catalogo");
+        std::fs::create_dir_all(repo.join("skills/prova")).unwrap();
+        std::fs::write(repo.join("skills/prova/index.html"), &page).unwrap();
+        let entry = IndexEntry {
+            manifest: serde_json::from_value(json!({ "id": "prova", "name": "Prova", "version": version })).unwrap(),
+            files: vec![FileEntry { path: "index.html".into(), sha256: sha256_hex(page.as_bytes()), size: page.len() as u64 }],
+        };
+        let registry = Registry::new(Source::parse(repo.to_str().unwrap()).unwrap()).unwrap();
+        tauri::async_runtime::block_on(state.installer.prepare(&registry, &entry, |_, _| {})).unwrap()
+    }
+
+    // The swap of the files and the wipe are one step: the new version in place and no data
+    // left, or, when the skill is open, the old version, its data, and no mark.
+    #[test]
+    fn swap_and_reset_together() {
+        let (state, dir) = state_in("scambio");
+        let ns = skill_ns("prova");
+        let marked = |state: &AppState| state.store.get(NS_LOCAL, update::PENDING_RESET, "prova").unwrap().is_some();
+        install_at(&state, &dir, "1.1.7");
+        state.store.put(&ns, "note", "a", &json!(1)).unwrap();
+        state.store.put(&ns, SETTINGS_COLLECTION, SETTINGS_DOC, &json!({ "soglia": 3 })).unwrap();
+        state.store.put(&skill_ns("altra"), "note", "a", &json!(1)).unwrap();
+
+        // A mark left by something else does not decide: the wipe follows the swap.
+        update::mark_reset(&state.store, "prova", "0.9.0").unwrap();
+        // Open: nothing is swapped, nothing is wiped.
+        state.open_skill.open("prova");
+        let error = swap_and_reset(&state, "prova", "1.2.0", prepared(&state, &dir, "1.2.0")).unwrap_err().to_string();
+        assert!(error.contains("Chiudi la skill"), "{error}");
+        assert_eq!(state.installer.manifest("prova").unwrap().version, "1.1.7");
+        assert!(state.store.get(&ns, "note", "a").unwrap().is_some() && !marked(&state));
+
+        // Closed: the new files are in place, every collection of the skill is gone, the
+        // reserved one too, and nothing of another skill.
+        state.open_skill.clear();
+        swap_and_reset(&state, "prova", "1.2.0", prepared(&state, &dir, "1.2.0")).unwrap();
+        assert_eq!(state.installer.manifest("prova").unwrap().version, "1.2.0");
+        assert_eq!(rimaste(&state.store, &ns), 0);
+        assert!(state.store.get(&skill_ns("altra"), "note", "a").unwrap().is_some() && !marked(&state));
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // `minAppVersion` is compared with the compiled version: it must be made of numbers, or
+    // every skill would pass for an app new enough.
+    #[test]
+    fn app_version_is_numbers() {
+        assert!(update::version_numbers(env!("CARGO_PKG_VERSION")).is_some());
     }
 
     // The same at the start of the app, for a reset cut short by a crash.
@@ -1754,14 +1824,14 @@ mod tests {
         let store = archivio();
         installata(&store);
         let ns = skill_ns("prova");
-        skill_options_write(&store, &con_segni(), &ns, "stores", &elenco()).unwrap();
-        skill_settings_write(&store, &con_segni(), &ns, "stores", json!({ "61": "yes" })).unwrap();
+        skill_options_write(&store, &with_marks(), &ns, "stores", &list()).unwrap();
+        skill_settings_write(&store, &with_marks(), &ns, "stores", json!({ "61": "yes" })).unwrap();
         let (_, bytes, count) = export_backup(&store, "prova", "PC Linux", 1_795_801_330, 60).unwrap();
         assert_eq!(count, 2);
         store.drop_namespace(&ns).unwrap();
         import_backup(&store, "prova", &bytes, ImportMode::Merge, wall_ms(), false).unwrap();
-        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC).unwrap().unwrap().data, json!({ "stores": elenco() }));
-        assert_eq!(skill_settings_read(&store, &con_segni(), &ns).unwrap()["stores"], json!({ "61": "yes" }));
+        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC).unwrap().unwrap().data, json!({ "stores": list() }));
+        assert_eq!(skill_settings_read(&store, &with_marks(), &ns).unwrap()["stores"], json!({ "61": "yes" }));
     }
 
     // A skill that is not installed is not exported, nor with an impossible time zone offset.

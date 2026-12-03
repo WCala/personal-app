@@ -128,8 +128,9 @@ pub fn kept_data_version(store: &Store, id: &str) -> Result<Option<String>> {
     Ok(store.get(NS_LOCAL, KEPT_DATA, id)?.and_then(|d| d.data["version"].as_str().map(String::from)))
 }
 
-/// The automatic updates of this device, in `local` (never synchronized): one document each,
-/// the last `UPDATE_LOG_KEEP` per skill. The backend writes it where it updates by itself; the
+/// The updates recorded on this device, in `local` (never synchronized): one document each,
+/// the last `UPDATE_LOG_KEEP` per skill. The backend writes it where it updates by itself,
+/// and for an update by hand that wipes the skill's data; the
 /// skill's settings page shows it; the skill does not read it.
 pub const UPDATE_LOG: &str = "aggiornamenti";
 pub const UPDATE_LOG_KEEP: usize = 20;

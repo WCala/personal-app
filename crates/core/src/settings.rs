@@ -7,6 +7,7 @@
 
 use crate::error::{Error, Result};
 use crate::manifest::{has_visible_text, is_shown_as_written, is_valid_id};
+use crate::store::MAX_DOC_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -92,6 +93,31 @@ pub struct Setting {
     pub groups: Vec<Group>,
 }
 
+/// Characters that cannot be seen and that `is_shown_as_written` lets through: they are
+/// refused only in the labels a skill gives while it runs, which may come from a web page
+/// (the rule of the manifest stays as it is: an installed skill must keep reading).
+fn is_unseen(c: char) -> bool {
+    matches!(c, '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{206A}'..='\u{206F}' | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// The most signs in a row that are neither letters nor digits (nor spaces) in such a label:
+/// a pile of combining marks would spill out of its row.
+const MAX_SIGNS_IN_A_ROW: usize = 4;
+
+/// The label of an element given by a skill while it runs: text to read, with a letter or a
+/// digit in it, single plain spaces only (wide spaces can fake a second line), no unseen
+/// characters, no long runs of signs.
+fn is_option_label(s: &str) -> bool {
+    let plain_spaces = s.chars().all(|c| !c.is_whitespace() || c == ' ') && !s.contains("  ") && s.trim() == s;
+    let mut run = 0;
+    let short_runs = s.chars().all(|c| {
+        run = if c.is_alphanumeric() || c == ' ' { 0 } else { run + 1 };
+        run <= MAX_SIGNS_IN_A_ROW
+    });
+    is_plain_text(s, MAX_OPTION_LABEL) && s.chars().any(char::is_alphanumeric) && !s.chars().any(is_unseen) && plain_spaces && short_runs
+}
+
 /// The id of a group or of an element of a `marks` entry: 1–64 of `[a-z0-9-]`.
 fn is_mark_id(s: &str) -> bool {
     (1..=MAX_MARK_ID).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
@@ -121,8 +147,11 @@ impl Setting {
         if !is_mark_id(&option.id) {
             return Err(format!("l'id di un elemento ha da 1 a {MAX_MARK_ID} caratteri tra minuscole, cifre e trattini"));
         }
-        if !is_plain_text(&option.label, MAX_OPTION_LABEL) {
-            return Err(format!("l'elemento «{}» vuole un'etichetta di massimo {MAX_OPTION_LABEL} caratteri, senza a capo né caratteri nascosti", option.id));
+        if !is_option_label(&option.label) {
+            return Err(format!(
+                "l'elemento «{}» vuole un'etichetta di massimo {MAX_OPTION_LABEL} caratteri, con una lettera o una cifra, spazi singoli, senza a capo né caratteri nascosti",
+                option.id
+            ));
         }
         if !self.groups.iter().any(|g| g.id == option.group) {
             return Err(format!("l'elemento «{}» è in un gruppo non dichiarato", option.id));
@@ -143,8 +172,16 @@ impl Setting {
             .collect()
     }
 
+    /// The marks of this entry as they are read: those that still hold with the list, and
+    /// none at all if they leave a group under its minimum.
+    fn marks_read(&self, saved: Option<&Value>, list: &[MarkOption]) -> Map<String, Value> {
+        let marks = self.marks_kept(saved, list);
+        if self.under_minimum(list, &marks).is_some() { Map::new() } else { marks }
+    }
+
     /// The first group that `marks` would leave under its minimum: fewer elements not marked
-    /// "no" than `min`, or than the group has when it has fewer.
+    /// "no" than `min`, or than the group has when it has fewer. A read-only element is never
+    /// marked, so it counts among those left.
     fn under_minimum(&self, options: &[MarkOption], marks: &Map<String, Value>) -> Option<&Group> {
         self.groups.iter().find(|g| {
             let Some(min) = g.min else { return false };
@@ -299,9 +336,27 @@ fn read_value(setting: &Setting, saved: Option<&Value>, lists: Option<&Value>) -
     if setting.kind != SettingType::Marks {
         return saved.filter(|v| setting.check_value(v, &[]).is_ok()).unwrap_or(&setting.default).clone();
     }
-    let list = options(setting, lists);
-    let marks = setting.marks_kept(saved, &list);
-    Value::Object(if setting.under_minimum(&list, &marks).is_some() { Map::new() } else { marks })
+    Value::Object(setting.marks_read(saved, &options(setting, lists)))
+}
+
+/// What does not fit one document of the store is refused here, with the entry's name, and
+/// not by the store with a message that says nothing of the settings.
+fn fits_document(doc: &Map<String, Value>) -> bool {
+    serde_json::to_vec(doc).is_ok_and(|bytes| bytes.len() <= MAX_DOC_BYTES)
+}
+
+/// The saved value of an entry as it stays in the document when another entry is written:
+/// as it is if it still passes the checks, otherwise gone. The saved marks stay even when the
+/// list does not have their elements now (it may be on its way from another device, or cut
+/// short by a page that did not load): they are pruned when read, never by a write elsewhere.
+fn kept_value(setting: &Setting, saved: &Value) -> Option<Value> {
+    let keeps = match setting.kind {
+        SettingType::Marks => saved.as_object().is_some_and(|marks| {
+            marks.len() <= MAX_MARK_OPTIONS && marks.iter().all(|(id, mark)| is_mark_id(id) && matches!(mark.as_str(), Some("yes" | "no")))
+        }),
+        _ => setting.check_value(saved, &[]).is_ok(),
+    };
+    keeps.then(|| saved.clone())
 }
 
 /// I valori di tutte le voci dichiarate: quello salvato se supera i controlli, altrimenti
@@ -323,28 +378,25 @@ pub fn with_value(settings: &[Setting], stored: Option<&Value>, lists: Option<&V
         .ok_or_else(|| Error::Invalid(format!("La skill non ha dichiarato l'impostazione «{id}»")))?;
     setting.check_value(&value, &options(setting, lists)).map_err(|e| Error::Invalid(format!("Impostazione «{id}»: {e}")))?;
     let mut doc: Map<String, Value> = match stored.and_then(Value::as_object) {
-        Some(saved) => settings
-            .iter()
-            .filter(|s| saved.contains_key(&s.id))
-            .map(|s| (s.id.clone(), read_value(s, saved.get(&s.id), lists)))
-            // A value back at its default, or marks that no longer hold, are not chosen values.
-            .filter(|(id, v)| saved.get(id) == Some(v) || v.as_object().is_some_and(|marks| !marks.is_empty()))
-            .collect(),
+        Some(saved) => settings.iter().filter_map(|s| Some((s.id.clone(), kept_value(s, saved.get(&s.id)?)?))).collect(),
         None => Map::new(),
     };
     doc.insert(setting.id.clone(), value);
+    if !fits_document(&doc) {
+        return Err(Error::Invalid(format!("Impostazione «{id}»: i valori di questa skill occupano troppo spazio in tutto (max {} KB)", MAX_DOC_BYTES / 1024)));
+    }
     Ok(doc)
 }
 
 /// The document of the lists to save after `list` becomes the list of the `marks` entry `id`;
 /// `None` when it is the saved one already, so nothing is written. All or nothing: one
-/// element that does not pass refuses the whole list. `stored`: the saved lists; `values`:
-/// the saved values, whose marks must not be left under a group's minimum.
-pub fn with_options(settings: &[Setting], stored: Option<&Value>, values: Option<&Value>, id: &str, list: &Value) -> Result<Option<Map<String, Value>>> {
-    let marks = |s: &&Setting| s.kind == SettingType::Marks;
+/// element that does not pass refuses the whole list. `stored`: the saved values, whose marks
+/// must not be left under a group's minimum; `lists`: the saved lists.
+pub fn with_options(settings: &[Setting], stored: Option<&Value>, lists: Option<&Value>, id: &str, list: &Value) -> Result<Option<Map<String, Value>>> {
+    let is_marks = |s: &&Setting| s.kind == SettingType::Marks;
     let setting = settings
         .iter()
-        .filter(marks)
+        .filter(is_marks)
         .find(|s| s.id == id)
         .ok_or_else(|| Error::Invalid(format!("La skill non ha dichiarato un'impostazione a segni «{id}»")))?;
     let bad = |why: String| Error::Invalid(format!("Impostazione «{id}»: {why}"));
@@ -361,28 +413,38 @@ pub fn with_options(settings: &[Setting], stored: Option<&Value>, values: Option
         if !seen.insert(option.id.clone()) {
             return Err(bad(format!("l'elemento «{}» è ripetuto", option.id)));
         }
+        // Two rows that read the same in one group cannot be told apart.
+        if new.iter().any(|other: &MarkOption| other.group == option.group && other.label == option.label) {
+            return Err(bad(format!("nel gruppo «{}» due elementi hanno la stessa etichetta, «{}»", option.group, option.label)));
+        }
         new.push(option);
     }
     let saved_list = serde_json::to_value(&new)?;
     if serde_json::to_vec(&saved_list)?.len() > MAX_OPTIONS_BYTES {
         return Err(bad(format!("l'elenco occupa troppo spazio (max {} KB)", MAX_OPTIONS_BYTES / 1024)));
     }
-    let kept = setting.marks_kept(values.and_then(|doc| doc.get(id)), &new);
-    if let Some(group) = setting.under_minimum(&new, &kept) {
-        return Err(bad(minimum_message(group)));
-    }
-    if new == options(setting, stored) {
+    let old = options(setting, lists);
+    if new == old {
         return Ok(None);
+    }
+    // The marks as they are read today (none, if they are already under a minimum: then
+    // there is nothing the new list could spoil) must not be left under a minimum by it.
+    let marks = Value::Object(setting.marks_read(stored.and_then(|doc| doc.get(id)), &old));
+    if let Some(group) = setting.under_minimum(&new, &setting.marks_kept(Some(&marks), &new)) {
+        return Err(bad(minimum_message(group)));
     }
     // The lists of the other entries stay, checked again as at every reading.
     let mut doc: Map<String, Value> = settings
         .iter()
-        .filter(marks)
+        .filter(is_marks)
         .filter(|s| s.id != id)
-        .filter_map(|s| Some((s.id.clone(), serde_json::to_value(options(s, stored)).ok()?)))
+        .filter_map(|s| Some((s.id.clone(), serde_json::to_value(options(s, lists)).ok()?)))
         .filter(|(_, list)| list.as_array().is_some_and(|l| !l.is_empty()))
         .collect();
     doc.insert(setting.id.clone(), saved_list);
+    if !fits_document(&doc) {
+        return Err(bad(format!("gli elenchi di questa skill occupano troppo spazio in tutto (max {} KB)", MAX_DOC_BYTES / 1024)));
+    }
     Ok(Some(doc))
 }
 
@@ -669,6 +731,7 @@ mod tests {
         manifest(stores(json!({ "groups": [{ "id": "x".repeat(64), "label": "Uno" }] }))).unwrap();
     }
 
+    // Every wrong declaration of a `marks` entry makes the manifest invalid.
     #[test]
     fn marks_declaration_refused() {
         let group = |extra: Value| {
@@ -712,11 +775,11 @@ mod tests {
         let read = options(&marks()[0], Some(&doc));
         assert_eq!(read.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["console-store", "store-a", "store-b", "61"]);
         assert!(read[0].read_only && !read[1].read_only);
-        assert!(with_options(&marks(), Some(&doc), None, "stores", &list()).unwrap().is_none(), "unchanged: nothing to write");
+        assert!(with_options(&marks(), None, Some(&doc), "stores", &list()).unwrap().is_none(), "unchanged: nothing to write");
         let grown = json!([{ "id": "61", "label": "Shop one", "group": "keys" }, { "id": "47", "label": "Shop two", "group": "keys" }]);
-        assert_eq!(Value::Object(with_options(&marks(), Some(&doc), None, "stores", &grown).unwrap().unwrap()), json!({ "stores": grown }));
+        assert_eq!(Value::Object(with_options(&marks(), None, Some(&doc), "stores", &grown).unwrap().unwrap()), json!({ "stores": grown }));
         // An empty list is a list.
-        assert_eq!(Value::Object(with_options(&marks(), Some(&doc), None, "stores", &json!([])).unwrap().unwrap()), json!({ "stores": [] }));
+        assert_eq!(Value::Object(with_options(&marks(), None, Some(&doc), "stores", &json!([])).unwrap().unwrap()), json!({ "stores": [] }));
     }
 
     // Labels and ids come from pages written by others: every element is checked, and one
@@ -728,7 +791,7 @@ mod tests {
             item.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             json!([{ "id": "store-a", "label": "Store A", "group": "pc" }, item])
         };
-        let many = |n: usize| -> Value { (0..n).map(|i| json!({ "id": format!("s{i}"), "label": "Shop", "group": "keys" })).collect() };
+        let many = |n: usize| -> Value { (0..n).map(|i| json!({ "id": format!("s{i}"), "label": format!("Shop {i}"), "group": "keys" })).collect() };
         with_options(&marks(), None, None, "stores", &one(json!({}))).expect("the base list passes: each case breaks it in one point");
         let cases = [
             ("not a list", json!({ "61": "Shop one" })),
@@ -745,6 +808,14 @@ mod tests {
             ("label that reverses the text", one(json!({ "label": "Shop \u{202E}eno" }))),
             ("label that cannot be seen", one(json!({ "label": "\u{200B}\u{3164}" }))),
             ("label of spaces", one(json!({ "label": "   " }))),
+            ("label of signs only", one(json!({ "label": "—·—" }))),
+            ("label that only looks empty", one(json!({ "label": "\u{E0100}\u{180B}" }))),
+            ("label with a character that cannot be seen", one(json!({ "label": "Store\u{E0100}" }))),
+            ("label with wide spaces that fake a line", one(json!({ "label": format!("Shop{}Update the app", "\u{3000}".repeat(40)) }))),
+            ("label with two spaces in a row", one(json!({ "label": "Shop  one" }))),
+            ("label that starts with a space", one(json!({ "label": " Shop one" }))),
+            ("label with a pile of combining marks", one(json!({ "label": format!("S{}", "\u{0301}".repeat(79)) }))),
+            ("the label of another element of the group", one(json!({ "label": "Store A", "group": "pc" }))),
             ("label too long", one(json!({ "label": "x".repeat(81) }))),
             ("no label", json!([{ "id": "61", "group": "keys" }])),
             ("undeclared group", one(json!({ "group": "altri" }))),
@@ -759,8 +830,12 @@ mod tests {
         with_options(&marks(), None, None, "stores", &many(MAX_MARK_OPTIONS)).unwrap();
         with_options(&marks(), None, None, "stores", &one(json!({ "id": "x".repeat(64), "label": "è".repeat(80) }))).unwrap();
         with_options(&marks(), None, None, "stores", &one(json!({ "label": "<b>Shop</b> & <script>" }))).unwrap();
+        // Names as shops write them, and the same label in another group.
+        for label in ["K4G", "eww.gg", "2game.com", "Gamers-Outlet.net", "Xbox Series X|S", "Città & caffè", "PS Store IT", "Store A"] {
+            with_options(&marks(), None, None, "stores", &one(json!({ "label": label }))).unwrap_or_else(|e| panic!("{label}: {e}"));
+        }
         // 500 elements with the longest labels do not fit the saved list.
-        let heavy: Value = (0..MAX_MARK_OPTIONS).map(|i| json!({ "id": format!("s{i}"), "label": "\u{1F3AE}".repeat(80), "group": "keys" })).collect();
+        let heavy: Value = (0..MAX_MARK_OPTIONS).map(|i| json!({ "id": format!("s{i}"), "label": format!("{}{i:03}", "漢".repeat(77)), "group": "keys" })).collect();
         assert!(with_options(&marks(), None, None, "stores", &heavy).unwrap_err().to_string().contains("troppo spazio"));
         // Only a declared `marks` entry has a list.
         assert!(with_options(&marks(), None, None, "altri", &list()).is_err());
@@ -807,9 +882,19 @@ mod tests {
         // A list that would leave the saved marks under the minimum is refused, and says why.
         let saved = json!({ "stores": { "store-a": "no" } });
         let only_a = json!([{ "id": "store-a", "label": "Store A", "group": "pc" }]);
-        let error = with_options(&marks(), Some(&lists), Some(&saved), "stores", &only_a).unwrap_err().to_string();
+        let error = with_options(&marks(), Some(&saved), Some(&lists), "stores", &only_a).unwrap_err().to_string();
         assert!(error.contains("«PC stores»"), "{error}");
-        with_options(&marks(), Some(&lists), None, "stores", &only_a).unwrap();
+        with_options(&marks(), None, Some(&lists), "stores", &only_a).unwrap();
+        // Marks already under a minimum (the skill added `min` in a new version, or two
+        // devices wrote one document each) read as none: the skill can still give its list.
+        let under = json!({ "stores": { "store-a": "no", "store-b": "no" } });
+        assert_eq!(Value::Object(values(&marks(), Some(&under), Some(&lists))), json!({ "stores": {} }));
+        assert!(with_options(&marks(), Some(&under), Some(&lists), "stores", &list()).unwrap().is_none(), "the same list: nothing to write");
+        with_options(&marks(), Some(&under), Some(&lists), "stores", &only_a).unwrap();
+        // A read-only element is never marked "no", so it counts among those left.
+        let fixed = json!([{ "id": "store-a", "label": "Store A", "group": "pc", "readOnly": true }, { "id": "store-b", "label": "Store B", "group": "pc" }]);
+        let with_fixed = Value::Object(with_options(&marks(), None, None, "stores", &fixed).unwrap().unwrap());
+        with_value(&marks(), None, Some(&with_fixed), "stores", json!({ "store-b": "no" })).unwrap();
         // A minimum above what the group holds asks for all of them, not for the impossible.
         let two = manifest(stores(json!({ "groups": [{ "id": "pc", "label": "PC stores", "min": 2 }] }))).unwrap().settings;
         let one = Value::Object(with_options(&two, None, None, "stores", &only_a).unwrap().unwrap());
@@ -858,7 +943,7 @@ mod tests {
         both.as_array_mut().unwrap().extend(stores(json!({ "id": "others" })).as_array().unwrap().clone());
         let settings = manifest(both).unwrap().settings;
         let first = Value::Object(with_options(&settings, None, None, "stores", &list()).unwrap().unwrap());
-        let second = Value::Object(with_options(&settings, Some(&first), None, "others", &json!([{ "id": "61", "label": "Shop one", "group": "keys" }])).unwrap().unwrap());
+        let second = Value::Object(with_options(&settings, None, Some(&first), "others", &json!([{ "id": "61", "label": "Shop one", "group": "keys" }])).unwrap().unwrap());
         assert_eq!(second["stores"], list());
         assert_eq!(options(&settings[6], Some(&second)).len(), 1);
         let saved = json!({ "saluto": "salve" });
@@ -866,5 +951,45 @@ mod tests {
         assert_eq!(doc, json!({ "saluto": "salve", "stores": { "61": "yes" } }));
         let then = Value::Object(with_value(&settings, Some(&doc), Some(&second), "soglia", json!(12)).unwrap());
         assert_eq!(then, json!({ "saluto": "salve", "stores": { "61": "yes" }, "soglia": 12 }));
+        // Writing another entry leaves the saved marks as they are, also those of elements
+        // the list does not have now (it may be cut short, or still on its way from another
+        // device): they are pruned when read. What is not marks at all goes.
+        let stale = json!({ "stores": { "61": "yes", "gone": "no" }, "others": { "gone": "forse" } });
+        let written = Value::Object(with_value(&settings, Some(&stale), Some(&second), "saluto", json!("ciao")).unwrap());
+        assert_eq!(written, json!({ "stores": { "61": "yes", "gone": "no" }, "saluto": "ciao" }));
+        assert_eq!(values(&settings, Some(&written), Some(&second))["stores"], json!({ "61": "yes" }));
+        let none = Value::Object(with_value(&settings, Some(&stale), None, "saluto", json!("ciao")).unwrap());
+        assert_eq!(none["stores"], json!({ "61": "yes", "gone": "no" }), "without the list the marks wait");
+    }
+
+    // The lists of a skill share one document, and so do its values: what would not fit is
+    // refused with the entry's name, not by the store.
+    #[test]
+    fn marks_fit_one_document() {
+        let three: Value = (0..3).flat_map(|i| stores(json!({ "id": format!("stores{i}") })).as_array().unwrap().clone()).collect();
+        let settings = manifest(three).unwrap().settings;
+        let heavy: Value = (0..450).map(|i| json!({ "id": format!("s{i}"), "label": format!("{}{i:03}", "è".repeat(77)), "group": "keys" })).collect();
+        let one = Value::Object(with_options(&settings, None, None, "stores0", &heavy).unwrap().unwrap());
+        let two = Value::Object(with_options(&settings, None, Some(&one), "stores1", &heavy).unwrap().unwrap());
+        let error = with_options(&settings, None, Some(&two), "stores2", &heavy).unwrap_err().to_string();
+        assert!(error.contains("stores2") && error.contains("in tutto"), "{error}");
+        // The values: entries of 500 marks with the longest ids, one after the other, until
+        // one more would not fit.
+        let twenty: Value = (0..MAX_SETTINGS).flat_map(|i| stores(json!({ "id": format!("stores{i}") })).as_array().unwrap().clone()).collect();
+        let settings = manifest(twenty).unwrap().settings;
+        let ids: Vec<String> = (0..MAX_MARK_OPTIONS).map(|i| format!("{i:0>64}")).collect();
+        let list: Value = ids.iter().enumerate().map(|(i, id)| json!({ "id": id, "label": format!("S{i}"), "group": "keys" })).collect();
+        let lists = Value::Object((0..MAX_SETTINGS).map(|i| (format!("stores{i}"), list.clone())).collect());
+        let all = Value::Object(ids.iter().map(|id| (id.clone(), json!("no"))).collect());
+        let mut saved = Value::Object(with_value(&settings, None, Some(&lists), "stores0", all.clone()).unwrap());
+        let refused = (1..MAX_SETTINGS).find_map(|i| match with_value(&settings, Some(&saved), Some(&lists), &format!("stores{i}"), all.clone()) {
+            Ok(doc) => {
+                saved = Value::Object(doc);
+                None
+            }
+            Err(e) => Some(e.to_string()),
+        });
+        let error = refused.expect("twenty entries of 500 marks do not fit one document");
+        assert!(error.contains("in tutto"), "{error}");
     }
 }
