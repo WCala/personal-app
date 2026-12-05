@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import FileCheck from "../components/FileCheck";
 import SkillIcon from "../components/SkillIcon";
 import { ACCENTS } from "../lib/color";
@@ -7,7 +7,11 @@ import type { AppInfo, Backend, Installed, Settings as SettingsData, SourceStatu
 import Devices from "./Devices";
 import SkillSettings from "./SkillSettings";
 import SyncSkills from "./SyncSkills";
+import Icon from "../components/Icon";
 import { useBack } from "../lib/useBack";
+
+// Loaded when opened: the page and its data stay out of the first chunk.
+const Licenses = lazy(() => import("./Licenses"));
 
 type Props = {
   settings: SettingsData;
@@ -30,6 +34,14 @@ export default function Settings({ settings, info, backend, installed, onChange,
   // «Dispositivi» o «Sincronizzazioni», se una delle due è aperta.
   const [openSync, setOpenSync] = useState<"devices" | "skills" | null>(null);
   useBack(openSync !== null, () => setOpenSync(null));
+  const [openLicenses, setOpenLicenses] = useState(false);
+  useBack(openLicenses, () => setOpenLicenses(false));
+  // Back from the licenses page the focus returns to its button.
+  const wasLicenses = useRef(false);
+  useEffect(() => {
+    if (openLicenses) wasLicenses.current = true;
+    else if (wasLicenses.current) document.getElementById("open-licenses")?.focus();
+  }, [openLicenses]);
   const [countryError, setCountryError] = useState("");
   const [updatesError, setUpdatesError] = useState("");
   // One of the two choices about the app's own updates: if it is not saved, the box goes
@@ -110,6 +122,25 @@ export default function Settings({ settings, info, backend, installed, onChange,
   if (skill) return <SkillSettings key={skill.id} skill={skill} backend={backend} onBack={() => setOpenSkill(null)} />;
   if (openSync === "devices") return <Devices backend={backend} dev={import.meta.env.DEV} installed={installed} onBack={() => setOpenSync(null)} />;
   if (openSync === "skills") return <SyncSkills backend={backend} installed={installed} onBack={() => setOpenSync(null)} />;
+
+  if (openLicenses)
+    return (
+      <Suspense
+        fallback={
+          <section className="page settings licenses" aria-busy="true">
+            <header className="settings-head">
+              <button type="button" className="icon-btn" onClick={() => setOpenLicenses(false)} aria-label="Torna alle Impostazioni">
+                <Icon name="back" />
+              </button>
+              <h1>Licenze</h1>
+            </header>
+            <p className="help">Carico le licenze…</p>
+          </section>
+        }
+      >
+        <Licenses onBack={() => setOpenLicenses(false)} />
+      </Suspense>
+    );
 
   return (
     <section className="page settings">
@@ -324,6 +355,15 @@ export default function Settings({ settings, info, backend, installed, onChange,
           <dd>{info.deviceId}</dd>
           <dt>Caratteri</dt>
           <dd>Bricolage Grotesque e Figtree, SIL Open Font License 1.1</dd>
+          <dt>Licenze</dt>
+          <dd>
+            Personal e i componenti che contiene
+            <div className="open-licenses-row">
+              <button type="button" id="open-licenses" className="btn" onClick={() => setOpenLicenses(true)}>
+                Apri
+              </button>
+            </div>
+          </dd>
         </dl>
       </div>
     </section>
