@@ -12,7 +12,7 @@ export default function LicensesShell({ onBack, children }: { onBack: () => void
         <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
           <Icon name="back" />
         </button>
-        <h1 ref={title} tabIndex={-1}>
+        <h1 ref={title} id="licenses-title" tabIndex={-1}>
           Licenze
         </h1>
       </header>

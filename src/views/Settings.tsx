@@ -146,9 +146,7 @@ export default function Settings({ settings, info, backend, installed, onChange,
         <LicensesBoundary>
           <Suspense
             fallback={
-              <p className="help" role="status">
-                Carico le licenze…
-              </p>
+              <p className="help">Carico le licenze…</p>
             }
           >
             <Licenses />
