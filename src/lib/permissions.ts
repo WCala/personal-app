@@ -61,6 +61,9 @@ export function allowedUrl(m: Manifest, raw: string): URL | null {
   }
   if (!m.permissions.includes("net") || url.protocol !== "https:" || url.username || url.password || url.port) return null;
   const host = url.hostname.toLowerCase();
+  // A name, as in the backend (`net::check_form`): never an IP address (`URL` writes IPv4 as four
+  // numbers, IPv6 in brackets), nor a name of this machine or of the home network.
+  if (/^[\d.]+$|^\[/.test(host) || /(^|\.)(localhost|local|lan|internal|home\.arpa)\.?$/.test(host)) return null;
   // Each host written in full, as in the backend (`net::host_allowed`): a `*.` opens nothing
   // (ADR 0014).
   const allowed = (m.net?.allow ?? []).some((h) => !h.includes("*") && host === h.toLowerCase());

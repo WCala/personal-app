@@ -39,9 +39,11 @@ pub fn host_allowed(host: &str, allow: &[String]) -> bool {
     allow.iter().any(|p| *p == host && crate::manifest::is_valid_host_pattern(p))
 }
 
-/// Solo https, porta standard, nessuna credenziale nell'URL, host tra quelli ammessi.
-/// Codes: an undeclared host is `permission`, everything else `address`.
-pub fn check_url(raw: &str, allow: &[String]) -> Result<Url> {
+/// The form every web address must have before Personal opens it or asks for it: https only,
+/// no user, password or port, and a name as host: never an IP address (in any of the forms
+/// `url` reads as one) nor a name of this machine or of the home network
+/// (`registry::is_local_domain`). Every refusal has code `address`.
+pub fn check_form(raw: &str) -> Result<Url> {
     let address = |e: Error| e.coded(NetCode::Address);
     let url = Url::parse(raw).map_err(|_| address(Error::invalid("URL non valido")))?;
     if url.scheme() != "https" {
@@ -51,12 +53,25 @@ pub fn check_url(raw: &str, allow: &[String]) -> Result<Url> {
         return Err(address(Error::Permission("URL con credenziali o porta non ammessi".into())));
     }
     match url.host() {
+        Some(url::Host::Domain(d)) if crate::registry::is_local_domain(d) => {
+            Err(address(Error::Permission("sono ammessi solo nomi di dominio pubblici".into())))
+        }
+        Some(url::Host::Domain(_)) => Ok(url),
+        _ => Err(address(Error::Permission("sono ammessi solo nomi di dominio".into()))),
+    }
+}
+
+/// `check_form`, and the host among those of `net.allow`.
+/// Codes: an undeclared host is `permission`, everything else `address`.
+pub fn check_url(raw: &str, allow: &[String]) -> Result<Url> {
+    let url = check_form(raw)?;
+    match url.host() {
         Some(url::Host::Domain(d)) if host_allowed(d, allow) => Ok(url),
         Some(url::Host::Domain(d)) => Err(Error::Permission(format!(
             "l'host «{d}» non è tra quelli dichiarati dalla skill"
         ))
         .coded(NetCode::Permission)),
-        _ => Err(address(Error::Permission("sono ammessi solo nomi di dominio".into()))),
+        _ => unreachable!("check_form lets only names through"),
     }
 }
 
@@ -349,6 +364,36 @@ mod tests {
 
     fn allow() -> Vec<String> {
         ["www", "api", "casa", "cdn", "files", "sconosciuto"].iter().map(|h| format!("{h}.personal-prova.invalid")).collect()
+    }
+
+    // The form of every web address: https, no user, password or port, a public name. A name of
+    // this machine or of the home network is refused even when a skill declared it.
+    #[test]
+    fn form() {
+        for ok in ["https://www.personal-prova.invalid/a?b=c", "https://github.com/WCala/personal-skills"] {
+            check_form(ok).unwrap();
+        }
+        for (bad, message) in [
+            ("http://www.personal-prova.invalid/", "sono ammessi solo indirizzi https"),
+            ("javascript:alert(1)", "sono ammessi solo indirizzi https"),
+            ("https://u:p@www.personal-prova.invalid/", "URL con credenziali o porta non ammessi"),
+            ("https://www.personal-prova.invalid:8443/", "URL con credenziali o porta non ammessi"),
+            ("https://127.0.0.1/", "sono ammessi solo nomi di dominio"),
+            ("https://0x7f.1/", "sono ammessi solo nomi di dominio"),
+            ("https://[::1]/", "sono ammessi solo nomi di dominio"),
+            ("https://localhost/", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://nas.local/", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://router.lan./", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://casa.home.arpa/", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://db.internal/", "sono ammessi solo nomi di dominio pubblici"),
+            ("non un url", "URL non valido"),
+        ] {
+            let err = check_form(bad).unwrap_err();
+            assert!(err.to_string().ends_with(message), "{bad}: {err}");
+            assert_eq!(err.code(), Some(NetCode::Address), "{bad}");
+        }
+        let declared = vec!["nas.local".to_string()];
+        assert_eq!(check_url("https://nas.local/", &declared).unwrap_err().code(), Some(NetCode::Address));
     }
 
     // A `*.` pattern lets nothing in, should one ever get this far: not a subdomain, not the

@@ -943,13 +943,18 @@ pub async fn skill_import(
 pub fn open_external(app: AppHandle, state: State<'_, AppState>, token: String, url: String) -> Result<()> {
     use tauri_plugin_opener::OpenerExt;
     state.session.check(&token)?;
-    let parsed = tauri::Url::parse(&url).map_err(|_| Error::invalid("Indirizzo non valido"))?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return Err(Error::invalid("Si possono aprire solo indirizzi web"));
-    }
+    let parsed = external_link(&url)?;
     app.opener()
         .open_url(parsed.as_str(), None::<&str>)
         .map_err(|e| Error::Invalid(format!("Impossibile aprire il link: {e}")))
+}
+
+/// A link of the app's page (a README, the repository's page): the form of every web address
+/// (`net::check_form`), with no list of hosts. One message for every refusal: the page shows it.
+fn external_link(url: &str) -> Result<tauri::Url> {
+    personal_core::net::check_form(url).map_err(|_| {
+        Error::invalid("Link non aperto: Personal apre solo pagine https con un nome di sito, senza utente, password o porta.")
+    })
 }
 
 // ---- Richieste delle skill ------------------------------------------------
@@ -1317,6 +1322,21 @@ mod tests {
             "non un indirizzo",
         ] {
             assert!(allowed_url(&m, bad).is_err(), "{bad}");
+        }
+    }
+
+    // A link of the app's page opens only as an https page with a public name, without user,
+    // password or port; every refusal says so in the same words.
+    #[test]
+    fn open_external_form() {
+        assert_eq!(external_link("https://github.com/WCala/personal-skills").unwrap().as_str(), "https://github.com/WCala/personal-skills");
+        for bad in ["http://www.personal-prova.invalid/", "https://u:p@www.personal-prova.invalid/", "https://www.personal-prova.invalid:8443/",
+            "https://192.168.1.1/", "https://nas.local/", "file:///etc/passwd", "javascript:alert(1)", "mailto:a@personal-prova.invalid"] {
+            assert_eq!(
+                external_link(bad).unwrap_err().to_string(),
+                "Link non aperto: Personal apre solo pagine https con un nome di sito, senza utente, password o porta.",
+                "{bad}"
+            );
         }
     }
 
