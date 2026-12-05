@@ -110,14 +110,14 @@ Che cosa l'app protegge, e che cosa non ancora:
 - **Una skill può mostrare un campo per scegliere un file.** Il file che scegli lì va a
   quella skill, come andrebbe a un sito.
 - **Una skill può far contattare al dispositivo indirizzi che non le sono stati dati, e
-  usarli per far uscire piccole quantità di dati.** Su Android può far aprire al dispositivo
-  una connessione verso un indirizzo e una porta che sceglie lei, anche senza il permesso di
-  rete; su Linux non è ancora stato controllato. Chi controlla quell'indirizzo vede il
-  contatto, e l'indirizzo, la porta o il nome che una skill sceglie possono portare pezzi dei
-  suoi dati. Su ogni sistema, se uno degli host che dichiara punta a un dispositivo della tua
-  rete di casa, le immagini e i contenuti che carica si chiedono a quel dispositivo. La skill
-  non riceve mai ciò che torna indietro. Non contare sull'assenza del permesso di rete per
-  tenere sul dispositivo i dati di una skill.
+  usarli per far uscire piccole quantità di dati.** Su Android e su Linux può far aprire al
+  dispositivo una connessione verso un indirizzo e una porta che sceglie lei, anche senza il
+  permesso di rete. Chi controlla quell'indirizzo vede il contatto, e l'indirizzo, la porta
+  o il nome che una skill sceglie possono portare pezzi dei suoi dati. Su ogni sistema, se
+  uno degli host che dichiara punta a un dispositivo della tua rete di casa, le immagini e i
+  contenuti che carica si chiedono a quel dispositivo. La skill non riceve mai ciò che torna
+  indietro. Non contare sull'assenza del permesso di rete per tenere sul dispositivo i dati
+  di una skill.
 - **Una skill aperta può disturbare l'app**, per esempio rallentarla, far fallire il
   caricamento di una pagina dell'app o farla chiudere. Non ottiene i dati dell'app né
   quelli di un'altra skill.

@@ -108,14 +108,14 @@ What the app protects, and what it does not yet:
   installation, the app installs the new version with its own permissions.
 - **A skill can show a field to pick a file.** The file you choose there goes to that skill,
   as it would to a website.
-- **A skill can make the device contact addresses it was not given, and use them to send
-  out small amounts of data.** On Android it can make the device open a connection to an
-  address and a port it chooses, even without the network permission; on Linux this has not
-  been checked yet. Whoever controls that address sees the contact, and the address, port or
-  name a skill chooses can carry pieces of its data. On every system, if one of its declared
-  hosts points to a device of your home network, the images and media it loads are requested
-  from that device. The skill never receives what comes back. Do not count on a missing
-  network permission to keep a skill's data on your device.
+- **A skill can make the device contact addresses it was not given, and use them to send out
+  small amounts of data.** On Android and on Linux it can make the device open a connection
+  to an address and a port it chooses, even without the network permission. Whoever controls
+  that address sees the contact, and the address, port or name a skill chooses can carry
+  pieces of its data. On every system, if one of its declared hosts points to a device of
+  your home network, the images and media it loads are requested from that device. The skill
+  never receives what comes back. Do not count on a missing network permission to keep a
+  skill's data on your device.
 - **An open skill can disturb the app**, for example make it slow, make a page of the app fail
   to load, or make it close. It does not get the app's data or another skill's.
 - **Backups are plain text.** A file exported from a skill contains its data unencrypted: keep
