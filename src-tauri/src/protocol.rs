@@ -97,8 +97,9 @@ pub fn csp_for(manifest: &Manifest) -> String {
 
 /// The policy around a skill's own sources: the same on every platform.
 fn policy(own: &str, manifest: &Manifest) -> String {
+    // Only hosts written in full: a `*.` is a source of every subdomain in a CSP (ADR 0014).
     let remote: String = if manifest.has_permission("net") {
-        manifest.net.allow.iter().map(|h| format!(" https://{h}")).collect()
+        manifest.net.allow.iter().filter(|h| personal_core::manifest::is_valid_host_pattern(h)).map(|h| format!(" https://{h}")).collect()
     } else {
         String::new()
     };
@@ -182,13 +183,28 @@ mod tests {
         assert!(csp.contains("frame-src 'none'"));
     }
 
+    // A `*.` that reached the policy would open every subdomain to images and media: it is
+    // left out, should it ever get this far (ADR 0014).
+    #[test]
+    fn csp_hosts_only() {
+        let csp = csp_for(&manifest(serde_json::json!({
+            "id": "lista", "name": "Lista", "version": "1",
+            "permissions": ["net"], "net": {"allow": ["*.example.org", "www.personal-prova.invalid", "nas.local", "router.lan.", "db.internal"]}
+        })));
+        assert!(!csp.contains('*'), "{csp}");
+        for local in ["nas.local", "router.lan", "db.internal"] {
+            assert!(!csp.contains(local), "{local}: {csp}");
+        }
+        assert!(csp.contains(" https://www.personal-prova.invalid;"), "{csp}");
+    }
+
     #[test]
     fn csp_lists_only_declared_hosts_for_images() {
         let csp = csp_for(&manifest(serde_json::json!({
             "id": "lista", "name": "Lista", "version": "1",
-            "permissions": ["net"], "net": {"allow": ["www.personal-prova.invalid", "*.example.org"]}
+            "permissions": ["net"], "net": {"allow": ["www.personal-prova.invalid", "api.example.org"]}
         })));
-        assert!(csp.contains(" https://www.personal-prova.invalid https://*.example.org;"), "{csp}");
+        assert!(csp.contains(" https://www.personal-prova.invalid https://api.example.org;"), "{csp}");
         // Le connessioni dirette restano chiuse anche con il permesso di rete.
         let connect = csp.split("; ").find(|d| d.starts_with("connect-src")).unwrap();
         assert!(!connect.contains("https://"), "{connect}");

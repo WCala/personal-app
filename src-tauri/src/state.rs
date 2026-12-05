@@ -209,7 +209,7 @@ impl AppState {
                     cache.insert(setting, r.clone());
                     out.push(Repo::Ready(r));
                 }
-                Err(e) => out.push(Repo::Invalid { setting, error: e.to_string() }),
+                Err(e) => out.push(Repo::Invalid { setting: personal_core::registry::redact(&setting), error: e.to_string() }),
             }
         }
         Ok(out)

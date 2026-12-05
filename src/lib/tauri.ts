@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { backendError } from "./backend-error";
+import { paramsText } from "./params";
 import type { AppInfo, Backend, Catalog, Installed, StoreChange } from "./types";
 
 // La chiave di sessione viene consegnata una sola volta per caricamento della pagina,
@@ -66,7 +67,18 @@ export const backend: Backend = {
   // Lo scarto dal tempo universale, in minuti a est: il backend non conosce il fuso del dispositivo.
   exportSkill: (id) => call("skill_export", { id, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   importSkill: (id, mode, originTicket) => call("skill_import", { id, mode, originTicket: originTicket ?? null }),
-  skillCall: (skillId, method, params) => call("skill_call", { skillId, method, params }),
+  // The parameters travel as text, read by the backend with its own checks (the reserved key
+  // of serde_json, the depth) rather than by Tauri. `paramsText` throws where `invoke` did when
+  // it wrote the request: the same error, through `backendError`.
+  async skillCall(skillId, method, params) {
+    let text: string;
+    try {
+      text = paramsText(params);
+    } catch (e) {
+      throw backendError(e);
+    }
+    return call("skill_call", { skillId, method, params: text });
+  },
   skillOpen: (id) => call<number>("skill_open", { id, ticket: null }),
   skillClose: (ticket) => call<null>("skill_open", { id: null, ticket }).then(() => undefined),
   skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,

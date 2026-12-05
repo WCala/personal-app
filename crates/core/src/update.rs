@@ -349,7 +349,7 @@ mod tests {
         let reordered = with("1.1.5", |m| m.net.allow = vec!["CDN.example.com".into(), "www.example.com".into()]);
         let narrower = with("1.1.5", |m| m.net.allow.truncate(1));
         let wider = with("1.1.5", |m| m.net.allow.push("api.example.com".into()));
-        let changed = with("1.1.5", |m| m.net.allow = vec!["*.example.com".into()]);
+        let changed = with("1.1.5", |m| m.net.allow = vec!["api.example.com".into()]);
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &reordered, REPO), UpdatePlan::Auto);
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &narrower, REPO), UpdatePlan::Auto);
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &wider, REPO), UpdatePlan::Ask);

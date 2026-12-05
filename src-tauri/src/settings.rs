@@ -59,6 +59,57 @@ fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::res
 pub fn migrate(store: &Store) -> Result<()> {
     if SPLIT {
         store.migrate_settings()?;
+        drop_credentials(store)?;
+    }
+    Ok(())
+}
+
+/// Catalog addresses saved with a user or a password, before Personal refused them (known
+/// problem 5), rewritten without: in the list of this device, in the provenance of each skill
+/// (`app/origins`, which travels) and in its record (`local/installed`, whose label updates and
+/// «Reinstalla» compare with the catalog's). Without the last two, a skill would look bound to
+/// another repository. At every start; it writes only what still has them. Linux and Android.
+fn drop_credentials(store: &Store) -> Result<()> {
+    // True if the text had credentials and was rewritten without them.
+    let clean = |v: &mut Value| {
+        let Some(t) = v.as_str() else { return false };
+        let out = personal_core::registry::without_credentials(t);
+        let changed = out != t;
+        if changed {
+            *v = json!(out);
+        }
+        changed
+    };
+    if let Some(mut doc) = store.get(NS_LOCAL, "settings", "registries")?.map(|d| d.data) {
+        if let Some(entries) = doc.get_mut("value").and_then(Value::as_array_mut) {
+            // Every entry is cleaned, not only up to the first change.
+            let mut changed = false;
+            for e in entries.iter_mut() {
+                changed |= clean(e);
+            }
+            if changed {
+                // The same catalog may now be there twice: the first one stays.
+                let mut seen = std::collections::HashSet::new();
+                entries.retain(|e| seen.insert(e.clone()));
+                store.put(NS_LOCAL, "settings", "registries", &doc)?;
+            }
+        }
+    }
+    // `pointer_mut`, not an index: a document of another shape is skipped, never a panic.
+    let clean_at = |data: &mut Value, at: &str| data.pointer_mut(at).is_some_and(|v| clean(v));
+    for d in store.list(NS_APP, "origins", None, None)? {
+        let mut data = d.data;
+        if clean_at(&mut data, "/source") {
+            store.put(NS_APP, "origins", &d.id, &data)?;
+        }
+    }
+    for d in store.list(NS_LOCAL, "installed", None, None)? {
+        let mut data = d.data;
+        let label = clean_at(&mut data, "/source/label");
+        let home = clean_at(&mut data, "/source/home");
+        if label || home {
+            store.put(NS_LOCAL, "installed", &d.id, &data)?;
+        }
     }
     Ok(())
 }
@@ -108,8 +159,21 @@ fn valid(p: &Patch) -> Result<()> {
     }
 }
 
+/// Refuses entries with credentials that are not already saved; old ones do not block other edits.
+fn new_registries_ok(store: &Store, p: &Patch) -> Result<()> {
+    if let Some(Some(list)) = &p.registries {
+        let saved = read(store)?.registries.unwrap_or_default();
+        let new_bad = list.iter().any(|r| !saved.contains(r) && personal_core::registry::has_credentials(r));
+        if new_bad {
+            return Err(Error::invalid(personal_core::registry::CREDENTIALS_REFUSED));
+        }
+    }
+    Ok(())
+}
+
 pub fn write(store: &Store, p: &Patch) -> Result<()> {
     valid(p)?;
+    new_registries_ok(store, p)?;
     if SPLIT {
         for (ns, id, v) in [
             (NS_APP, "accent", p.accent.as_ref().map(|a| a.as_ref().map(|s| json!(s)))),
@@ -173,6 +237,26 @@ mod tests {
         }
     }
 
+    // An old entry with credentials stays and does not block edits; a new one with credentials is refused.
+    #[test]
+    fn new_registries_checked() {
+        let store = Store::open_in_memory("pc0000000001").unwrap();
+        let old = ["https://u:p@vecchio.personal-prova.invalid/", "a/b"];
+        if SPLIT {
+            store.put(NS_LOCAL, "settings", "registries", &json!({ "value": old })).unwrap();
+        } else {
+            store.put(NS_APP, "settings", "main", &json!({ "registries": old })).unwrap();
+        }
+        let keep = json!({ "registries": [old[0], old[1], "c/d"] });
+        write(&store, &serde_json::from_value(keep).unwrap()).unwrap();
+        let saved = read(&store).unwrap().registries;
+        assert_eq!(saved.as_ref().map(Vec::len), Some(3));
+        let bad = json!({ "registries": [old[0], old[1], "c/d", "https://x:y@altro.personal-prova.invalid/"] });
+        let e = write(&store, &serde_json::from_value(bad).unwrap()).unwrap_err();
+        assert_eq!(e.to_string(), personal_core::registry::CREDENTIALS_REFUSED);
+        assert_eq!(read(&store).unwrap().registries, saved);
+    }
+
     // Whether the app looks for its own updates, and for trial versions too: never chosen
     // until written, kept on this device only, and each changed without touching the other.
     #[test]
@@ -190,6 +274,36 @@ mod tests {
             assert!(store.get(NS_APP, "settings", "appUpdates").unwrap().is_none(), "of this device: never synchronized");
         }
         assert!(serde_json::from_value::<Patch>(json!({ "appUpdates": "sì" })).is_err());
+    }
+
+    // Catalogs saved with a user or a password lose them at start, in the list, in the
+    // provenance and in the record of the installed skill; a second start writes nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn credentials_migrated() {
+        let store = Store::open_in_memory("pc0000000001").unwrap();
+        let with = "http://utente:segreto@127.0.0.1:8796/";
+        let without = "http://127.0.0.1:8796/";
+        store.put(NS_LOCAL, "settings", "registries", &json!({ "value": ["https://u:p@catalogo.personal-prova.invalid/cat", with, "a/b", without] })).unwrap();
+        store.put(NS_APP, "origins", "prova", &json!({ "source": with })).unwrap();
+        store.put(NS_APP, "origins", "altra", &json!({ "source": "a/b" })).unwrap();
+        store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova", "source": { "label": with, "home": null } })).unwrap();
+        store.put(NS_LOCAL, "installed", "altra", &json!({ "id": "altra", "source": { "label": "a/b", "home": "https://github.com/a/b" } })).unwrap();
+        // Documents of another shape (the origins travel with the sync) are skipped, never a panic.
+        store.put(NS_APP, "origins", "testo", &json!("solo testo")).unwrap();
+        store.put(NS_LOCAL, "installed", "testo", &json!({ "id": "testo", "source": "solo testo" })).unwrap();
+        let before = |ns, c, id| store.get(ns, c, id).unwrap().unwrap().updated;
+        let untouched = (before(NS_APP, "origins", "altra"), before(NS_LOCAL, "installed", "altra"));
+
+        migrate(&store).unwrap();
+        assert_eq!(read(&store).unwrap().registries.unwrap(), ["https://catalogo.personal-prova.invalid/cat", without, "a/b"]);
+        assert_eq!(store.get(NS_APP, "origins", "prova").unwrap().unwrap().data["source"], without);
+        assert_eq!(store.get(NS_LOCAL, "installed", "prova").unwrap().unwrap().data["source"], json!({ "label": without, "home": null }));
+        assert_eq!((before(NS_APP, "origins", "altra"), before(NS_LOCAL, "installed", "altra")), untouched);
+
+        let again = (before(NS_LOCAL, "settings", "registries"), before(NS_APP, "origins", "prova"), before(NS_LOCAL, "installed", "prova"));
+        migrate(&store).unwrap();
+        assert_eq!((before(NS_LOCAL, "settings", "registries"), before(NS_APP, "origins", "prova"), before(NS_LOCAL, "installed", "prova")), again);
     }
 
     // On Linux the settings are kept split, and the old ones are migrated.

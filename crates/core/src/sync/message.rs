@@ -318,7 +318,9 @@ pub fn decode(text: &str) -> Result<Msg, Bad> {
         Err(_) => {
             // Un hello di un'altra versione può avere altri campi: basta leggere la versione e
             // il nome, per dire quale dispositivo aggiornare.
-            let v: Value = serde_json::from_str(text).map_err(|_| Bad::Invalid("messaggio illeggibile"))?;
+            // With `safe_json`: the reserved key, which the search in the raw text misses when
+            // written with escapes, is refused here instead of being expanded.
+            let v: Value = crate::safe_json::from_str(text).map_err(|_| Bad::Invalid("messaggio illeggibile"))?;
             match (v.get("type").and_then(Value::as_str), v.get("proto").and_then(Value::as_u64)) {
                 (Some("hello"), Some(p)) if p != u64::from(PROTO) => Err(Bad::Proto {
                     proto: p,
@@ -442,6 +444,16 @@ mod tests {
         let t = r#"{"type":"changes","items":[{"ns":"skill:note","collection":"c","id":"a","data":{"x":{"\u0024serde_json::private::RawValue":"[1,2]"}},"hlc":"000000000001-0000-dev"}],"cursor":1,"more":false}"#;
         assert!(!t.contains("$serde_json"));
         assert!(matches!(decode(t), Err(Bad::Invalid(_))));
+    }
+
+    // The reading for a message of an unknown shape does not expand the reserved key either:
+    // written with escapes, a whole hello of another version hidden in it stays unread.
+    #[test]
+    fn reserved_key_fallback() {
+        let hello = r#"{\"type\":\"hello\",\"proto\":99,\"name\":\"Altro\"}"#;
+        let t = format!(r#"{{"\u0024serde_json::private::RawValue":"{hello}"}}"#);
+        assert!(!t.contains("$serde_json"));
+        assert!(matches!(decode(&t), Err(Bad::Invalid(_))), "{:?}", decode(&t));
     }
 
     #[test]

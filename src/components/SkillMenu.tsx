@@ -318,6 +318,8 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
   const [readme, setReadme] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState("");
+  // A README link the app did not open, and why (`open_external`).
+  const [linkError, setLinkError] = useState("");
   const [asking, setAsking] = useState(false);
   const asks = describePermissions(skill);
   // The catalog reloads by itself: if this skill changes while the question is open (another
@@ -371,7 +373,11 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
     if (!a) return;
     e.preventDefault();
     const href = a.getAttribute("href");
-    if (href) backend.openExternal(href).catch(() => {});
+    if (href)
+      backend.openExternal(href).then(
+        () => setLinkError(""),
+        (e) => setLinkError(e instanceof Error ? e.message : String(e)),
+      );
   };
 
   return (
@@ -419,6 +425,7 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
       </div>
 
       {error && <p className="notice is-error" role="alert">Download non riuscito. {error}</p>}
+      {linkError && <p className="notice is-error" role="alert">{linkError}</p>}
 
       <div className="detail-cols">
         <article className="prose" onClick={onReadmeClick}>

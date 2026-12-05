@@ -40,14 +40,12 @@ pub fn portable_origin(label: &str) -> Option<String> {
 
 /// `allow_local`: se gli indirizzi locali contano come portabili (solo in sviluppo).
 pub fn portable_origin_with(label: &str, allow_local: bool) -> Option<String> {
-    match Source::parse(label).ok()? {
+    match Source::parse(&without_credentials(label)).ok()? {
         Source::Local(_) => None,
-        Source::Http(mut url) => {
+        Source::Http(url) => {
             if !allow_local && url.host().is_some_and(|h| is_local_host(&h)) {
                 return None;
             }
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
             Some(url.to_string())
         }
         github => Some(github.label()),
@@ -80,6 +78,46 @@ pub fn is_local_domain(d: &str) -> bool {
     ["localhost", "local", "lan", "internal", "home.arpa"].iter().any(|s| d == *s || d.ends_with(&format!(".{s}")))
 }
 
+/// Shown when a catalog address carries a user or a password.
+pub const CREDENTIALS_REFUSED: &str = "Togli utente e password dall'indirizzo del catalogo: Personal non li accetta.";
+
+fn read_url(text: &str) -> Option<Url> {
+    let s = text.trim();
+    if !(s.starts_with("https://") || s.starts_with("http://")) {
+        return None;
+    }
+    Url::parse(s).ok()
+}
+
+/// True if the address carries a user or a password.
+pub fn url_has_credentials(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// True if the text is an http(s) address that, once read, has a user or a password.
+pub fn has_credentials(text: &str) -> bool {
+    read_url(text).is_some_and(|u| url_has_credentials(&u))
+}
+
+/// The address with the password dropped and `user` in place of the user, or `None` if it
+/// has no credentials.
+fn replace_user(text: &str, user: &str) -> Option<String> {
+    let mut u = read_url(text).filter(url_has_credentials)?;
+    let _ = u.set_password(None);
+    let _ = u.set_username(user);
+    Some(u.to_string())
+}
+
+/// The address without user and password, as text; unchanged if it has none.
+pub fn without_credentials(text: &str) -> String {
+    replace_user(text, "").unwrap_or_else(|| text.to_string())
+}
+
+/// The text with the user hidden and the password dropped, for showing it; unchanged without credentials.
+pub fn redact(text: &str) -> String {
+    replace_user(text, "***").unwrap_or_else(|| text.to_string())
+}
+
 impl Source {
     /// Accetta `proprietario/repo`, `proprietario/repo@ramo`, un URL https che punta
     /// alla radice del catalogo, oppure il percorso assoluto di una cartella.
@@ -90,6 +128,9 @@ impl Source {
         }
         if s.starts_with("https://") || s.starts_with("http://") {
             let mut url = Url::parse(s).map_err(|_| Error::invalid("URL del repository non valido"))?;
+            if url_has_credentials(&url) {
+                return Err(Error::invalid(CREDENTIALS_REFUSED));
+            }
             let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
             if url.scheme() != "https" && !local {
                 return Err(Error::invalid("Il repository deve usare https"));
@@ -241,8 +282,10 @@ impl Index {
             name: Option<String>,
             #[serde(default)]
             maintainer: Option<String>,
+            // Each entry as text: read as a `Value` here, `serde_json` would already expand its
+            // reserved key; `safe_json` reads it below, one entry at a time.
             #[serde(default)]
-            skills: Vec<serde_json::Value>,
+            skills: Vec<Box<serde_json::value::RawValue>>,
         }
         let raw: Raw = serde_json::from_slice(bytes)
             .map_err(|e| Error::Invalid(format!("index.json non leggibile: {e}")))?;
@@ -264,7 +307,14 @@ impl Index {
         };
         let mut ids = std::collections::HashSet::new();
         // Una voce sbagliata non deve nascondere tutte le altre.
-        for value in raw.skills {
+        for text in raw.skills {
+            let value = match crate::safe_json::from_str(text.get()) {
+                Ok(value) => value,
+                Err(e) => {
+                    index.skipped.push(format!("?: Dati non validi: {}", crate::safe_json::problem(&e).unwrap_or("voce non leggibile")));
+                    continue;
+                }
+            };
             let label = value.get("id").and_then(|v| v.as_str()).unwrap_or("?").to_string();
             match serde_json::from_value::<IndexEntry>(value).map_err(Error::from).and_then(|e| e.validate().map(|_| e)) {
                 Ok(entry) if ids.insert(entry.manifest.id.clone()) => index.skills.push(entry),
@@ -504,6 +554,61 @@ mod tests {
         assert!(Source::parse("http://localhost:8080/cat").is_ok());
     }
 
+    // An address with a user or a password is refused with the fixed message; look-alikes stay valid.
+    #[test]
+    fn credentials_rejected() {
+        for bad in [
+            "https://u:p@catalogo.personal-prova.invalid/cat/",
+            "https://u@catalogo.personal-prova.invalid/cat/",
+            "https://:pw@catalogo.personal-prova.invalid/cat/",
+            "http://u:p@127.0.0.1:8000/cat/",
+        ] {
+            let e = Source::parse(bad).unwrap_err();
+            assert_eq!(e.to_string(), CREDENTIALS_REFUSED, "{bad}");
+            assert!(has_credentials(bad), "{bad}");
+        }
+        for ok in [
+            "WCala/personal-skills@main",
+            "https://catalogo.personal-prova.invalid/@nome/catalogo/",
+            "https://@catalogo.personal-prova.invalid/catalogo/",
+        ] {
+            assert!(Source::parse(ok).is_ok(), "{ok}");
+            assert!(!has_credentials(ok), "{ok}");
+        }
+    }
+
+    // Credentials are dropped from the address, which then still reads; anything else is unchanged.
+    #[test]
+    fn without_credentials() {
+        for (with, without) in [
+            ("http://utente:segreto@127.0.0.1:8796/", "http://127.0.0.1:8796/"),
+            ("https://:pw@catalogo.personal-prova.invalid/cat/", "https://catalogo.personal-prova.invalid/cat/"),
+        ] {
+            let out = super::without_credentials(with);
+            assert_eq!(out, without);
+            assert!(Source::parse(&out).is_ok(), "{with}");
+        }
+        for same in ["https://catalogo.personal-prova.invalid/cat/", "WCala/personal-skills", "/home/me/skills"] {
+            assert_eq!(super::without_credentials(same), same);
+        }
+    }
+
+    // The user is hidden and the password dropped; anything else comes back unchanged.
+    #[test]
+    fn redact() {
+        assert_eq!(
+            super::redact("https://u:p@catalogo.personal-prova.invalid/cat/"),
+            "https://***@catalogo.personal-prova.invalid/cat/"
+        );
+        assert_eq!(
+            super::redact("https://:pw@catalogo.personal-prova.invalid/cat/"),
+            "https://***@catalogo.personal-prova.invalid/cat/"
+        );
+        for same in ["WCala/personal-skills", "/home/me/skills", "https://catalogo.personal-prova.invalid/cat/"] {
+            assert_eq!(super::redact(same), same);
+        }
+    }
+
     // The index keeps the valid entries and reports the rest.
     #[test]
     fn index_reports_invalid_entries() {
@@ -528,6 +633,50 @@ mod tests {
         assert_eq!(index.skills.len(), 1);
         assert_eq!(index.skills[0].manifest.name, "Buona");
         assert_eq!(index.skipped.len(), 4);
+    }
+
+    // An entry with a `*.` in `net.allow` is skipped, with what the author should write: the
+    // reason is shown under «N skill ignorate» in the catalog (ADR 0014).
+    #[test]
+    fn wildcard_entry_skipped() {
+        let sha = "a".repeat(64);
+        let json = serde_json::json!({"schema": 1, "skills": [
+            {"id": "jolly", "name": "Jolly", "version": "1.0.0", "permissions": ["net"], "net": {"allow": ["*.example.com"]},
+             "files": [{"path": "index.html", "sha256": sha, "size": 10}]},
+            {"id": "intera", "name": "Intera", "version": "1.0.0", "permissions": ["net"], "net": {"allow": ["www.example.com"]},
+             "files": [{"path": "index.html", "sha256": sha, "size": 10}]},
+            {"id": "casa", "name": "Casa", "version": "1.0.0", "permissions": ["net"], "net": {"allow": ["nas.local"]},
+             "files": [{"path": "index.html", "sha256": sha, "size": 10}]}
+        ]});
+        let index = Index::parse(json.to_string().as_bytes()).unwrap();
+        assert_eq!(index.skills.iter().map(|s| s.manifest.id.as_str()).collect::<Vec<_>>(), ["intera"]);
+        assert_eq!(index.skipped, [
+            "jolly: Manifest di «jolly»: net.allow non ammette «*.example.com»: scrivi ogni host per intero, per esempio «www.example.com»",
+            "casa: Manifest di «casa»: net.allow non ammette «nas.local»: i nomi di questa macchina o della rete di casa non si possono raggiungere",
+        ]);
+    }
+
+    // The reserved key of `serde_json` in an entry is refused, not expanded: the entry is
+    // skipped and the others stay, wherever the key is and however it is written.
+    #[test]
+    fn reserved_key_entry() {
+        let key = crate::safe_json::RAW_VALUE_KEY;
+        let sha = "a".repeat(64);
+        let good = serde_json::json!({"id": "buona", "name": "Buona", "version": "1.0.0",
+            "files": [{"path": "index.html", "sha256": sha, "size": 10}]});
+        let hidden = serde_json::json!({"id": "nascosta", "name": "Nascosta", "version": "1.0.0",
+            "files": [{"path": "index.html", "sha256": sha, "size": 10}]}).to_string();
+        let file = serde_json::json!({"path": "index.html", "sha256": sha, "size": 10}).to_string();
+        let entries = [
+            format!(r#"{{"{key}":{}}}"#, serde_json::to_string(&hidden).unwrap()),
+            format!(r#"{{"id":"x","name":"X","version":"1.0.0","files":[{{"{key}":{}}}]}}"#, serde_json::to_string(&file).unwrap()),
+            format!(r#"{{"id":"x","name":"X","version":"1.0.0","provides":[{}{{"{key}":"1"}}{}],"files":[]}}"#, "[".repeat(60), "]".repeat(60)),
+            r#"{"id":"x","name":"X","version":"1.0.0","files":[],"x":{"\u0024serde_json::private::RawValue":"[1]"}}"#.to_string(),
+        ];
+        let text = format!(r#"{{"schema":1,"skills":[{},{}]}}"#, good, entries.join(","));
+        let index = Index::parse(text.as_bytes()).unwrap();
+        assert_eq!(index.skills.iter().map(|s| s.manifest.id.as_str()).collect::<Vec<_>>(), ["buona"]);
+        assert_eq!(index.skipped, vec!["?: Dati non validi: chiave riservata"; 4]);
     }
 
     #[test]

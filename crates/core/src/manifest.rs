@@ -19,7 +19,7 @@ pub enum Kind {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetPolicy {
-    /// Host raggiungibili con `personal.net.fetch`. Ammesso il prefisso `*.`.
+    /// Hosts reachable with `personal.net.fetch`, each written in full: no `*.` (ADR 0014).
     #[serde(default)]
     pub allow: Vec<String>,
     /// The skill's own pace for a site: at least so many seconds between two requests to the
@@ -135,9 +135,53 @@ pub fn has_visible_text(s: &str) -> bool {
     s.chars().any(|c| !c.is_whitespace() && !matches!(c, '\u{200C}' | '\u{200D}'))
 }
 
-pub fn is_valid_host_pattern(p: &str) -> bool {
-    let host = p.strip_prefix("*.").unwrap_or(p);
-    !host.is_empty()
+/// Why a local name is refused in `net.allow` and `net.pace`, for the author.
+const LOCAL_REFUSED: &str = "i nomi di questa macchina o della rete di casa non si possono raggiungere";
+
+/// A `*.` pattern of `net.allow`, which older versions accepted (ADR 0014).
+fn is_wildcard(host: &str) -> bool {
+    host.starts_with("*.")
+}
+
+/// Why older versions accepted a host or a domain that is no longer valid (ADR 0014).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Refused {
+    /// A `*.` pattern: under many names anyone can open a site.
+    Wildcard,
+    /// A name of this machine or of the home network (`registry::is_local_domain`): in the CSP
+    /// it would let the frame send requests to a device at home.
+    Local,
+}
+
+fn refused(host: &str) -> Option<Refused> {
+    if is_wildcard(host) {
+        Some(Refused::Wildcard)
+    } else if crate::registry::is_local_domain(host) {
+        Some(Refused::Local)
+    } else {
+        None
+    }
+}
+
+/// What reading an approved manifest took out of `net.allow`, by reason.
+#[derive(Debug, Default, PartialEq)]
+pub struct Dropped {
+    pub wildcards: Vec<String>,
+    pub local: Vec<String>,
+}
+
+impl Dropped {
+    pub fn is_empty(&self) -> bool {
+        self.wildcards.is_empty() && self.local.is_empty()
+    }
+}
+
+/// A host of `net.allow` or a domain of `net.pace`: a lowercase name with at least one dot,
+/// written in full. No `*.`: under many names anyone can open a site; no name of this machine
+/// or of the home network (ADR 0014).
+pub fn is_valid_host_pattern(host: &str) -> bool {
+    !crate::registry::is_local_domain(host)
+        && !host.is_empty()
         && host.len() <= 253
         && host.contains('.')
         && !host.starts_with('.')
@@ -150,6 +194,39 @@ pub fn is_valid_host_pattern(p: &str) -> bool {
 }
 
 impl Manifest {
+    /// Takes out of `net.allow` and `net.pace` what older versions accepted and this one
+    /// refuses: `*.` patterns and local names (ADR 0014). For a manifest already approved: the
+    /// skill keeps working with its other hosts. Never for a manifest that is being installed.
+    pub fn drop_refused(&mut self) {
+        self.net.allow.retain(|h| refused(h).is_none());
+        self.net.pace.retain(|d, _| refused(d).is_none());
+    }
+
+    /// The same for the copy of an approved manifest kept as JSON (`local/installed/<id>`, which
+    /// the app's page reads), and what was taken out of `net.allow`, for the notice.
+    pub fn drop_refused_json(manifest: &mut serde_json::Value) -> Dropped {
+        let mut dropped = Dropped::default();
+        if let Some(allow) = manifest.pointer_mut("/net/allow").and_then(serde_json::Value::as_array_mut) {
+            allow.retain(|h| match h.as_str().map(|p| (p, refused(p))) {
+                Some((p, Some(Refused::Wildcard))) => {
+                    dropped.wildcards.push(p.to_string());
+                    false
+                }
+                Some((p, Some(Refused::Local))) => {
+                    dropped.local.push(p.to_string());
+                    false
+                }
+                _ => true,
+            });
+        }
+        // A domain of `net.pace` goes without a word: a pace alone reaches nothing, and the notice
+        // lists only what the skill can no longer reach.
+        if let Some(pace) = manifest.pointer_mut("/net/pace").and_then(serde_json::Value::as_object_mut) {
+            pace.retain(|d, _| refused(d).is_none());
+        }
+        dropped
+    }
+
     pub fn validate(&self) -> Result<()> {
         let bad = |m: String| Err(Error::Invalid(format!("Manifest di «{}»: {m}", self.id)));
         if !is_valid_id(&self.id) {
@@ -194,6 +271,16 @@ impl Manifest {
             }
         }
         for h in &self.net.allow {
+            if let Some(base) = h.strip_prefix("*.") {
+                // Over a local name, «www.{base}» would be refused too: the reason is the name.
+                if crate::registry::is_local_domain(base) {
+                    return bad(format!("net.allow non ammette «{h}»: {LOCAL_REFUSED}"));
+                }
+                return bad(format!("net.allow non ammette «{h}»: scrivi ogni host per intero, per esempio «www.{base}»"));
+            }
+            if refused(h) == Some(Refused::Local) {
+                return bad(format!("net.allow non ammette «{h}»: {LOCAL_REFUSED}"));
+            }
             if !is_valid_host_pattern(h) {
                 return bad(format!("host non valido in net.allow: «{h}»"));
             }
@@ -208,6 +295,9 @@ impl Manifest {
             return bad(format!("net.pace: al massimo {MAX_PACE_DOMAINS} domini"));
         }
         for (domain, seconds) in &self.net.pace {
+            if refused(domain) == Some(Refused::Local) {
+                return bad(format!("net.pace non ammette «{domain}»: {LOCAL_REFUSED}"));
+            }
             // The domain names a file of the timer (`pace.rs`): a plain domain name only.
             if domain.starts_with("*.") || !is_valid_host_pattern(domain) {
                 return bad(format!("dominio non valido in net.pace: «{domain}»"));
@@ -308,10 +398,100 @@ mod tests {
         assert!(m.validate().is_err(), "net.allow senza permesso net");
         m.permissions = vec!["net".into()];
         m.validate().unwrap();
-        for h in ["localhost", "10.0.0.1", "*.com.", "EXAMPLE.com", "a b.com", "*"] {
+        for h in ["localhost", "10.0.0.1", "*.com.", "EXAMPLE.com", "a b.com", "*", "*.example.com"] {
             assert!(!is_valid_host_pattern(h), "{h}");
         }
-        assert!(is_valid_host_pattern("*.example.com"));
+    }
+
+    // No `*.` in `net.allow` (ADR 0014): refused with what to write instead; hosts written in
+    // full are accepted.
+    #[test]
+    fn no_wildcards() {
+        let with = |allow: &[&str]| {
+            let mut m = base();
+            m.permissions = vec!["net".into()];
+            m.net.allow = allow.iter().map(|h| h.to_string()).collect();
+            m.validate()
+        };
+        assert_eq!(
+            with(&["www.example.com", "*.example.com"]).unwrap_err().to_string(),
+            "Manifest di «blocco-note»: net.allow non ammette «*.example.com»: scrivi ogni host per intero, per esempio «www.example.com»"
+        );
+        assert!(with(&["*.personal-prova.invalid"]).is_err());
+        with(&["www.example.com", "un-sito.personal-prova.invalid"]).unwrap();
+    }
+
+    // A manifest approved by an older version loses only its `*.` patterns.
+    #[test]
+    fn wildcards_dropped() {
+        let mut m = base();
+        m.permissions = vec!["net".into()];
+        m.net.allow = vec!["*.personal-prova.invalid".into(), "www.example.com".into(), "*.example.com".into()];
+        m.drop_refused();
+        assert_eq!(m.net.allow, ["www.example.com"]);
+        m.validate().unwrap();
+        m.drop_refused();
+        assert_eq!(m.net.allow, ["www.example.com"]);
+
+        let mut copy = serde_json::json!({ "id": "prova", "net": { "allow": ["*.personal-prova.invalid", "www.example.com"] } });
+        let dropped = Manifest::drop_refused_json(&mut copy);
+        assert_eq!((dropped.wildcards, dropped.local), (vec!["*.personal-prova.invalid".to_string()], vec![]));
+        assert_eq!(copy["net"]["allow"], serde_json::json!(["www.example.com"]));
+        assert!(Manifest::drop_refused_json(&mut serde_json::json!({ "id": "prova" })).is_empty());
+    }
+
+    // A name of this machine or of the home network is neither a host of `net.allow` nor a
+    // domain of `net.pace`, with or without the final dot: in the CSP it would let the frame
+    // send requests to a device at home, with no check of the app.
+    #[test]
+    fn no_local_names() {
+        for name in ["nas.local", "router.lan.", "casa.home.arpa", "db.internal", "localhost"] {
+            let mut m = base();
+            m.permissions = vec!["net".into()];
+            m.net.allow = vec!["www.example.com".into(), name.into()];
+            assert_eq!(
+                m.validate().unwrap_err().to_string(),
+                format!("Manifest di «blocco-note»: net.allow non ammette «{name}»: i nomi di questa macchina o della rete di casa non si possono raggiungere")
+            );
+            m.net.allow = vec!["www.example.com".into()];
+            m.net.pace = [(name.to_string(), 5)].into();
+            assert_eq!(
+                m.validate().unwrap_err().to_string(),
+                format!("Manifest di «blocco-note»: net.pace non ammette «{name}»: i nomi di questa macchina o della rete di casa non si possono raggiungere")
+            );
+            assert!(!is_valid_host_pattern(name), "{name}");
+        }
+        // A `*.` over a local name: the reason is the local name, never «www.nas.local».
+        let mut m = base();
+        m.permissions = vec!["net".into()];
+        m.net.allow = vec!["*.nas.local".into()];
+        assert_eq!(
+            m.validate().unwrap_err().to_string(),
+            "Manifest di «blocco-note»: net.allow non ammette «*.nas.local»: i nomi di questa macchina o della rete di casa non si possono raggiungere"
+        );
+    }
+
+    // A manifest approved by an older version loses its local names too, in `net.allow` and in
+    // `net.pace`, and says which ones apart from the `*.` patterns.
+    #[test]
+    fn local_names_dropped() {
+        let mut m = base();
+        m.permissions = vec!["net".into()];
+        m.net.allow = vec!["nas.local".into(), "*.example.com".into(), "www.example.com".into(), "router.lan.".into()];
+        m.net.pace = [("nas.local".to_string(), 5), ("www.example.com".to_string(), 5)].into();
+        m.drop_refused();
+        assert_eq!(m.net.allow, ["www.example.com"]);
+        assert_eq!(m.net.pace.keys().collect::<Vec<_>>(), ["www.example.com"]);
+        m.validate().unwrap();
+
+        let mut copy = serde_json::json!({ "id": "prova", "net": {
+            "allow": ["nas.local", "*.example.com", "www.example.com", "router.lan."],
+            "pace": { "nas.local": 5, "www.example.com": 5 } } });
+        let dropped = Manifest::drop_refused_json(&mut copy);
+        assert_eq!(dropped.wildcards, ["*.example.com"]);
+        assert_eq!(dropped.local, ["nas.local", "router.lan."]);
+        assert_eq!(copy["net"]["allow"], serde_json::json!(["www.example.com"]));
+        assert_eq!(copy["net"]["pace"], serde_json::json!({ "www.example.com": 5 }));
     }
 
     // `net.pace`: the skill's own pace for a site. A domain without wildcards, 1–60 seconds,

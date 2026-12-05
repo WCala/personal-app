@@ -32,34 +32,46 @@ pub struct NetResponse {
     pub body: String,
 }
 
+/// Whether `host` is one of the hosts of `net.allow`: the same name, written in full. No `*.`
+/// (ADR 0014): an entry that is not a valid host, a pattern among them, matches nothing.
 pub fn host_allowed(host: &str, allow: &[String]) -> bool {
     let host = host.to_ascii_lowercase();
-    allow.iter().any(|p| match p.strip_prefix("*.") {
-        Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(suffix)
-            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.',
-        None => host == *p,
-    })
+    allow.iter().any(|p| *p == host && crate::manifest::is_valid_host_pattern(p))
 }
 
-/// Solo https, porta standard, nessuna credenziale nell'URL, host tra quelli ammessi.
-/// Codes: an undeclared host is `permission`, everything else `address`.
-pub fn check_url(raw: &str, allow: &[String]) -> Result<Url> {
+/// The form every web address must have before Personal opens it or asks for it: https only,
+/// no user, password or port, and a name as host: never an IP address (in any of the forms
+/// `url` reads as one) nor a name of this machine or of the home network
+/// (`registry::is_local_domain`, or a name of one word). Every refusal has code `address`.
+pub fn check_form(raw: &str) -> Result<Url> {
     let address = |e: Error| e.coded(NetCode::Address);
     let url = Url::parse(raw).map_err(|_| address(Error::invalid("URL non valido")))?;
     if url.scheme() != "https" {
         return Err(address(Error::Permission("sono ammessi solo indirizzi https".into())));
     }
-    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+    if crate::registry::url_has_credentials(&url) || url.port().is_some() {
         return Err(address(Error::Permission("URL con credenziali o porta non ammessi".into())));
     }
     match url.host() {
-        Some(url::Host::Domain(d)) if host_allowed(d, allow) => Ok(url),
-        Some(url::Host::Domain(d)) => Err(Error::Permission(format!(
-            "l'host «{d}» non è tra quelli dichiarati dalla skill"
-        ))
-        .coded(NetCode::Permission)),
+        // A name without a dot (`router`) is one of the home network too.
+        Some(url::Host::Domain(d)) if crate::registry::is_local_domain(d) || !d.trim_end_matches('.').contains('.') => {
+            Err(address(Error::Permission("sono ammessi solo nomi di dominio pubblici".into())))
+        }
+        Some(url::Host::Domain(_)) => Ok(url),
         _ => Err(address(Error::Permission("sono ammessi solo nomi di dominio".into()))),
     }
+}
+
+/// `check_form`, and the host among those of `net.allow`.
+/// Codes: an undeclared host is `permission`, everything else `address`.
+pub fn check_url(raw: &str, allow: &[String]) -> Result<Url> {
+    let url = check_form(raw)?;
+    // `check_form` lets only domain names through.
+    let host = url.host_str().unwrap_or_default();
+    if host_allowed(host, allow) {
+        return Ok(url);
+    }
+    Err(Error::Permission(format!("l'host «{host}» non è tra quelli dichiarati dalla skill")).coded(NetCode::Permission))
 }
 
 /// The client for the requests of the skills: no automatic redirects (each one is checked
@@ -324,7 +336,7 @@ mod tests {
 
     #[test]
     fn allowlist() {
-        let allow = vec!["www.personal-prova.invalid".to_string(), "*.example.org".to_string()];
+        let allow = vec!["www.personal-prova.invalid".to_string(), "api.example.org".to_string()];
         assert!(check_url("https://www.personal-prova.invalid/cerca/?q=x", &allow).is_ok());
         assert!(check_url("https://api.example.org/v1", &allow).is_ok());
         assert!(check_url("https://WWW.PERSONAL-PROVA.INVALID/", &allow).is_ok());
@@ -332,6 +344,7 @@ mod tests {
             "http://www.personal-prova.invalid/",
             "https://personal-prova.invalid/",
             "https://example.org/",
+            "https://altro.example.org/",
             "https://evilexample.org/",
             "https://www.personal-prova.invalid.evil.net/",
             "https://user:pw@www.personal-prova.invalid/",
@@ -349,7 +362,54 @@ mod tests {
     use crate::public_ip::PublicOnly;
 
     fn allow() -> Vec<String> {
-        vec!["*.personal-prova.invalid".to_string()]
+        ["www", "api", "casa", "cdn", "files", "sconosciuto"].iter().map(|h| format!("{h}.personal-prova.invalid")).collect()
+    }
+
+    // The form of every web address: https, no user, password or port, a public name. A name of
+    // this machine or of the home network is refused even when a skill declared it.
+    #[test]
+    fn form() {
+        for ok in ["https://www.personal-prova.invalid/a?b=c", "https://github.com/WCala/personal-skills"] {
+            check_form(ok).unwrap();
+        }
+        for (bad, message) in [
+            ("http://www.personal-prova.invalid/", "sono ammessi solo indirizzi https"),
+            ("javascript:alert(1)", "sono ammessi solo indirizzi https"),
+            ("https://u:p@www.personal-prova.invalid/", "URL con credenziali o porta non ammessi"),
+            ("https://www.personal-prova.invalid:8443/", "URL con credenziali o porta non ammessi"),
+            ("https://127.0.0.1/", "sono ammessi solo nomi di dominio"),
+            ("https://0x7f.1/", "sono ammessi solo nomi di dominio"),
+            ("https://[::1]/", "sono ammessi solo nomi di dominio"),
+            ("https://localhost/", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://nas.local/", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://router.lan./", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://casa.home.arpa/", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://db.internal/", "sono ammessi solo nomi di dominio pubblici"),
+            // A name of one word is a name of the home network.
+            ("https://router/", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://nas./", "sono ammessi solo nomi di dominio pubblici"),
+            ("non un url", "URL non valido"),
+        ] {
+            let err = check_form(bad).unwrap_err();
+            assert!(err.to_string().ends_with(message), "{bad}: {err}");
+            assert_eq!(err.code(), Some(NetCode::Address), "{bad}");
+        }
+        let declared = vec!["nas.local".to_string()];
+        assert_eq!(check_url("https://nas.local/", &declared).unwrap_err().code(), Some(NetCode::Address));
+        // Should a local name ever get this far, it lets nothing in.
+        assert!(!host_allowed("nas.local", &declared));
+    }
+
+    // A `*.` pattern lets nothing in, should one ever get this far: not a subdomain, not the
+    // pattern written as a host (`url` accepts `*` in a name), not the name itself.
+    #[test]
+    fn no_wildcard_match() {
+        let allow = vec!["*.example.org".to_string(), "*.personal-prova.invalid".to_string()];
+        for url in ["https://api.example.org/", "https://*.example.org/", "https://example.org/", "https://a.b.personal-prova.invalid/"] {
+            assert!(check_url(url, &allow).is_err(), "{url}");
+        }
+        assert!(!host_allowed("*.example.org", &allow));
+        assert!(!host_allowed("api.example.org", &allow));
     }
 
     // A host the skill did not declare is a "permission" refusal; a malformed or forbidden
@@ -401,8 +461,9 @@ mod tests {
             ("locale6.personal-prova.invalid", "fc00::1"),
         ];
         let client = fake_client(MAP);
+        let declared: Vec<String> = MAP.iter().map(|(host, _)| host.to_string()).collect();
         for (host, _) in MAP {
-            let err = fetch(&client, get(&format!("https://{host}/")), &NetPolicy { allow: allow(), ..Default::default() }, &Pace::off()).await.unwrap_err();
+            let err = fetch(&client, get(&format!("https://{host}/")), &NetPolicy { allow: declared.clone(), ..Default::default() }, &Pace::off()).await.unwrap_err();
             assert_eq!(err.code(), Some(NetCode::Address), "{host}: {err}");
             assert!(err.to_string().contains("non è pubblico"), "{host}: {err}");
         }
@@ -437,7 +498,7 @@ mod tests {
         for _ in 0..3 {
             pace.reserve("personal-prova.invalid", Duration::from_secs(5), crate::pace::MAX_WAIT).unwrap().unwrap();
         }
-        let net = NetPolicy { allow: vec!["*.esempio.invalid".into()], pace: paced(5).pace };
+        let net = NetPolicy { allow: vec!["www.esempio.invalid".into()], pace: paced(5).pace };
         let started = std::time::Instant::now();
         let err = fetch(&fake_client(&[]), get("https://www.esempio.invalid/"), &net, &pace).await.unwrap_err();
         assert_eq!(err.code(), Some(NetCode::Network), "{err}");

@@ -140,14 +140,17 @@ impl Installer {
         Ok(self.skills_dir.join(id))
     }
 
-    /// Il manifest salvato all'installazione: è quello che l'utente ha approvato.
+    /// The manifest saved at install time, the one the user approved, without the `*.` patterns
+    /// and local names an older version accepted (ADR 0014): what counts for the network, the
+    /// CSP and updates.
     pub fn manifest(&self, id: &str) -> Result<Manifest> {
         let path = self.dir(id)?.join("manifest.json");
         let bytes = std::fs::read(path).map_err(|_| Error::NotFound(format!("la skill «{id}» non è su questo dispositivo")))?;
-        let m: Manifest = serde_json::from_slice(&bytes)?;
+        let mut m: Manifest = serde_json::from_slice(&bytes)?;
         if m.id != id {
             return Err(Error::invalid("Manifest della skill non coerente"));
         }
+        m.drop_refused();
         m.validate()?;
         Ok(m)
     }
@@ -364,6 +367,39 @@ mod tests {
 
         installer.uninstall("prova").unwrap();
         assert!(!installer.is_present("prova", "1.2.0"));
+    }
+
+    // A skill installed by an older version with a `*.` in `net.allow` still opens: read
+    // without the pattern, with its other hosts. A new install of the same is refused.
+    #[tokio::test]
+    async fn installed_wildcard_dropped() {
+        let repo = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut entry = make_repo(repo.path(), false);
+        entry.manifest.permissions = vec!["net".into()];
+        entry.manifest.net.allow = vec!["www.example.com".into()];
+        let registry = Registry::new(Source::Local(repo.path().into())).unwrap();
+        let installer = Installer::new(data.path().join("skills")).unwrap();
+        installer.install(&registry, &entry, |_, _| {}).await.unwrap();
+        let file = data.path().join("skills/prova/manifest.json");
+        let mut written: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        written["net"]["allow"] = serde_json::json!(["*.personal-prova.invalid", "www.example.com", "nas.local"]);
+        written["net"]["pace"] = serde_json::json!({ "nas.local": 5 });
+        std::fs::write(&file, serde_json::to_vec(&written).unwrap()).unwrap();
+        let read = installer.manifest("prova").unwrap();
+        assert_eq!(read.net.allow, ["www.example.com"]);
+        assert!(read.net.pace.is_empty());
+        assert!(read.has_permission("net"));
+
+        for (refused, why) in [
+            ("*.personal-prova.invalid", "scrivi ogni host per intero, per esempio «www.personal-prova.invalid»"),
+            ("nas.local", "i nomi di questa macchina o della rete di casa non si possono raggiungere"),
+        ] {
+            let mut bad = entry.clone();
+            bad.manifest.net.allow.push(refused.into());
+            let err = installer.install(&registry, &bad, |_, _| {}).await.unwrap_err().to_string();
+            assert!(err.ends_with(&format!("net.allow non ammette «{refused}»: {why}")), "{err}");
+        }
     }
 
     // A tampered file aborts the install and keeps the previous version.

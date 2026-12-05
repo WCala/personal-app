@@ -61,12 +61,26 @@ export function allowedUrl(m: Manifest, raw: string): URL | null {
   }
   if (!m.permissions.includes("net") || url.protocol !== "https:" || url.username || url.password || url.port) return null;
   const host = url.hostname.toLowerCase();
-  const allowed = (m.net?.allow ?? []).some((h) => {
-    const pattern = h.toLowerCase();
-    // `*.dominio.it` vale per i sottodomini: serve almeno un carattere prima del punto.
-    return pattern.startsWith("*.") ? host.length > pattern.length - 1 && host.endsWith(pattern.slice(1)) : host === pattern;
-  });
+  // A name, as in the backend (`net::check_form`): never an IP address (`URL` writes IPv4 as four
+  // numbers, IPv6 in brackets), nor a name of this machine or of the home network.
+  if (/^[\d.]+$|^\[/.test(host) || /(^|\.)(localhost|local|lan|internal|home\.arpa)\.?$/.test(host)) return null;
+  // Each host written in full, as in the backend (`net::host_allowed`): a `*.` opens nothing
+  // (ADR 0014).
+  const allowed = (m.net?.allow ?? []).some((h) => !h.includes("*") && host === h.toLowerCase());
   return allowed ? url : null;
+}
+
+/** The notice when a skill opens whose approved manifest lost hosts an older version accepted
+ * (ADR 0014): one reason for the `*.` patterns, one for the local names, both if needed. */
+export function droppedNotice(name: string, wildcards: string[] = [], local: string[] = []): string | null {
+  const reach = (hosts: string[], why: string) =>
+    `Personal non permette più a «${name}» di raggiungere ${hosts.map((h) => `«${h}»`).join(", ")}: ${why}.`;
+  const reasons = [
+    ...(wildcards.length ? [reach(wildcards, "i siti vanno nominati uno per uno")] : []),
+    ...(local.length ? [reach(local, "i nomi della rete di casa non sono ammessi")] : []),
+  ];
+  if (!reasons.length) return null;
+  return `${reasons.join(" ")} I dati restano. Se qualcosa non funziona, aggiornala quando l'autore pubblica una versione nuova, oppure disinstallala.`;
 }
 
 export function describePlatforms(m: Manifest): string {
