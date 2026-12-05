@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import FileCheck from "../components/FileCheck";
 import SkillIcon from "../components/SkillIcon";
 import { ACCENTS } from "../lib/color";
@@ -12,6 +12,39 @@ import { useBack } from "../lib/useBack";
 
 // Loaded when opened: the page and its data stay out of the first chunk.
 const Licenses = lazy(() => import("./Licenses"));
+
+// Header and body of the licenses page while it loads or when it cannot open.
+function LicensesShell({ onBack, busy, children }: { onBack: () => void; busy?: boolean; children: React.ReactNode }) {
+  return (
+    <section className="page settings licenses" aria-busy={busy}>
+      <header className="settings-head">
+        <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
+          <Icon name="back" />
+        </button>
+        <h1>Licenze</h1>
+      </header>
+      {children}
+    </section>
+  );
+}
+
+// A chunk that fails to load would unmount the whole app: the failure stays on this page.
+class LicensesBoundary extends Component<{ onBack: () => void; children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <LicensesShell onBack={this.props.onBack}>
+        <p className="help" role="alert">
+          Non riesco ad aprire la pagina delle licenze. Torna alle Impostazioni e riprova.
+        </p>
+      </LicensesShell>
+    );
+  }
+}
 
 type Props = {
   settings: SettingsData;
@@ -125,21 +158,17 @@ export default function Settings({ settings, info, backend, installed, onChange,
 
   if (openLicenses)
     return (
-      <Suspense
-        fallback={
-          <section className="page settings licenses" aria-busy="true">
-            <header className="settings-head">
-              <button type="button" className="icon-btn" onClick={() => setOpenLicenses(false)} aria-label="Torna alle Impostazioni">
-                <Icon name="back" />
-              </button>
-              <h1>Licenze</h1>
-            </header>
-            <p className="help">Carico le licenze…</p>
-          </section>
-        }
-      >
-        <Licenses onBack={() => setOpenLicenses(false)} />
-      </Suspense>
+      <LicensesBoundary onBack={() => setOpenLicenses(false)}>
+        <Suspense
+          fallback={
+            <LicensesShell onBack={() => setOpenLicenses(false)} busy>
+              <p className="help">Carico le licenze…</p>
+            </LicensesShell>
+          }
+        >
+          <Licenses onBack={() => setOpenLicenses(false)} />
+        </Suspense>
+      </LicensesBoundary>
     );
 
   return (

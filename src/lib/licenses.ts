@@ -15,15 +15,24 @@ export type LicenseData = {
   personal: { name: string; license: string; text: string };
   licenses: License[];
   notices: Notice[];
-  gradleDeclared: string[];
 };
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 const isString = (value: unknown): value is string => typeof value === "string";
 const isArrayOf = (value: unknown, check: (item: unknown) => boolean): boolean => Array.isArray(value) && value.every(check);
 
+const KINDS = ["crate", "npm", "android", "toolchain", "embedded"];
+const isOptionalString = (value: unknown): boolean => value === undefined || isString(value);
+
 const isComponent = (value: unknown): boolean =>
-  isObject(value) && isString(value.name) && isString(value.version) && isString(value.kind);
+  isObject(value) &&
+  isString(value.name) &&
+  isString(value.version) &&
+  isString(value.kind) &&
+  KINDS.includes(value.kind) &&
+  isOptionalString(value.in) &&
+  isOptionalString(value.source) &&
+  isOptionalString(value.via);
 
 const isLicenseText = (value: unknown): boolean =>
   isObject(value) && isString(value.text) && isArrayOf(value.components, isComponent);

@@ -84,6 +84,23 @@ export function checkEnv(env) {
   }
 }
 
+// The real build folder, as Cargo sees it: CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR and
+// `build.target-dir` of any configuration all end up in `target_directory`.
+export function resolveTargetDir(run, manifestPath) {
+  const result = run("cargo", ["metadata", "--format-version", "1", "--no-deps", "--manifest-path", manifestPath]);
+  const fail = (why) => new Error(`cargo metadata failed: cannot find the build folder to remap (${why})`);
+  if (result.error) throw fail(result.error.message);
+  if (result.status !== 0) throw fail(`exit status ${result.status}`);
+  let dir;
+  try {
+    dir = JSON.parse(result.stdout).target_directory;
+  } catch {
+    throw fail("output is not JSON");
+  }
+  if (typeof dir !== "string") throw fail("no target_directory");
+  return path.resolve(dir);
+}
+
 export function main(argv = process.argv, env = process.env) {
   let repo;
   let args;
@@ -94,7 +111,8 @@ export function main(argv = process.argv, env = process.env) {
     repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cargoHome = env.CARGO_HOME ? path.resolve(env.CARGO_HOME) : path.join(os.homedir(), ".cargo");
     const rustupHome = env.RUSTUP_HOME ? path.resolve(env.RUSTUP_HOME) : path.join(os.homedir(), ".rustup");
-    const targetDir = env.CARGO_TARGET_DIR ? path.resolve(env.CARGO_TARGET_DIR) : undefined;
+    const run = (command, commandArgs) => spawnSync(command, commandArgs, { encoding: "utf8" });
+    const targetDir = resolveTargetDir(run, path.join(repo, "src-tauri", "Cargo.toml"));
     pairs = remapPairs({ repo, cargoHome, rustupHome, targetDir, realpath: fs.realpathSync });
     args = buildArgs(platform, rustflagsConfig(pairs));
   } catch (error) {
@@ -111,6 +129,10 @@ export function main(argv = process.argv, env = process.env) {
   });
   if (result.error && result.error.code === "ENOENT") {
     console.error("Tauri CLI not found: run npm ci first.");
+    process.exit(1);
+  }
+  if (result.error) {
+    console.error(`Tauri CLI could not start: ${result.error.message}`);
     process.exit(1);
   }
   process.exit(result.status ?? 1);
