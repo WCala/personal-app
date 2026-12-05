@@ -66,7 +66,18 @@ export const backend: Backend = {
   // Lo scarto dal tempo universale, in minuti a est: il backend non conosce il fuso del dispositivo.
   exportSkill: (id) => call("skill_export", { id, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   importSkill: (id, mode, originTicket) => call("skill_import", { id, mode, originTicket: originTicket ?? null }),
-  skillCall: (skillId, method, params) => call("skill_call", { skillId, method, params }),
+  // The parameters travel as text, read by the backend with its own checks (the reserved key
+  // of serde_json, the depth) rather than by Tauri. `JSON.stringify` throws on a BigInt or a
+  // cycle as `invoke` did when it wrote the request: the same error, through `backendError`.
+  async skillCall(skillId, method, params) {
+    let text: string;
+    try {
+      text = JSON.stringify(params ?? null);
+    } catch (e) {
+      throw backendError(e);
+    }
+    return call("skill_call", { skillId, method, params: text });
+  },
   skillOpen: (id) => call<number>("skill_open", { id, ticket: null }),
   skillClose: (ticket) => call<null>("skill_open", { id: null, ticket }).then(() => undefined),
   skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,

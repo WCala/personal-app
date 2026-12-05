@@ -17,13 +17,21 @@ pub const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
 /// Sotto il limite di `serde_json` (128), così a decidere è questo.
 pub const MAX_DEPTH: usize = 100;
 
-struct Seed(usize);
+/// The depth reached so far, and the most allowed.
+#[derive(Clone, Copy)]
+struct Seed(usize, usize);
+
+impl Seed {
+    fn inner(self) -> Seed {
+        Seed(self.0 + 1, self.1)
+    }
+}
 
 impl<'de> DeserializeSeed<'de> for Seed {
     type Value = Value;
 
     fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(Seed(self.0))
+        d.deserialize_any(self)
     }
 }
 
@@ -59,47 +67,64 @@ impl<'de> Visitor<'de> for Seed {
         Ok(Value::Null)
     }
     fn visit_some<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        Seed(self.0).deserialize(d)
+        self.deserialize(d)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        if self.0 >= MAX_DEPTH {
-            return Err(de::Error::custom("valore troppo annidato"));
+        if self.0 >= self.1 {
+            return Err(de::Error::custom(TOO_DEEP));
         }
         let mut out = Vec::new();
-        while let Some(v) = seq.next_element_seed(Seed(self.0 + 1))? {
+        while let Some(v) = seq.next_element_seed(self.inner())? {
             out.push(v);
         }
         Ok(Value::Array(out))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        if self.0 >= MAX_DEPTH {
-            return Err(de::Error::custom("valore troppo annidato"));
+        if self.0 >= self.1 {
+            return Err(de::Error::custom(TOO_DEEP));
         }
         let mut out = Map::new();
         while let Some(k) = map.next_key::<String>()? {
             if k == RAW_VALUE_KEY {
-                return Err(de::Error::custom("chiave riservata"));
+                return Err(de::Error::custom(RESERVED_KEY));
             }
-            let v = map.next_value_seed(Seed(self.0 + 1))?;
+            let v = map.next_value_seed(self.inner())?;
             out.insert(k, v);
         }
         Ok(Value::Object(out))
     }
 }
 
+/// The messages of the two refusals, which the callers recognise (`problem`).
+pub const RESERVED_KEY: &str = "chiave riservata";
+pub const TOO_DEEP: &str = "valore troppo annidato";
+
 /// Legge un testo JSON intero.
 pub fn from_str(text: &str) -> Result<Value, serde_json::Error> {
+    from_str_depth(text, MAX_DEPTH)
+}
+
+/// Like `from_str`, with at most `max` nested objects and arrays (the outermost counts). Above
+/// 127 `serde_json` refuses first, with its own message.
+pub fn from_str_depth(text: &str, max: usize) -> Result<Value, serde_json::Error> {
     let mut d = serde_json::Deserializer::from_str(text);
-    let v = Seed(0).deserialize(&mut d)?;
+    let v = Seed(0, max).deserialize(&mut d)?;
     d.end()?;
     Ok(v)
 }
 
+/// Which of the two refusals an error is, without the position that `serde_json` adds to the
+/// message: `None` for any other error.
+pub fn problem(e: &serde_json::Error) -> Option<&'static str> {
+    let text = e.to_string();
+    [RESERVED_KEY, TOO_DEEP].into_iter().find(|p| text.starts_with(p))
+}
+
 /// Per `#[serde(deserialize_with)]`: un valore che può essere `null`.
 pub fn deserialize_opt<'de, D: de::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Ok(match Seed(0).deserialize(d)? {
+    Ok(match Seed(0, MAX_DEPTH).deserialize(d)? {
         Value::Null => None,
         v => Some(v),
     })
@@ -127,6 +152,19 @@ mod tests {
         }
         // Come stringa (un valore, non una chiave) non fa nulla di speciale.
         assert!(from_str(r#"{"a":"$serde_json::private::RawValue"}"#).is_ok());
+    }
+
+    // A chosen depth: `max` nested containers pass, one more is refused; the refusal is told
+    // apart from other errors without the position.
+    #[test]
+    fn chosen_depth() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(from_str_depth(&nested(126), 126).is_ok());
+        let e = from_str_depth(&nested(127), 126).unwrap_err();
+        assert_eq!(problem(&e), Some(TOO_DEEP));
+        let e = from_str_depth(r#"[{"$serde_json::private::RawValue":"1"}]"#, 126).unwrap_err();
+        assert_eq!(problem(&e), Some(RESERVED_KEY));
+        assert_eq!(problem(&from_str_depth("[1,", 126).unwrap_err()), None);
     }
 
     #[test]

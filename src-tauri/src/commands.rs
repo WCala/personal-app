@@ -1142,6 +1142,20 @@ pub fn skill_open(state: State<'_, AppState>, token: String, id: Option<String>,
     }
 }
 
+/// How deeply the parameters of a skill may nest, `params` included: what passed before they
+/// travelled as text, when they sat in the object of the request and `serde_json` read at most
+/// 127 nested levels in all.
+const PARAMS_DEPTH: usize = 126;
+
+/// The parameters of a skill, which the page sends as text (`src/lib/tauri.ts`): read with
+/// `safe_json`, so the reserved key of `serde_json` is refused instead of being expanded, and
+/// the depth is counted. The two refusals are new; nothing else changes for the skill.
+fn read_params(text: &str) -> Result<Value> {
+    personal_core::safe_json::from_str_depth(text, PARAMS_DEPTH).map_err(|e| {
+        Error::Invalid(format!("Dati non validi: {}", personal_core::safe_json::problem(&e).unwrap_or("parametri non leggibili")))
+    })
+}
+
 /// L'unica porta d'ingresso per le skill. L'interfaccia inoltra qui ogni richiesta
 /// indicando da quale riquadro arriva; i permessi si controllano sul manifest salvato.
 /// Le Impostazioni dell'app passano da qui (`settings.get`, `settings.set`) per leggere e
@@ -1153,9 +1167,10 @@ pub async fn skill_call(
     token: String,
     skill_id: String,
     method: String,
-    params: Value,
+    params: String,
 ) -> Result<Value> {
     state.session.check(&token)?;
+    let params = read_params(&params)?;
     let manifest = approved_manifest(&state, &skill_id)?;
     let ns = skill_ns(&skill_id);
     // Per app/devices: il giorno in cui la skill è stata aperta l'ultima volta (non l'ora).
@@ -1754,6 +1769,63 @@ mod tests {
             "storage.get", "storage.put", "storage.delete", "storage.list", "net.fetch", "net.image", "net.sinceLastFetch",
             "app.openExternal", "app.paese", "settings.get", "settings.set", "settings.setOptions",
         ]);
+    }
+
+    // The parameters a skill sends today read the same as text: Tauri read them from the body
+    // of the request, now `read_params` reads the text that the page writes with
+    // `JSON.stringify` (here `serde_json::to_string`, the same text for these values).
+    #[test]
+    fn params_same_as_before() {
+        let nested = |n: usize| (0..n).fold(json!(1), |v, _| json!([v]));
+        for params in [
+            json!({ "collection": "note", "id": "a", "data": { "testo": "ciao «€» \u{1F600}", "n": -1.5e-7, "big": 9007199254740993u64, "neg": i64::MIN, "vuoto": {}, "nulla": null, "elenco": [true, false, "", []] } }),
+            json!({ "url": "https://www.example.com/a?b=c#d", "headers": { "accept": "text/html" }, "body": "x=1&y=2" }),
+            json!({ "id": "chiave", "value": ["a", "b"] }),
+            json!({ "$serde_json": 1, "$serde_json::private": "non è la chiave" }),
+            json!({ "data": nested(125) }),
+            json!(null),
+            json!([]),
+        ] {
+            let body = serde_json::to_string(&json!({ "token": "t", "params": params })).unwrap();
+            let before = serde_json::from_str::<Value>(&body).unwrap()["params"].clone();
+            assert_eq!(read_params(&serde_json::to_string(&params).unwrap()).unwrap(), before, "{params}");
+        }
+    }
+
+    // The depth that passes is the one that passed before: 126 levels from `params`, which in
+    // the body of the request made the 127 that `serde_json` reads; one more fails as it failed.
+    #[test]
+    fn params_depth() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let body = |n: usize| format!(r#"{{"token":"t","params":{}}}"#, nested(n));
+        assert!(serde_json::from_str::<Value>(&body(PARAMS_DEPTH)).is_ok());
+        assert!(serde_json::from_str::<Value>(&body(PARAMS_DEPTH + 1)).is_err());
+        assert!(read_params(&nested(PARAMS_DEPTH)).is_ok());
+        assert_eq!(read_params(&nested(PARAMS_DEPTH + 1)).unwrap_err().to_string(), "Dati non validi: valore troppo annidato");
+        assert_eq!(read_params(&nested(5000)).unwrap_err().to_string(), "Dati non validi: valore troppo annidato");
+    }
+
+    // The reserved key of `serde_json` is refused wherever it is, never expanded: first or not
+    // first, in an array, deep, written with escapes, nested in its own value.
+    #[test]
+    fn params_reserved_key() {
+        let key = "$serde_json::private::RawValue";
+        let twice = format!(r#"{{"{key}":{}}}"#, serde_json::to_string(&format!(r#"{{"{key}":"[1]"}}"#)).unwrap());
+        for text in [
+            format!(r#"{{"{key}":"{{\"collection\":\"x\"}}"}}"#),
+            format!(r#"{{"collection":"x","data":{{"a":1,"{key}":"[1]"}}}}"#),
+            format!(r#"{{"collection":"x","data":[1,{{"{key}":"2"}}]}}"#),
+            format!(r#"{{"collection":"x","data":{}{{"{key}":"3"}}{}}}"#, "[".repeat(90), "]".repeat(90)),
+            r#"{"collection":"x","data":{"\u0024serde_json::private::RawValue":"[1]"}}"#.to_string(),
+            r#"{"collection":"x","data":{"$serde_json::private::RawValu\u0065":"[1]"}}"#.to_string(),
+            format!(r#"{{"collection":"x","data":{twice}}}"#),
+        ] {
+            assert_eq!(read_params(&text).unwrap_err().to_string(), "Dati non validi: chiave riservata", "{text}");
+        }
+        // As a value, or as a different key, it is only text.
+        assert!(read_params(&format!(r#"{{"collection":"x","data":{{"k":"{key}","{key}x":1}}}}"#)).is_ok());
+        // What is not JSON at all (the page never sends it) is refused without echoing it.
+        assert_eq!(read_params("{\"collection\":").unwrap_err().to_string(), "Dati non validi: parametri non leggibili");
     }
 
     fn found_releases() -> app_update::Found {

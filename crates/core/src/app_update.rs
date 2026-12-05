@@ -233,6 +233,32 @@ mod tests {
         assert_eq!(versions(&found(vec![draft, entry("v0.1.4", false)])), (Some("0.1.4"), Some("0.1.4")));
     }
 
+    // The answer is read into fixed types, never into a `Value`: the reserved key of
+    // `serde_json` does not expand there. A release hidden in it is not read (the list is not
+    // readable), and in a field the app ignores it is skipped, however deep and however written.
+    #[test]
+    fn reserved_key() {
+        let key = "$serde_json::private::RawValue";
+        let hidden = serde_json::to_string(&entry("v9.9.9", false).to_string()).unwrap();
+        let text = format!(r#"[{},{{"{key}":{hidden}}}]"#, entry("v0.1.4", false));
+        assert!(parse(text.as_bytes()).is_err());
+        let mut level = "1".to_string();
+        for _ in 0..12 {
+            level = format!("{}{{\"{key}\":{}}}{}", "[".repeat(100), serde_json::to_string(&level).unwrap(), "]".repeat(100));
+        }
+        // Written straight into the text: read into a `Value` here, the test would expand it.
+        let mut ignored = entry("v0.1.4", false);
+        ignored["author"] = json!({ key: "[1]" });
+        let ignored = format!(r#"{},"reactions":{level}}}"#, ignored.to_string().strip_suffix('}').unwrap());
+        let escaped = format!(r#"{{"tag_name":"v0.1.5","draft":false,"prerelease":true,"assets":[],"x":{{"\u0024serde_json::private::RawValue":{hidden}}}}}"#);
+        let text = format!("[{ignored},{escaped}]");
+        assert_eq!(versions(&parse(text.as_bytes()).unwrap()), (Some("0.1.4"), Some("0.1.5")));
+        // As text in the notes it stays text.
+        let mut noted = entry("v0.1.4", false);
+        noted["body"] = json!(format!("{{\"{key}\":\"[1]\"}}"));
+        assert!(found(vec![noted]).any.unwrap().notes.contains(key));
+    }
+
     // Only tags that are exactly vX.Y.Z count: the tag becomes part of an address.
     #[test]
     fn tags() {

@@ -241,8 +241,10 @@ impl Index {
             name: Option<String>,
             #[serde(default)]
             maintainer: Option<String>,
+            // Each entry as text: read as a `Value` here, `serde_json` would already expand its
+            // reserved key; `safe_json` reads it below, one entry at a time.
             #[serde(default)]
-            skills: Vec<serde_json::Value>,
+            skills: Vec<Box<serde_json::value::RawValue>>,
         }
         let raw: Raw = serde_json::from_slice(bytes)
             .map_err(|e| Error::Invalid(format!("index.json non leggibile: {e}")))?;
@@ -264,7 +266,14 @@ impl Index {
         };
         let mut ids = std::collections::HashSet::new();
         // Una voce sbagliata non deve nascondere tutte le altre.
-        for value in raw.skills {
+        for text in raw.skills {
+            let value = match crate::safe_json::from_str(text.get()) {
+                Ok(value) => value,
+                Err(e) => {
+                    index.skipped.push(format!("?: Dati non validi: {}", crate::safe_json::problem(&e).unwrap_or("voce non leggibile")));
+                    continue;
+                }
+            };
             let label = value.get("id").and_then(|v| v.as_str()).unwrap_or("?").to_string();
             match serde_json::from_value::<IndexEntry>(value).map_err(Error::from).and_then(|e| e.validate().map(|_| e)) {
                 Ok(entry) if ids.insert(entry.manifest.id.clone()) => index.skills.push(entry),
@@ -528,6 +537,29 @@ mod tests {
         assert_eq!(index.skills.len(), 1);
         assert_eq!(index.skills[0].manifest.name, "Buona");
         assert_eq!(index.skipped.len(), 4);
+    }
+
+    // The reserved key of `serde_json` in an entry is refused, not expanded: the entry is
+    // skipped and the others stay, wherever the key is and however it is written.
+    #[test]
+    fn reserved_key_entry() {
+        let key = "$serde_json::private::RawValue";
+        let sha = "a".repeat(64);
+        let good = serde_json::json!({"id": "buona", "name": "Buona", "version": "1.0.0",
+            "files": [{"path": "index.html", "sha256": sha, "size": 10}]});
+        let hidden = serde_json::json!({"id": "nascosta", "name": "Nascosta", "version": "1.0.0",
+            "files": [{"path": "index.html", "sha256": sha, "size": 10}]}).to_string();
+        let file = serde_json::json!({"path": "index.html", "sha256": sha, "size": 10}).to_string();
+        let entries = [
+            format!(r#"{{"{key}":{}}}"#, serde_json::to_string(&hidden).unwrap()),
+            format!(r#"{{"id":"x","name":"X","version":"1.0.0","files":[{{"{key}":{}}}]}}"#, serde_json::to_string(&file).unwrap()),
+            format!(r#"{{"id":"x","name":"X","version":"1.0.0","provides":[{}{{"{key}":"1"}}{}],"files":[]}}"#, "[".repeat(60), "]".repeat(60)),
+            r#"{"id":"x","name":"X","version":"1.0.0","files":[],"x":{"\u0024serde_json::private::RawValue":"[1]"}}"#.to_string(),
+        ];
+        let text = format!(r#"{{"schema":1,"skills":[{},{}]}}"#, good, entries.join(","));
+        let index = Index::parse(text.as_bytes()).unwrap();
+        assert_eq!(index.skills.iter().map(|s| s.manifest.id.as_str()).collect::<Vec<_>>(), ["buona"]);
+        assert_eq!(index.skipped, vec!["?: Dati non validi: chiave riservata"; 4]);
     }
 
     #[test]
