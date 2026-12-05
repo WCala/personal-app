@@ -108,11 +108,14 @@ What the app protects, and what it does not yet:
   installation, the app installs the new version with its own permissions.
 - **A skill can show a field to pick a file.** The file you choose there goes to that skill,
   as it would to a website.
-- **A skill can make the device contact addresses it was not given, without reading the
-  answer.** On Android it can open a connection to an address and a port it chooses; on every
-  system, if one of its declared hosts points to a device of your home network, the images
-  and media it loads are requested from that device. In neither case does it receive what
-  comes back, nor can it send its data that way.
+- **A skill can make the device contact addresses it was not given, and use them to send
+  out small amounts of data.** On Android it can make the device open a connection to an
+  address and a port it chooses, even without the network permission; on Linux this has not
+  been checked yet. Whoever controls that address sees the contact, and the address, port or
+  name a skill chooses can carry pieces of its data. On every system, if one of its declared
+  hosts points to a device of your home network, the images and media it loads are requested
+  from that device. The skill never receives what comes back. Do not count on a missing
+  network permission to keep a skill's data on your device.
 - **An open skill can disturb the app**, for example make it slow, make a page of the app fail
   to load, or make it close. It does not get the app's data or another skill's.
 - **Backups are plain text.** A file exported from a skill contains its data unencrypted: keep
@@ -205,10 +208,16 @@ npm run release:linux      # on Linux: .deb and .rpm in target/release/bundle/
 npm run release:android    # the universal APK in src-tauri/gen/android/app/build/outputs/apk/
 ```
 
-Both commands build with `--locked`, so they use exactly the dependencies in the lockfiles.
-They also replace, in the compiled program, the folders of the machine that builds it (the
-folder of this repository, the Cargo folder and the rustup folder) with neutral names, so the
-packages do not carry your home folder or your user name. The folders are read from the
+Both commands build the Rust code with `--locked`, so with exactly the crates in
+`Cargo.lock`. The interface is built with the packages in `node_modules`: exactly those of
+`package-lock.json` if you installed them with `npm ci`. Android has no lockfile: the
+libraries are declared with fixed versions in `build.gradle.kts`, Gradle chooses the versions
+of what they depend on, and the Gradle download is checked against its sha256. The commands
+also replace, in what the Rust compiler writes, the folders of the machine that builds it
+(the folder of this repository, the Cargo folder, the rustup folder and the build folder, if
+Cargo puts it elsewhere) with neutral names, so those paths do not carry your home folder or
+your user name. Other tools can still write a path: look for your home folder in a package
+before you share it. The folders are read from the
 machine while it builds (`CARGO_HOME` and `RUSTUP_HOME`, or their defaults): nothing to
 configure. The commands stop if `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` is set, even empty,
 because it would replace the flags that do this. Development builds keep the real paths,
@@ -252,18 +261,19 @@ Skills are downloaded code, so the app does not trust them:
    it has an origin of its own, does not see the app's page, has no `localStorage` and
    cannot change the window's page.
 2. **No direct network.** The skill's files arrive with a Content-Security-Policy that
-   blocks every connection, except images and media from the hosts in the manifest. The skill asks the app (`personal.net.fetch`) and the backend
-   accepts only https to the hosts listed in the manifest, redirects included. To open a
-   page in the browser, too, the skill has to ask the app (`personal.app.openExternal`): it
-   works only for the same hosts, and every time the app asks you for confirmation,
-   showing the address.
+   blocks every connection, except images and media from the hosts in the manifest (for
+   what it does not cover, see «Known limitations»). The skill asks the app
+   (`personal.net.fetch`) and the backend accepts only https to the hosts listed in the
+   manifest, redirects included. To open a page in the browser, too, the skill has to ask
+   the app (`personal.app.openExternal`): it works only for the same hosts, and every time
+   the app asks you for confirmation, showing the address.
 3. **Permissions from the approved manifest.** At installation the app saves the catalog's
    manifest; the checks are made on that one, not on what the skill declares while it
    runs.
 4. **Session key.** The backend commands that read or change data require a key handed
-   out only once to the main page. The web engine does not always tell a frame's requests from the page's (on Linux
-   and on less recent Android systems it does not), and this key is what keeps the skills
-   out anyway.
+   out only once to the main page. The web engine does not always tell a frame's requests
+   from the page's (on Linux and on less recent Android systems it does not), and this key
+   is what keeps the skills out anyway.
 5. **Verified files.** Every downloaded file must match `index.json` in size and sha256;
    otherwise the installation is cancelled and the previous version stays.
 6. **Settings drawn by the app.** A skill declares its settings in the manifest; in Settings

@@ -109,12 +109,15 @@ Che cosa l'app protegge, e che cosa non ancora:
   l'installazione, l'app installa la versione nuova con i suoi permessi.
 - **Una skill può mostrare un campo per scegliere un file.** Il file che scegli lì va a
   quella skill, come andrebbe a un sito.
-- **Una skill può far contattare al dispositivo indirizzi che non le sono stati dati, senza
-  leggere la risposta.** Su Android può aprire una connessione verso un indirizzo e una
-  porta che sceglie lei; su ogni sistema, se uno degli host che dichiara punta a un
-  dispositivo della tua rete di casa, le immagini e i contenuti che carica si chiedono a
-  quel dispositivo. In nessuno dei due casi riceve ciò che torna indietro, né può mandare i
-  suoi dati in quel modo.
+- **Una skill può far contattare al dispositivo indirizzi che non le sono stati dati, e
+  usarli per far uscire piccole quantità di dati.** Su Android può far aprire al dispositivo
+  una connessione verso un indirizzo e una porta che sceglie lei, anche senza il permesso di
+  rete; su Linux non è ancora stato controllato. Chi controlla quell'indirizzo vede il
+  contatto, e l'indirizzo, la porta o il nome che una skill sceglie possono portare pezzi dei
+  suoi dati. Su ogni sistema, se uno degli host che dichiara punta a un dispositivo della tua
+  rete di casa, le immagini e i contenuti che carica si chiedono a quel dispositivo. La skill
+  non riceve mai ciò che torna indietro. Non contare sull'assenza del permesso di rete per
+  tenere sul dispositivo i dati di una skill.
 - **Una skill aperta può disturbare l'app**, per esempio rallentarla, far fallire il
   caricamento di una pagina dell'app o farla chiudere. Non ottiene i dati dell'app né
   quelli di un'altra skill.
@@ -207,10 +210,16 @@ npm run release:linux      # su Linux: .deb e .rpm in target/release/bundle/
 npm run release:android    # l'APK universale in src-tauri/gen/android/app/build/outputs/apk/
 ```
 
-Tutti e due i comandi costruiscono con `--locked`, quindi usano esattamente le dipendenze dei
-lockfile. Sostituiscono anche, nel programma compilato, le cartelle della macchina che lo
-costruisce (la cartella di questo repository, quella di Cargo e quella di rustup) con nomi
-neutri, così i pacchetti non portano la tua cartella personale né il tuo nome utente. Le
+Tutti e due i comandi costruiscono il codice Rust con `--locked`, quindi con esattamente i
+crate di `Cargo.lock`. L'interfaccia si costruisce con i pacchetti di `node_modules`:
+esattamente quelli di `package-lock.json` se li hai installati con `npm ci`. Android non ha un
+lockfile: le librerie sono dichiarate con versioni fisse in `build.gradle.kts`, le versioni di
+ciò da cui dipendono le sceglie Gradle, e lo scaricamento di Gradle si controlla con il suo
+sha256. I comandi sostituiscono anche, in ciò che scrive il compilatore Rust, le cartelle
+della macchina che costruisce (la cartella di questo repository, quella di Cargo, quella di
+rustup e la cartella di build, se Cargo la mette altrove) con nomi neutri, così quei percorsi
+non portano la tua cartella personale né il tuo nome utente. Altri strumenti possono scrivere
+comunque un percorso: cerca la tua cartella personale in un pacchetto prima di condividerlo. Le
 cartelle si leggono dalla macchina mentre costruisce (`CARGO_HOME` e `RUSTUP_HOME`, o i loro
 valori predefiniti): non c'è nulla da configurare. I comandi si fermano se è impostata
 `RUSTFLAGS` o `CARGO_ENCODED_RUSTFLAGS`, anche vuota, perché sostituirebbe le opzioni che lo
@@ -254,17 +263,18 @@ Le skill sono codice scaricato, quindi l'app non si fida:
    ha un'origine tutta sua, non vede la pagina dell'app, non ha `localStorage` e non può
    cambiare pagina alla finestra.
 2. **Niente rete diretta.** I file della skill arrivano con una Content-Security-Policy che
-   blocca ogni connessione, tranne immagini e media dagli host del manifest. La skill chiede all'app (`personal.net.fetch`) e il backend
-   accetta solo https verso gli host elencati nel manifest, reindirizzamenti compresi.
-   Anche per aprire una pagina nel browser la skill deve chiedere all'app
+   blocca ogni connessione, tranne immagini e media dagli host del manifest (per ciò che
+   non copre, vedi «Limiti noti»). La skill chiede all'app (`personal.net.fetch`) e il
+   backend accetta solo https verso gli host elencati nel manifest, reindirizzamenti
+   compresi. Anche per aprire una pagina nel browser la skill deve chiedere all'app
    (`personal.app.openExternal`): vale solo per gli stessi host, e ogni volta l'app ti
    chiede conferma mostrando l'indirizzo.
 3. **Permessi dal manifest approvato.** All'installazione l'app salva il manifest del catalogo;
    i controlli si fanno su quello, non su ciò che la skill dichiara mentre gira.
 4. **Chiave di sessione.** I comandi del backend che leggono o cambiano dati chiedono una
-   chiave consegnata una sola volta alla pagina principale. Il motore web non sempre distingue le richieste di un riquadro da
-   quelle della pagina (su Linux e sui sistemi Android meno recenti non lo fa), e questa
-   chiave è ciò che tiene comunque fuori le skill.
+   chiave consegnata una sola volta alla pagina principale. Il motore web non sempre
+   distingue le richieste di un riquadro da quelle della pagina (su Linux e sui sistemi
+   Android meno recenti non lo fa), e questa chiave è ciò che tiene comunque fuori le skill.
 5. **File verificati.** Ogni file scaricato deve corrispondere per dimensione e sha256 a
    `index.json`; altrimenti l'installazione si annulla e resta la versione precedente.
 6. **Impostazioni disegnate dall'app.** Una skill dichiara le sue impostazioni nel manifest;
