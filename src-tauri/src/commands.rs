@@ -171,7 +171,10 @@ async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>,
         let fetched = handle.await.map_err(|e| Error::Network(e.to_string())).and_then(|r| r);
         let mut status = source_json(&registry);
         if personal_core::signing::SIGNED_CATALOGS {
-            status["pinned"] = json!(personal_core::signing::is_pinned(&state.store, &registry.identity()).unwrap_or(false));
+            let identity = registry.identity();
+            status["pinned"] = json!(personal_core::signing::is_pinned(&state.store, &identity).unwrap_or(false));
+            // The default catalog, in any spelling: its notices name it so and never offer trust.
+            status["isDefault"] = json!(personal_core::signing::is_default(&identity));
         }
         match fetched {
             Ok(f) => {
