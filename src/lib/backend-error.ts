@@ -2,13 +2,14 @@
  * The error of a backend command as the interface sees it. The backend sends text; a refusal
  * of `net.*` arrives as `{ message, code, retryAfterMs? }` (`crates/core/src/error.rs`). The
  * message is the same text either way: the code is only added, and only the codes the
- * backend sends get through to a skill.
+ * backend sends get through to a skill. `catalog_changed` (problema noto 1, the catalog changed
+ * between the card and the install) is read apart, as `catalogChanged`, and never reaches a skill.
  */
 export const NET_CODES = ["permission", "address", "network", "too_large", "rate", "not_image"] as const;
 
 export type NetCode = (typeof NET_CODES)[number];
 
-export type BackendError = Error & { code?: NetCode; retryAfterMs?: number };
+export type BackendError = Error & { code?: NetCode; retryAfterMs?: number; catalogChanged?: true };
 
 export function backendError(e: unknown): BackendError {
   if (typeof e === "string") return new Error(e);
@@ -18,6 +19,7 @@ export function backendError(e: unknown): BackendError {
   if (typeof raw?.code === "string" && (NET_CODES as readonly string[]).includes(raw.code)) {
     error.code = raw.code as NetCode;
   }
+  if (raw?.code === "catalog_changed") error.catalogChanged = true;
   const wait = raw?.retryAfterMs;
   if (typeof wait === "number" && Number.isFinite(wait) && wait >= 0) error.retryAfterMs = wait;
   return error;

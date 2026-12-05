@@ -1,7 +1,9 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Component, Fragment, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import Confirm from "../components/Confirm";
 import FileCheck from "../components/FileCheck";
 import SkillIcon from "../components/SkillIcon";
 import { ACCENTS } from "../lib/color";
+import { describeSource, trustBox } from "../lib/catalog-signing";
 import { COUNTRIES, countryInUse, countryName } from "../lib/countries";
 import type { AppInfo, Backend, Installed, Settings as SettingsData, SourceStatus } from "../lib/types";
 import Devices from "./Devices";
@@ -40,9 +42,6 @@ type Props = {
 };
 
 const PLATFORMS: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "macOS", android: "Android", browser: "Anteprima nel browser" };
-
-const describe = (s: SourceStatus) =>
-  s.ok ? `${s.name ? s.name + ". " : ""}${s.count === 1 ? "1 skill" : `${s.count} skill`}` : `Non si carica. ${s.error ?? ""}`;
 
 export default function Settings({ settings, info, backend, installed, onChange, onOpenCatalog }: Props) {
   // La skill di cui si stanno guardando le impostazioni, se una è aperta.
@@ -92,6 +91,10 @@ export default function Settings({ settings, info, backend, installed, onChange,
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState<SourceStatus[] | null>(null);
+  const [trusting, setTrusting] = useState<{ label: string; key: string; title: string } | null>(null);
+  const [trustError, setTrustError] = useState("");
+  // After «Fidati» the box and its button are gone: the focus goes back to the list.
+  const repoList = useRef<HTMLUListElement>(null);
 
   // Lo stato di ogni repository: quante skill pubblica, o perché non si carica.
   const check = useCallback(async () => {
@@ -214,21 +217,40 @@ export default function Settings({ settings, info, backend, installed, onChange,
         </p>
 
         {rows.length > 0 ? (
-          <ul className="repos">
-            {rows.map(({ value, status: s }) => (
-              <li key={value}>
-                <div>
-                  {value}
-                  {s && <small className={s.ok ? "" : "is-error"}>{describe(s)}</small>}
-                </div>
-                {!info.registryLocked && (
-                  <button type="button" className="btn btn-quiet" onClick={() => remove(value)} aria-label={`Togli ${value}`}>
-                    Togli
-                  </button>
-                )}
-              </li>
-            ))}
+          <>
+          <ul className="repos" ref={repoList} tabIndex={-1}>
+            {rows.map(({ value, status: s }) => {
+              const box = s ? trustBox(s) : null;
+              return (
+                <li key={value}>
+                  <div>
+                    {value}
+                    {s && <small className={s.ok ? "" : "is-error"}>{describeSource(s)}</small>}
+                    {box && (
+                      <div className="notice">
+                        <p><strong>{box.title}</strong></p>
+                        <p>{box.text}</p>
+                        {box.keys.map((k) => (
+                          <Fragment key={k.label}>
+                            <p className="help">{k.label}</p>
+                            <p className="catalog-key">{k.key}</p>
+                          </Fragment>
+                        ))}
+                        <button type="button" className="btn" onClick={() => setTrusting({ label: s!.label, key: box.key, title: box.confirmTitle })}>{box.button}</button>
+                      </div>
+                    )}
+                  </div>
+                  {!info.registryLocked && (
+                    <button type="button" className="btn btn-quiet" onClick={() => remove(value)} aria-label={`Togli ${value}`}>
+                      Togli
+                    </button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
+          {trustError && <p className="notice is-error" role="alert">{trustError}</p>}
+          </>
         ) : (
           <p className="notice">Nessun repository: aggiungine uno per vedere le skill.</p>
         )}
@@ -379,6 +401,27 @@ export default function Settings({ settings, info, backend, installed, onChange,
           </dd>
         </dl>
       </div>
+      {trusting && (
+        <Confirm
+          title={trusting.title}
+          confirmLabel="Fidati"
+          onConfirm={async () => {
+            const t = trusting;
+            setTrusting(null);
+            setTrustError("");
+            try {
+              await backend.catalogTrustKey(t.label, t.key);
+            } catch (err) {
+              setTrustError(err instanceof Error ? err.message : String(err));
+            }
+            await check();
+            repoList.current?.focus();
+          }}
+          onCancel={() => setTrusting(null)}
+        >
+          <p className="catalog-key">{trusting.key}</p>
+        </Confirm>
+      )}
     </section>
   );
 }

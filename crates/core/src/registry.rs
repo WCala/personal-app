@@ -14,7 +14,7 @@ use std::time::Duration;
 use url::Url;
 
 pub const SCHEMA: u32 = 1;
-const MAX_INDEX: usize = 2 * 1024 * 1024;
+pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 const MAX_README: usize = 512 * 1024;
 const MAX_ICON: usize = 96 * 1024;
 pub const MAX_FILE: usize = 20 * 1024 * 1024;
@@ -118,6 +118,11 @@ pub fn redact(text: &str) -> String {
     replace_user(text, "***").unwrap_or_else(|| text.to_string())
 }
 
+/// A GitHub owner or repository name as GitHub writes it.
+fn github_name(p: &str) -> bool {
+    !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
 impl Source {
     /// Accetta `proprietario/repo`, `proprietario/repo@ramo`, un URL https che punta
     /// alla radice del catalogo, oppure il percorso assoluto di una cartella.
@@ -140,17 +145,24 @@ impl Source {
             }
             url.set_query(None);
             url.set_fragment(None);
+            // GitHub decodes the path, the catalog's identity does not: an owner or repository
+            // written otherwise than plainly would escape the default catalog's key.
+            if crate::signing::SIGNED_CATALOGS && crate::signing::is_raw_github(&url) {
+                let plain = url.path_segments().is_some_and(|parts| parts.filter(|p| !p.is_empty()).take(2).all(github_name));
+                if !plain {
+                    return Err(Error::invalid("Per un repository GitHub scrivi «proprietario/repo»"));
+                }
+            }
             return Ok(Source::Http(url));
         }
         let path_like = s.starts_with('/') || s.starts_with('~') || s.starts_with('.') || s.contains('\\')
             || s.as_bytes().get(1) == Some(&b':');
         if !path_like {
             let (repo, branch) = s.split_once('@').unwrap_or((s, "main"));
-            let ok = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
             if let Some((owner, name)) = repo.split_once('/') {
                 let branch_ok = !branch.is_empty() && !branch.contains("..")
                     && branch.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'));
-                if ok(owner) && ok(name) && branch_ok {
+                if github_name(owner) && github_name(name) && branch_ok {
                     return Ok(Source::GitHub { owner: owner.into(), repo: name.into(), branch: branch.into() });
                 }
             }
@@ -210,12 +222,23 @@ pub struct FileEntry {
     pub size: u64,
 }
 
+impl FileEntry {
+    /// Whether downloaded bytes are this file of the index: size and sha256.
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        bytes.len() as u64 == self.size && sha256_hex(bytes).eq_ignore_ascii_case(&self.sha256)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexEntry {
     #[serde(flatten)]
     pub manifest: Manifest,
     #[serde(default)]
     pub files: Vec<FileEntry>,
+    /// The sha256 of this entry's exact text in the index (`Index::parse`): what the card showed
+    /// (`signing::entry_fingerprint`). Never written out.
+    #[serde(skip)]
+    pub text_sha256: String,
 }
 
 impl IndexEntry {
@@ -316,7 +339,9 @@ impl Index {
                 }
             };
             let label = value.get("id").and_then(|v| v.as_str()).unwrap_or("?").to_string();
-            match serde_json::from_value::<IndexEntry>(value).map_err(Error::from).and_then(|e| e.validate().map(|_| e)) {
+            let text_sha256 = sha256_hex(text.get().as_bytes());
+            let read = serde_json::from_value::<IndexEntry>(value).map(|e| IndexEntry { text_sha256, ..e });
+            match read.map_err(Error::from).and_then(|e| e.validate().map(|_| e)) {
                 Ok(entry) if ids.insert(entry.manifest.id.clone()) => index.skills.push(entry),
                 Ok(_) => index.skipped.push(format!("{label}: id duplicato")),
                 Err(e) => index.skipped.push(format!("{label}: {e}")),
@@ -330,21 +355,68 @@ impl Index {
     }
 }
 
-struct Cached {
-    etag: Option<String>,
-    index: Arc<Index>,
+/// How a catalog was read (`signing.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signing {
+    /// Verified with its key: the pinned one, the constant, or a valid change of them.
+    Signed { key: String },
+    /// No signed file, and none needed: used, its updates always ask.
+    Unsigned,
+    /// Signed for the first time while skills from it are installed here: used as unsigned until
+    /// the user confirms the key in the Settings.
+    Pending { key: String },
+    /// Not checked (`signing::SIGNED_CATALOGS`: Windows).
+    Unchecked,
+}
+
+impl Signing {
+    /// The key whose signature the user saw, for `signing::entry_fingerprint`.
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Signing::Signed { key } => Some(key),
+            _ => None,
+        }
+    }
 }
 
 pub struct Fetched {
     pub index: Arc<Index>,
     /// `true` se il catalogo è diverso da quello visto l'ultima volta.
     pub changed: bool,
+    pub signing: Signing,
+}
+
+/// The last body of a file of the catalog, with its ETag.
+struct Body {
+    etag: Option<String>,
+    bytes: Arc<Vec<u8>>,
+}
+
+enum Got {
+    Bytes(Arc<Vec<u8>>),
+    Missing,
+    TooLarge,
+}
+
+/// What `index` returned last time: for `changed`, and to keep the accepted index when a stale
+/// copy of an older one arrives (decision 16).
+#[derive(Clone)]
+struct Last {
+    index_sha256: String,
+    signing: Signing,
+    index: Arc<Index>,
 }
 
 pub struct Registry {
     source: Source,
     client: reqwest::Client,
-    cache: Mutex<Option<Cached>>,
+    signed_body: Mutex<Option<Body>>,
+    plain_body: Mutex<Option<Body>>,
+    /// The index last read, by the sha256 of its text: not read again while it is the same.
+    parsed: Mutex<Option<(String, Arc<Index>)>>,
+    last: Mutex<Option<Last>>,
+    /// The key the last read offered for the user's trust (`catalog_trust_key`), if any.
+    offer: Mutex<Option<crate::signing::Offer>>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -358,62 +430,190 @@ impl Registry {
             .connect_timeout(Duration::from_secs(10))
             .user_agent(concat!("Personal/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self { source, client, cache: Mutex::new(None) })
+        Ok(Self {
+            source,
+            client,
+            signed_body: Mutex::new(None),
+            plain_body: Mutex::new(None),
+            parsed: Mutex::new(None),
+            last: Mutex::new(None),
+            offer: Mutex::new(None),
+        })
     }
 
     pub fn source(&self) -> &Source {
         &self.source
     }
 
-    pub fn cached(&self) -> Option<Arc<Index>> {
-        self.cache.lock().unwrap().as_ref().map(|c| c.index.clone())
+    /// The identity of this catalog, for its key (`signing::identity`).
+    pub fn identity(&self) -> String {
+        crate::signing::identity(&self.source)
     }
 
-    /// Scarica il catalogo. Con GitHub usa l'ETag: se non è cambiato non riscarica nulla.
-    pub async fn index(&self) -> Result<Fetched> {
-        let (prev_etag, prev_index) = {
-            let c = self.cache.lock().unwrap();
-            (c.as_ref().and_then(|c| c.etag.clone()), c.as_ref().map(|c| c.index.clone()))
+    /// Reads the catalog. Where signed catalogs are checked, `index.signed.json` first: verified
+    /// before the index is read, then judged against the key known on this device
+    /// (`signing::judge`); without it, `index.json` only if the catalog is neither the default one
+    /// nor pinned. A blocked catalog is an error (`Error::CatalogBlocked`). With an ETag nothing is
+    /// downloaded again, but the decision is taken again every time.
+    pub async fn index(&self, store: &crate::store::Store) -> Result<Fetched> {
+        use crate::signing::{self, Refusal, Verdict};
+        if !signing::SIGNED_CATALOGS {
+            return self.read_plain(Signing::Unchecked).await;
+        }
+        let identity = self.identity();
+        let bytes = match self.fetch(signing::SIGNED_FILE, signing::MAX_SIGNED, &self.signed_body).await? {
+            Got::Bytes(bytes) => bytes,
+            Got::TooLarge => return Err(self.blocked(Refusal::Signature, None)),
+            Got::Missing => match signing::must_sign(store, &identity)? {
+                Some(refusal) => return Err(self.blocked(refusal, None)),
+                None => {
+                    *self.offer.lock().unwrap() = None;
+                    return self.read_plain(Signing::Unsigned).await;
+                }
+            },
         };
-        let (bytes, etag) = match (&self.source, self.source.base_url()) {
-            (Source::Local(dir), _) => {
-                let bytes = std::fs::read(dir.join("index.json")).map_err(|_| {
-                    Error::NotFound(format!("index.json in {}", dir.display()))
-                })?;
-                let etag = sha256_hex(&bytes);
-                (bytes, Some(etag))
+        let signed = signing::parse(&bytes).map_err(|r| self.blocked(r, None))?;
+        signing::verify_own(&signed).map_err(|r| self.blocked(r, None))?;
+        // Only now, and only these bytes, are read as the index.
+        let (index_sha256, index) = self.parse_index(signed.index().as_bytes())?;
+        let state = match signing::judge(store, &identity, &signed, &index.generated_at)? {
+            Verdict::Accepted { key } => {
+                *self.offer.lock().unwrap() = None;
+                Signing::Signed { key }
             }
-            (_, None) => return Err(Error::invalid("Repository non valido")),
+            Verdict::Pending { offer } => {
+                let key = offer.key.clone();
+                *self.offer.lock().unwrap() = Some(offer);
+                Signing::Pending { key }
+            }
+            Verdict::Blocked { refusal: Refusal::Older, .. } => {
+                // A stale copy right after a publication: the index accepted in this run stays.
+                let last = self.last.lock().unwrap().clone();
+                return match last {
+                    Some(last) if matches!(last.signing, Signing::Signed { .. }) => Ok(Fetched { index: last.index, changed: false, signing: last.signing }),
+                    _ => Err(self.blocked(Refusal::Older, None)),
+                };
+            }
+            Verdict::Blocked { refusal, offer } => return Err(self.blocked(refusal, offer)),
+        };
+        Ok(self.remember(index_sha256, index, state))
+    }
+
+    /// A blocked read: the offer (if any) is kept for the Settings, and the next read starts fresh.
+    fn blocked(&self, refusal: crate::signing::Refusal, offer: Option<crate::signing::Offer>) -> Error {
+        *self.offer.lock().unwrap() = offer;
+        *self.last.lock().unwrap() = None;
+        refusal.into()
+    }
+
+    /// `index.json`, as before signed catalogs.
+    async fn read_plain(&self, signing: Signing) -> Result<Fetched> {
+        let bytes = match self.fetch("index.json", MAX_INDEX, &self.plain_body).await? {
+            Got::Bytes(bytes) => bytes,
+            Got::TooLarge => return Err(Error::Network("risposta troppo grande".into())),
+            Got::Missing => {
+                return Err(match &self.source {
+                    Source::Local(dir) => Error::NotFound(format!("index.json in {}", dir.display())),
+                    _ => Error::NotFound("index.json nel repository (controlla nome e ramo)".into()),
+                })
+            }
+        };
+        let (index_sha256, index) = self.parse_index(&bytes)?;
+        Ok(self.remember(index_sha256, index, signing))
+    }
+
+    fn parse_index(&self, bytes: &[u8]) -> Result<(String, Arc<Index>)> {
+        let sha = sha256_hex(bytes);
+        if let Some((known, index)) = self.parsed.lock().unwrap().as_ref() {
+            if *known == sha {
+                return Ok((sha, index.clone()));
+            }
+        }
+        let index = Arc::new(Index::parse(bytes)?);
+        *self.parsed.lock().unwrap() = Some((sha.clone(), index.clone()));
+        Ok((sha, index))
+    }
+
+    fn remember(&self, index_sha256: String, index: Arc<Index>, signing: Signing) -> Fetched {
+        let mut last = self.last.lock().unwrap();
+        let changed = last.as_ref().is_none_or(|l| l.index_sha256 != index_sha256 || l.signing != signing);
+        *last = Some(Last { index_sha256, signing: signing.clone(), index: index.clone() });
+        Fetched { index, changed, signing }
+    }
+
+    /// A file at the root of the catalog, with the ETag of the last time: unchanged, the bytes
+    /// already read.
+    async fn fetch(&self, name: &str, max: usize, slot: &Mutex<Option<Body>>) -> Result<Got> {
+        let keep = |etag: Option<String>, bytes: Vec<u8>| {
+            let bytes = Arc::new(bytes);
+            *slot.lock().unwrap() = Some(Body { etag, bytes: bytes.clone() });
+            Got::Bytes(bytes)
+        };
+        match (&self.source, self.source.base_url()) {
+            (Source::Local(dir), _) => {
+                let path = dir.join(name);
+                match std::fs::metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Got::Missing),
+                    Err(_) => Err(Error::NotFound(format!("{name} in {}", dir.display()))),
+                    Ok(meta) if meta.len() > max as u64 => Ok(Got::TooLarge),
+                    Ok(_) => {
+                        let bytes = std::fs::read(&path).map_err(|_| Error::NotFound(format!("{name} in {}", dir.display())))?;
+                        if bytes.len() > max {
+                            return Ok(Got::TooLarge);
+                        }
+                        Ok(keep(None, bytes))
+                    }
+                }
+            }
+            (_, None) => Err(Error::invalid("Repository non valido")),
             (_, Some(base)) => {
-                let url = base.join("index.json").map_err(|_| Error::invalid("URL non valido"))?;
+                let url = base.join(name).map_err(|_| Error::invalid("URL non valido"))?;
+                let prev_etag = slot.lock().unwrap().as_ref().and_then(|b| b.etag.clone());
                 let mut req = self.client.get(url);
                 if let Some(tag) = &prev_etag {
                     req = req.header(reqwest::header::IF_NONE_MATCH, tag);
                 }
                 let resp = req.send().await?;
                 if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-                    if let Some(index) = prev_index {
-                        return Ok(Fetched { index, changed: false });
+                    if let Some(body) = slot.lock().unwrap().as_ref() {
+                        return Ok(Got::Bytes(body.bytes.clone()));
                     }
                 }
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    return Err(Error::NotFound("index.json nel repository (controlla nome e ramo)".into()));
+                    *slot.lock().unwrap() = None;
+                    return Ok(Got::Missing);
                 }
                 if !resp.status().is_success() {
                     return Err(Error::Network(format!("il repository ha risposto {}", resp.status().as_u16())));
                 }
                 let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
-                (read_capped(resp, MAX_INDEX).await?, etag)
-            }
-        };
-        if let (Some(a), Some(b), Some(index)) = (&etag, &prev_etag, &prev_index) {
-            if a == b {
-                return Ok(Fetched { index: index.clone(), changed: false });
+                match read_limited(resp, max).await? {
+                    Some(bytes) => Ok(keep(etag, bytes)),
+                    None => Ok(Got::TooLarge),
+                }
             }
         }
-        let index = Arc::new(Index::parse(&bytes)?);
-        *self.cache.lock().unwrap() = Some(Cached { etag, index: index.clone() });
-        Ok(Fetched { index, changed: true })
+    }
+
+    /// The key the last read offered for the user's trust, if any.
+    pub fn offered_key(&self) -> Option<String> {
+        self.offer.lock().unwrap().as_ref().map(|o| o.key.clone())
+    }
+
+    /// Pins the key the last read offered (`signing::trust`), if it is the one the user saw.
+    pub fn trust_offered(&self, store: &crate::store::Store, key: &str) -> Result<()> {
+        // The default catalog never, whatever was offered: before looking at the offer.
+        crate::signing::refuse_default(&self.identity())?;
+        let offer = self.offer.lock().unwrap().clone();
+        match offer {
+            Some(offer) if offer.key == key => {
+                crate::signing::trust(store, &self.identity(), &offer)?;
+                *self.offer.lock().unwrap() = None;
+                *self.last.lock().unwrap() = None;
+                Ok(())
+            }
+            _ => Err(Error::Permission("Il catalogo è cambiato: riapri le Impostazioni".into())),
+        }
     }
 
     /// Un file della skill, così com'è nel catalogo.
@@ -447,10 +647,20 @@ impl Registry {
         }
     }
 
-    pub async fn readme(&self, id: &str) -> Result<String> {
+    /// The README of a skill. Where signed catalogs are checked, only if it is in the entry's
+    /// list with the same sha256: `None` when it is listed and differs; empty when not listed.
+    pub async fn readme(&self, entry: &IndexEntry) -> Result<Option<String>> {
+        let id = &entry.manifest.id;
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        if crate::signing::SIGNED_CATALOGS {
+            let Some(listed) = entry.files.iter().find(|f| f.path == "README.md") else { return Ok(Some(String::new())) };
+            let bytes = self.file(id, "README.md", MAX_README).await?;
+            return Ok(listed.matches(&bytes).then(|| text(&bytes)));
+        }
+        // On Windows, as before: a missing README is an empty description.
         match self.file(id, "README.md", MAX_README).await {
-            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-            Err(Error::NotFound(_)) => Ok(String::new()),
+            Ok(bytes) => Ok(Some(text(&bytes))),
+            Err(Error::NotFound(_)) => Ok(Some(String::new())),
             Err(e) => Err(e),
         }
     }
@@ -466,6 +676,10 @@ impl Registry {
             _ => return Ok(None),
         };
         let bytes = self.file(&entry.manifest.id, icon, MAX_ICON).await?;
+        // Not the icon of the verified index: the initial letter, as for a missing icon.
+        if crate::signing::SIGNED_CATALOGS && !entry.files.iter().any(|f| f.path == *icon && f.matches(&bytes)) {
+            return Ok(None);
+        }
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok(Some(format!("data:{mime};base64,{b64}")))
     }
@@ -476,15 +690,20 @@ impl Registry {
     }
 }
 
-pub(crate) async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    read_limited(resp, max).await?.ok_or_else(|| Error::Network("risposta troppo grande".into()))
+}
+
+/// The body, or `None` past `max` bytes (stopped there, the rest is not read).
+async fn read_limited(mut resp: reqwest::Response, max: usize) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         if out.len() + chunk.len() > max {
-            return Err(Error::Network("risposta troppo grande".into()));
+            return Ok(None);
         }
         out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]

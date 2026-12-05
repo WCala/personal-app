@@ -82,7 +82,8 @@ published here, and says so on the Home. It never downloads or installs anything
 - For each skill: who created it and which repository it comes from.
 - A card for each skill with the description taken from its README (up to the line `<!-- personal:end -->`, if there is one) and the button to download it.
 - Installation that checks the hash of every file and asks for the permissions.
-- Skill updates: on Linux and Android a newer version installs by itself when it comes from the same repository and asks for nothing more (never while the skill is open; it can be turned off in Settings); any other update shows a dot on the skill's icon and «Aggiorna» in the skill. A version that asks for a newer app is not installed, and its card says which app it needs; a version that wipes the skill's data is never automatic: the app asks first.
+- Signed catalogs, on Linux and Android: whoever maintains a catalog signs its list of skills with a key of their own, and the app installs and updates only what that key signed. The key of the default catalog is built into the app; for any other catalog the app remembers the first key it sees, and asks you to confirm it when skills from that catalog are already installed. A catalog that is not signed still works, marked «non firmato», and its updates always ask. Before installing, the app checks that the skill is the one shown on its card.
+- Skill updates: on Linux and Android a newer version installs by itself when it comes from the same repository, signed, and asks for nothing more (never while the skill is open; it can be turned off in Settings); any other update shows a dot on the skill's icon and «Aggiorna» in the skill. A version that asks for a newer app is not installed, and its card says which app it needs; a version that wipes the skill's data is never automatic: the app asks first.
 - A check of the installed skills' files, on Linux and Android: from Settings the app checks the files on the device against the list made at installation, says which are changed, extra or missing, and reinstalls the skill. It finds files damaged or changed after installation; it does not protect against a program that can already write to the app's data.
 - A notice of the app's own updates, on Linux and Android: at start, at most once a day, the app asks GitHub for the list of its versions and, if there is a newer one, says so on the Home. GitHub receives the device's IP address and the app's version; it can be turned off in Settings. «Scarica» opens the browser: the app downloads and installs nothing by itself.
 - Skills run in an isolated frame, with private storage and network limited to the declared hosts.
@@ -99,13 +100,14 @@ What the app protects, and what it does not yet:
 - **Downloaded files are not signed on Linux.** The `.sha256` tells you a file arrived whole,
   not who made it. On Android the system checks the signature of every update; the first
   installation, on any system, trusts the release page.
-- **A repository you add is trusted.** Whoever controls it decides which skills arrive and,
-  with automatic updates on, when a new version runs, always within the permissions you
-  approved. Add only repositories of people you trust; automatic updates can be turned off in
-  Settings.
-- **What you approve at installation is checked again by the app, but not compared with what
-  you saw.** If a repository changes a skill in the moment between the card and the
-  installation, the app installs the new version with its own permissions.
+- **A catalog you add is trusted with the first key it shows.** Whoever holds that key decides
+  which skills arrive and, with automatic updates on, when a new version runs, always within
+  the permissions you approved. If the repository is already in someone else's hands the
+  first time the app reads it, their key is the one remembered. A catalog that is not signed
+  is trusted as the repository is. Add only catalogs of people you trust; automatic updates
+  can be turned off in Settings.
+- **A stolen catalog key cannot be revoked from the app.** For the default catalog a new
+  version of the app is needed.
 - **A skill can show a field to pick a file.** The file you choose there goes to that skill,
   as it would to a website.
 - **A skill can make the device contact addresses it was not given, and use them to send out
@@ -234,7 +236,8 @@ crates/core/           Logic without Tauri, with its tests
   settings.rs          The settings declared by skills and the check of their values
   country.rs           The user's country: from the system language, or chosen
   catalog.rs           Merging several repositories into one catalog
-  registry.rs          The catalog: index.json from GitHub (with ETag) or from a folder
+  registry.rs          The catalog: index.signed.json (or index.json) from GitHub, with ETag, or from a folder
+  signing.rs           The catalog's signature: verification, the key of each catalog
   installer.rs         Download with sha256 check and replacement in one step
   store.rs             Document storage on SQLite, prepared for syncing
   backup.rs            The backup file of a skill's data, fully checked on the way in
@@ -275,7 +278,10 @@ Skills are downloaded code, so the app does not trust them:
    from the page's (on Linux and on less recent Android systems it does not), and this key
    is what keeps the skills out anyway.
 5. **Verified files.** Every downloaded file must match `index.json` in size and sha256;
-   otherwise the installation is cancelled and the previous version stays.
+   otherwise the installation is cancelled and the previous version stays. On Linux and
+   Android that list is read only after checking the catalog's signature
+   (`index.signed.json`, minisign): a list changed without the key blocks the catalog, and
+   the skills already installed still open.
 6. **Settings drawn by the app.** A skill declares its settings in the manifest; in Settings
    the app draws the entries, as text, without running any of the skill's code. Every value
    is checked by the backend against the approved manifest, and a skill cannot write
@@ -287,10 +293,13 @@ Skills are downloaded code, so the app does not trust them:
    The exported file is in plain text; the imported one is checked in full before anything
    is written, and goes only into that skill's data.
 
-Whoever controls a repository still controls which skills arrive and with which
-permissions, and, with automatic updates on, when a new version of an installed skill runs
-(always within the permissions you already approved): protect yours (protected `main` branch, no collaborators you do not trust) and
-add other people's repositories only if you trust who maintains them.
+Whoever holds a catalog's key still controls which skills arrive and with which permissions,
+and, with automatic updates on, when a new version of an installed skill runs (always within
+the permissions you already approved); for a catalog that is not signed, whoever controls
+the repository. Keep your key off the repository, protect the repository too (protected
+`main` branch, no collaborators you do not trust), and add other people's catalogs only if
+you trust who maintains them. How to sign a catalog: the README of
+[personal-skills](https://github.com/WCala/personal-skills).
 
 ## Third-party licenses
 

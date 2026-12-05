@@ -36,8 +36,13 @@ hex = { version = "0.4", default-features = false, features = ["alloc"] }
 # Already in the tree (from tauri, through cookie); the version follows the lockfile, at
 # least 0.3.55, where `checked_to_offset` returns None for every out-of-range value instead
 # of sometimes panicking: the calendar date of a backup (`backup::local_time`). No formatting
-# features: the string is built with format!.
-time = { version = "0.3.55", default-features = false }
+# features: the string is built with format!. `parsing` (no crate more in the tree): the
+# `generatedAt` of a signed catalog, read as RFC 3339 (`signing.rs`).
+time = { version = "0.3.55", default-features = false, features = ["parsing"] }
+# Verifies the minisign signature of a catalog's index (`signing.rs`). Approved on 05/12/2026:
+# no dependencies, MIT, by the author of minisign; no `unsafe` block in 0.3.0 (the
+# `forbid(unsafe_code)` is only in `src/base64.rs`), its own BLAKE2b and Ed25519. Pinned.
+minisign-verify = "=0.3.0"
 
 # La rete della sincronizzazione (fase 3) c'è solo su Linux: interfacce e socket.
 [target.'cfg(target_os = "linux")'.dependencies]

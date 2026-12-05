@@ -15,6 +15,7 @@
     "allow-catalog-list",
     "allow-catalog-detail",
     "allow-catalog-icon",
+    "allow-catalog-trust-key",
     "allow-installed-list",
     "allow-skill-install",
     "allow-skills-update",

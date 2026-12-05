@@ -68,12 +68,37 @@ export type CatalogSkill = Manifest & {
   needsApp?: string | null;
   /** Installing this version wipes the data this device holds for the skill: ask first. */
   resetsData?: boolean;
+  /** The skill comes from a catalog with a valid signature; absent on Windows. */
+  signed?: boolean;
+  /** The entry's fingerprint as the card shows it; pass it back as it is to `install`. */
+  fingerprint?: string;
 };
 
 /** The updates `skillsUpdate` left to the user (the others it installed by itself). */
 export type SkillUpdates = { id: string; version: string }[];
 
-export type SourceStatus = SourceRef & { ok: boolean; error?: string; name?: string | null; count: number };
+/** Why a catalog is blocked: nothing is installed or updated from it (`signing.rs`). */
+export type CatalogBlock = {
+  reason: "missing" | "signature" | "otherKey" | "older";
+  /** For `otherKey`: the key this device knows and the one the catalog is signed with (base64). */
+  known?: string;
+  offered?: string;
+  /** The Settings may offer «Fidati della chiave nuova». */
+  canTrust: boolean;
+};
+
+export type SourceStatus = SourceRef & {
+  ok: boolean; error?: string; name?: string | null; count: number;
+  // The next fields are absent where signed catalogs are not checked (Windows).
+  /** A key is pinned on this device for the catalog. */
+  pinned?: boolean;
+  /** The default catalog, in any form. */
+  isDefault?: boolean;
+  signing?: "signed" | "unsigned" | "pending" | "blocked";
+  /** For `pending`: the key to confirm. */
+  offered?: string;
+  blocked?: CatalogBlock;
+};
 
 export type Catalog = {
   skills: CatalogSkill[];
@@ -213,8 +238,10 @@ export interface Backend {
   /** Cambia solo i campi presenti; `null` toglie il valore (il paese torna quello del dispositivo). */
   setSettings(patch: Partial<StoredSettings>): Promise<void>;
   catalog(): Promise<Catalog>;
-  catalogDetail(id: string): Promise<{ readme: string; baseUrl: string | null }>;
+  catalogDetail(id: string): Promise<{ readme: string; readmeUnverified?: boolean; baseUrl: string | null }>;
   catalogIcon(id: string): Promise<string | null>;
+  /** Trusts the key the catalog `label` offered (a key to confirm, or another key the Settings may offer). */
+  catalogTrustKey(label: string, publicKey: string): Promise<void>;
   installed(): Promise<Installed[]>;
   install(
     id: string,
@@ -226,6 +253,8 @@ export interface Backend {
     reinstall?: boolean,
     /** The version the user confirmed, knowing it wipes the skill's data; the backend refuses another. */
     allowReset?: string,
+    /** The card's `fingerprint`: the backend installs only that entry, otherwise `catalogChanged`. */
+    fingerprint?: string,
   ): Promise<Installed>;
   /** The lists of elements of a skill's `marks` settings, by setting id, as the skill last gave them. */
   skillSettingOptions(id: string): Promise<Record<string, MarkOption[]>>;

@@ -7,7 +7,7 @@ use personal_core::backup::{self, Backup, MAX_BACKUP_BYTES};
 use personal_core::catalog;
 use personal_core::country::effective_country;
 use personal_core::manifest::{is_valid_id, Manifest};
-use personal_core::registry::{IndexEntry, Registry};
+use personal_core::registry::{IndexEntry, Registry, Signing};
 use personal_core::net::NetRequest;
 use personal_core::settings;
 use personal_core::update::{self, UpdatePlan};
@@ -149,14 +149,15 @@ async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>,
     for repo in repos {
         match repo {
             Repo::Ready(r) => {
-                let task = r.clone();
-                pending.push((Some(r), None, Some(tauri::async_runtime::spawn(async move { task.index().await }))));
+                let (task, store) = (r.clone(), state.store.clone());
+                pending.push((Some(r), None, Some(tauri::async_runtime::spawn(async move { task.index(&store).await }))));
             }
             Repo::Invalid { setting, error } => pending.push((None, Some((setting, error)), None)),
         }
     }
 
     let mut ready: Vec<Arc<Registry>> = Vec::new();
+    let mut signings = Vec::new();
     let mut indices = Vec::new();
     let mut sources = Vec::new();
     let mut maintainers = Vec::new();
@@ -169,10 +170,18 @@ async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>,
         let (registry, handle) = (registry.unwrap(), handle.unwrap());
         let fetched = handle.await.map_err(|e| Error::Network(e.to_string())).and_then(|r| r);
         let mut status = source_json(&registry);
+        if personal_core::signing::SIGNED_CATALOGS {
+            let identity = registry.identity();
+            status["pinned"] = json!(personal_core::signing::is_pinned(&state.store, &identity).unwrap_or(false));
+            // The default catalog, in any spelling: its notices name it so and never offer trust.
+            status["isDefault"] = json!(personal_core::signing::is_default(&identity));
+        }
         match fetched {
             Ok(f) => {
                 changed |= f.changed;
                 status["ok"] = json!(true);
+                signing_status(&mut status, &f.signing);
+                signings.push(f.signing);
                 status["name"] = json!(f.index.name);
                 status["count"] = json!(f.index.skills.len());
                 maintainers.push(f.index.maintainer.clone());
@@ -183,6 +192,10 @@ async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>,
                 status["ok"] = json!(false);
                 status["error"] = json!(e.to_string());
                 status["count"] = json!(0);
+                if let Error::CatalogBlocked { refusal, .. } = &e {
+                    status["signing"] = json!("blocked");
+                    status["blocked"] = blocked_json(refusal);
+                }
             }
         }
         sources.push(status);
@@ -196,9 +209,55 @@ async fn load_catalog(state: &AppState) -> Result<(Arc<CatalogView>, Vec<Value>,
 
     let mut slot = state.view.lock().unwrap();
     changed |= slot.as_ref().is_none_or(|v| v.labels != labels);
-    let view = Arc::new(CatalogView { repos: ready, merged, labels, maintainers, suggested });
+    let view = Arc::new(CatalogView { repos: ready, signing: signings, merged, labels, maintainers, suggested });
     *slot = Some(view.clone());
     Ok((view, sources, changed))
+}
+
+/// The signature state of a catalog that was read, for `catalog_list` (`sources[i]`). Nothing
+/// where signed catalogs are not checked (Windows): the interface shows no mark.
+fn signing_status(status: &mut Value, signing: &Signing) {
+    match signing {
+        Signing::Signed { .. } => status["signing"] = json!("signed"),
+        Signing::Unsigned => status["signing"] = json!("unsigned"),
+        Signing::Pending { key } => {
+            status["signing"] = json!("pending");
+            status["offered"] = json!(key);
+        }
+        Signing::Unchecked => {}
+    }
+}
+
+/// Why a catalog is blocked, as `catalog_list` sends it: `{ reason, known?, offered?, canTrust }`.
+fn blocked_json(refusal: &personal_core::signing::Refusal) -> Value {
+    let mut out = serde_json::to_value(refusal).unwrap_or_else(|_| json!({}));
+    if let Some(map) = out.as_object_mut() {
+        // Already in `sources[i].pinned`.
+        map.remove("pinned");
+        map.entry("canTrust").or_insert(json!(false));
+    }
+    out
+}
+
+/// The fingerprint of a catalog entry as the card shows it (`signing::entry_fingerprint`).
+fn fingerprint(view: &CatalogView, skill: &personal_core::catalog::CatalogEntry) -> String {
+    let registry = &view.repos[skill.source];
+    personal_core::signing::entry_fingerprint(&registry.identity(), view.signing[skill.source].key(), &skill.entry.text_sha256)
+}
+
+/// Known problem 1: install only the entry the card showed. `given` is the card's fingerprint;
+/// required except for «Reinstalla», which checks the files against the installed list.
+fn check_fingerprint(view: &CatalogView, skill: &personal_core::catalog::CatalogEntry, given: Option<&str>, reinstall: bool) -> Result<()> {
+    if !personal_core::signing::SIGNED_CATALOGS {
+        return Ok(());
+    }
+    match given {
+        Some(given) if given == fingerprint(view, skill) => Ok(()),
+        None if reinstall => Ok(()),
+        _ => Err(Error::CatalogChanged(
+            "Il catalogo è cambiato mentre guardavi questa scheda: controlla di nuovo che cosa chiede la skill, poi tocca «Scarica».".into(),
+        )),
+    }
 }
 
 /// The catalog already read, or read now (`fresh`, or nothing read yet).
@@ -238,7 +297,11 @@ pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<V
             v["source"] = source_json(registry);
             v["creator"] = json!(creator(&s.entry, view.maintainers[s.source].as_deref(), registry));
             v["originChanged"] = json!(s.origin_changed);
-            v["updatePlan"] = json!(update_plan(&state, s, registry));
+            v["updatePlan"] = json!(update_plan(&state, s, registry, &view.signing[s.source]));
+            if personal_core::signing::SIGNED_CATALOGS {
+                v["signed"] = json!(matches!(view.signing[s.source], Signing::Signed { .. }));
+            }
+            v["fingerprint"] = json!(fingerprint(&view, s));
             // The app version this skill asks for, when this app is older (`minAppVersion`):
             // then it is neither installed nor updated here, and the card says so.
             v["needsApp"] = json!(update::needs_newer_app(&s.entry.manifest, env!("CARGO_PKG_VERSION")));
@@ -259,9 +322,12 @@ pub async fn catalog_list(state: State<'_, AppState>, token: String) -> Result<V
 pub async fn catalog_detail(state: State<'_, AppState>, token: String, id: String) -> Result<Value> {
     state.session.check(&token)?;
     let (view, pos) = find_in_catalog(&state, &id, false).await?;
-    let registry = &view.repos[view.merged.skills[pos].source];
-    let readme = registry.readme(&id).await?;
-    Ok(json!({ "readme": readme, "baseUrl": registry.base_url(&id) }))
+    let skill = &view.merged.skills[pos];
+    let registry = &view.repos[skill.source];
+    // Not the README of the verified index: not shown, and the card says so.
+    let readme = registry.readme(&skill.entry).await?;
+    let unverified = readme.is_none();
+    Ok(json!({ "readme": readme.unwrap_or_default(), "readmeUnverified": unverified, "baseUrl": registry.base_url(&id) }))
 }
 
 #[tauri::command]
@@ -271,6 +337,30 @@ pub async fn catalog_icon(state: State<'_, AppState>, token: String, id: String)
     let skill = &view.merged.skills[pos];
     // Un'icona mancante o rotta non deve bloccare il catalogo.
     Ok(view.repos[skill.source].icon_data_uri(&skill.entry).await.unwrap_or(None))
+}
+
+/// Trusts the new key of a catalog, by the user's choice in the Settings: only the key the last
+/// read of that catalog offered (a key to confirm, or another key the Settings may offer), never
+/// for the default catalog (`Registry::trust_offered`, `signing::trust`).
+#[tauri::command]
+pub fn catalog_trust_key(state: State<'_, AppState>, token: String, label: String, public_key: String) -> Result<()> {
+    state.session.check(&token)?;
+    trust_key(&state, &label, &public_key)
+}
+
+fn trust_key(state: &AppState, label: &str, public_key: &str) -> Result<()> {
+    if !personal_core::signing::SIGNED_CATALOGS {
+        return Err(Error::invalid("Su questo sistema i cataloghi firmati non si controllano ancora"));
+    }
+    let registry = state
+        .repos()?
+        .into_iter()
+        .find_map(|r| match r {
+            Repo::Ready(r) if r.source().label() == label => Some(r),
+            _ => None,
+        })
+        .ok_or_else(|| Error::NotFound(format!("il catalogo «{label}» non è più tra quelli scelti")))?;
+    registry.trust_offered(&state.store, public_key)
 }
 
 fn installed_record(state: &AppState, mut data: Value) -> Value {
@@ -307,11 +397,13 @@ pub async fn skill_install(
     without_asking: bool,
     reinstall: Option<bool>,
     allow_reset: Option<String>,
+    fingerprint: Option<String>,
 ) -> Result<Value> {
     state.session.check(&token)?;
     // Sempre dal catalogo aggiornato: si installa la versione che l'utente sta vedendo.
     let (view, pos) = find_in_catalog(&state, &id, true).await?;
     let skill = &view.merged.skills[pos];
+    check_fingerprint(&view, skill, fingerprint.as_deref(), reinstall.unwrap_or(false))?;
     let registry = view.repos[skill.source].clone();
     let entry = skill.entry.clone();
     if !entry.manifest.supports(platform()) {
@@ -322,7 +414,7 @@ pub async fn skill_install(
     }
     // The card skipped the permission question because it judged this update automatic:
     // only if the version installed now, read again, is still one the backend judges so.
-    if without_asking && update_plan(&state, skill, &registry) != UpdatePlan::Auto {
+    if without_asking && update_plan(&state, skill, &registry, &view.signing[skill.source]) != UpdatePlan::Auto {
         return Err(Error::Permission("La versione nel catalogo è cambiata: riapri la scheda per vedere che cosa chiede".into()));
     }
     // I dati di una skill sono legati al suo id: se arriva da un altro repository
@@ -551,8 +643,9 @@ pub async fn skill_verify(state: State<'_, AppState>, token: String) -> Result<V
 const OPEN_SKILL_ONLY: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 /// What to do with the catalog's version of an installed skill (`update.rs`): by itself only
-/// from the same repository it was installed from, with nothing more it may do.
-fn update_plan(state: &AppState, skill: &personal_core::catalog::CatalogEntry, registry: &Registry) -> UpdatePlan {
+/// from the same repository it was installed from, with nothing more it may do, and, where
+/// signed catalogs are checked, only from a catalog with a valid signature (defense 12).
+fn update_plan(state: &AppState, skill: &personal_core::catalog::CatalogEntry, registry: &Registry, signing: &Signing) -> UpdatePlan {
     let id = &skill.entry.manifest.id;
     let Ok(Some(doc)) = state.store.get(NS_LOCAL, "installed", id) else { return UpdatePlan::None };
     let Ok(installed) = state.installer.manifest(id) else { return UpdatePlan::None };
@@ -560,6 +653,8 @@ fn update_plan(state: &AppState, skill: &personal_core::catalog::CatalogEntry, r
     match personal_core::update::plan(&installed, origin, &skill.entry.manifest, &registry.source().label()) {
         // Never by itself to a skill bound to another repository.
         UpdatePlan::Auto if skill.origin_changed.is_some() => UpdatePlan::Ask,
+        // Unsigned, or a key still to confirm: the user decides every time.
+        UpdatePlan::Auto if personal_core::signing::SIGNED_CATALOGS && !matches!(signing, Signing::Signed { .. }) => UpdatePlan::Ask,
         plan => plan,
     }
 }
@@ -578,7 +673,7 @@ pub async fn skills_update(app: AppHandle, state: State<'_, AppState>, token: St
     let mut available = Vec::new();
     for skill in &view.merged.skills {
         let m = &skill.entry.manifest;
-        let plan = update_plan(&state, skill, &view.repos[skill.source]);
+        let plan = update_plan(&state, skill, &view.repos[skill.source], &view.signing[skill.source]);
         // A version for a newer app is neither tried nor offered: the catalog card says why.
         if plan == UpdatePlan::None || !m.supports(platform()) || update::needs_newer_app(m, env!("CARGO_PKG_VERSION")).is_some() {
             continue;
@@ -1673,6 +1768,7 @@ mod tests {
         let entry = IndexEntry {
             manifest: serde_json::from_value(json!({ "id": "prova", "name": "Prova", "version": version })).unwrap(),
             files: vec![FileEntry { path: "index.html".into(), sha256: sha256_hex(page.as_bytes()), size: page.len() as u64 }],
+            text_sha256: String::new(),
         };
         let registry = Registry::new(Source::parse(repo.to_str().unwrap()).unwrap()).unwrap();
         tauri::async_runtime::block_on(state.installer.prepare(&registry, &entry, |_, _| {})).unwrap()
@@ -2171,5 +2267,96 @@ mod tests {
         let m = manifest(&[], &["www.personal-prova.invalid"]);
         let errore = allowed_url(&m, "https://www.personal-prova.invalid/").unwrap_err();
         assert!(errore.to_string().contains("non ha chiesto l'accesso alla rete"), "{errore}");
+    }
+
+    /// A catalog view with the one skill `prova` at `version`, read as `signing`, from a catalog
+    /// folder that does not need to exist.
+    /// A catalog of one skill: `text` stands for the sha256 of its entry's text.
+    fn view_with(label: &str, version: &str, text: char, signing: Signing) -> CatalogView {
+        let registry = Arc::new(Registry::new(personal_core::registry::Source::parse(label).unwrap()).unwrap());
+        let entry = IndexEntry {
+            manifest: serde_json::from_value(json!({ "id": "prova", "name": "Prova", "version": version })).unwrap(),
+            files: Vec::new(),
+            text_sha256: text.to_string().repeat(64),
+        };
+        let skill = personal_core::catalog::CatalogEntry { source: 0, entry, origin_changed: None };
+        CatalogView {
+            repos: vec![registry],
+            signing: vec![signing],
+            merged: personal_core::catalog::Merged { skills: vec![skill], notes: Vec::new() },
+            labels: vec![label.into()],
+            maintainers: vec![None],
+            suggested: std::collections::HashMap::new(),
+        }
+    }
+
+    // Updates come by themselves only from a catalog with a valid signature.
+    #[test]
+    fn update_plan_needs_signature() {
+        let (state, dir) = state_in("piano-firma");
+        let label = dir.join("catalogo").to_str().unwrap().to_string();
+        install_at(&state, &dir, "1.0.0");
+        state.store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova", "version": "1.0.0", "source": { "label": label } })).unwrap();
+        let plan = |signing: Signing| {
+            let view = view_with(&label, "1.1.0", 'e', signing);
+            update_plan(&state, &view.merged.skills[0], &view.repos[0], &view.signing[0])
+        };
+        assert_eq!(plan(Signing::Signed { key: "K".into() }), UpdatePlan::Auto);
+        assert_eq!(plan(Signing::Unsigned), UpdatePlan::Ask);
+        assert_eq!(plan(Signing::Pending { key: "K".into() }), UpdatePlan::Ask);
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Known problem 1: only the entry the card showed is installed.
+    #[test]
+    fn install_needs_same_fingerprint() {
+        let view = view_with("/catalogo", "1.0.0", 'e', Signing::Signed { key: "K".into() });
+        let skill = &view.merged.skills[0];
+        let shown = fingerprint(&view, skill);
+        assert!(check_fingerprint(&view, skill, Some(&shown), false).is_ok());
+        // Another entry text, another key, or the same text from an unsigned read: changed.
+        for other in [
+            view_with("/catalogo", "1.0.0", 'f', Signing::Signed { key: "K".into() }),
+            view_with("/catalogo", "1.0.0", 'e', Signing::Signed { key: "L".into() }),
+            view_with("/catalogo", "1.0.0", 'e', Signing::Unsigned),
+            view_with("/altro", "1.0.0", 'e', Signing::Signed { key: "K".into() }),
+        ] {
+            let error = check_fingerprint(&other, &other.merged.skills[0], Some(&shown), false).unwrap_err();
+            assert!(matches!(error, Error::CatalogChanged(_)));
+            assert_eq!(serde_json::to_value(&error).unwrap()["code"], "catalog_changed");
+        }
+        // Without a fingerprint: only «Reinstalla».
+        assert!(check_fingerprint(&view, skill, None, false).is_err());
+        assert!(check_fingerprint(&view, skill, None, true).is_ok());
+        assert!(check_fingerprint(&view, skill, Some("x"), true).is_err());
+    }
+
+    // The Settings trust only the key the last read offered, never for the default catalog.
+    #[test]
+    fn trust_key_refusals() {
+        let (state, dir) = state_in("fidati");
+        // The default catalog (in the list when nothing was chosen) never, whatever is offered:
+        // refused before looking at the offer.
+        for key in [personal_core::signing::DEFAULT_CATALOG_KEY, "x"] {
+            let refused = trust_key(&state, crate::state::DEFAULT_REGISTRY, key).unwrap_err().to_string();
+            assert!(refused.contains("catalogo predefinito non si cambia"), "{key}: {refused}");
+        }
+        // A catalog that is not among the chosen ones.
+        assert!(matches!(trust_key(&state, "altro/skills", "x"), Err(Error::NotFound(_))));
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The blocked state as the Settings read it: the reason, the keys, and whether to offer trust.
+    #[test]
+    fn blocked_shape() {
+        use personal_core::signing::Refusal;
+        assert_eq!(blocked_json(&Refusal::Missing { pinned: true }), json!({ "reason": "missing", "canTrust": false }));
+        assert_eq!(blocked_json(&Refusal::Older), json!({ "reason": "older", "canTrust": false }));
+        assert_eq!(
+            blocked_json(&Refusal::OtherKey { known: "A".into(), offered: "B".into(), can_trust: true }),
+            json!({ "reason": "otherKey", "known": "A", "offered": "B", "canTrust": true })
+        );
     }
 }

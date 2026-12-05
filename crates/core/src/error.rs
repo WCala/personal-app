@@ -21,6 +21,14 @@ pub enum Error {
     /// the one of `inner`, unchanged: the code is only added.
     #[error("{inner}")]
     Coded { code: NetCode, retry_after_ms: Option<u64>, inner: Box<Error> },
+    /// A catalog whose signature is missing or wrong (`signing.rs`): nothing is installed or
+    /// updated from it. The interface reads `refusal` from the catalog's status.
+    #[error("{message}")]
+    CatalogBlocked { refusal: crate::signing::Refusal, message: String },
+    /// The catalog entry is no longer the one the card showed (`skill_install`): the interface
+    /// reloads the card. Sent as `{ message, code: "catalog_changed" }`.
+    #[error("{0}")]
+    CatalogChanged(String),
 }
 
 /// The codes of the refusals of `net.*`, as a skill reads them (`error.code`).
@@ -96,6 +104,12 @@ impl Serialize for Error {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         match self {
+            Error::CatalogChanged(_) => {
+                let mut map = s.serialize_map(None)?;
+                map.serialize_entry("message", &self.to_string())?;
+                map.serialize_entry("code", "catalog_changed")?;
+                map.end()
+            }
             Error::Coded { code, retry_after_ms, .. } => {
                 let mut map = s.serialize_map(None)?;
                 map.serialize_entry("message", &self.to_string())?;

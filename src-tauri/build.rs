@@ -8,6 +8,7 @@ const COMMANDS: &[&str] = &[
     "catalog_list",
     "catalog_detail",
     "catalog_icon",
+    "catalog_trust_key",
     "installed_list",
     "skill_install",
     "skills_update",

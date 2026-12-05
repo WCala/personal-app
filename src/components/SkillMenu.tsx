@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { BackendError } from "../lib/backend-error";
+import { blockNotice, changedNotice, README_UNVERIFIED, sourceSuffix, tileFrom, UNSIGNED_SKILL } from "../lib/catalog-signing";
 import { renderReadme } from "../lib/markdown";
 import { useBack } from "../lib/useBack";
 import { describeChanges, describePermissions, describePlatforms, formatSize } from "../lib/permissions";
@@ -21,6 +23,7 @@ type Props = {
     allowOriginChange?: boolean,
     withoutAsking?: boolean,
     allowReset?: string,
+    fingerprint?: string,
   ) => Promise<void>;
   onOpenSkill: (id: string) => void;
   onOpenSettings: () => void;
@@ -160,8 +163,12 @@ export default function SkillMenu(props: Props) {
           current={installed.find((i) => i.id === selected.id)}
           backend={backend}
           onInstall={async (...args) => {
-            await props.onInstall(...args);
-            void load(true, true);
+            // Also after a refusal, the card shows the catalog as it is now (`catalogChanged`).
+            try {
+              await props.onInstall(...args);
+            } finally {
+              void load(true, true);
+            }
           }}
           onOpenSkill={props.onOpenSkill}
         />
@@ -229,7 +236,7 @@ export default function SkillMenu(props: Props) {
                       <SkillIcon src={icons[s.id]} name={s.name} filled={!!mine} />
                       <strong>{s.name}</strong>
                       <span className="tile-text">{s.description}</span>
-                      <span className="tile-from">{s.creator ? `di ${s.creator}` : s.source.label}</span>
+                      <span className="tile-from">{tileFrom(s)}</span>
                       {s.originChanged ? (
                         <span className="tag">Da un altro repository</span>
                       ) : mine ? (
@@ -254,13 +261,26 @@ export default function SkillMenu(props: Props) {
             <div className="menu-source">
               <p>
                 {catalog.sources.length === 1 ? "Dal repository " : "Dai repository "}
-                {catalog.sources.filter((x) => x.ok).map((x) => x.label).join(", ") || "(nessuno raggiungibile)"}
+                {catalog.sources.filter((x) => x.ok).map((x) => x.label + sourceSuffix(x)).join(", ") || "(nessuno raggiungibile)"}
               </p>
-              {catalog.sources.filter((x) => !x.ok).map((x) => (
-                <p key={x.label} className="notice is-error">
-                  {x.label} non si carica. {x.error}
-                </p>
-              ))}
+              {catalog.sources.filter((x) => !x.ok).map((x) => {
+                const b = blockNotice(x);
+                return b ? (
+                  <p key={x.label} className="notice is-error">
+                    {b.text}
+                    {b.openSettings && (
+                      <>
+                        {" "}
+                        <button type="button" className="btn btn-quiet" onClick={props.onOpenSettings}>Apri le Impostazioni</button>
+                      </>
+                    )}
+                  </p>
+                ) : (
+                  <p key={x.label} className="notice is-error">
+                    {x.label} non si carica. {x.error}
+                  </p>
+                );
+              })}
               {catalog.notes.length > 0 && (
                 <details>
                   <summary>
@@ -318,6 +338,11 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
   const [readme, setReadme] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState("");
+  // The catalog changed under this card: the install was refused (`catalogChanged`).
+  const [changed, setChanged] = useState(false);
+  // The catalog signs this skill's description and it does not match: it is not shown.
+  const [unverified, setUnverified] = useState(false);
+  const action = useRef<HTMLButtonElement>(null);
   // A README link the app did not open, and why (`open_external`).
   const [linkError, setLinkError] = useState("");
   const [asking, setAsking] = useState(false);
@@ -337,31 +362,46 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
 
   useEffect(() => {
     let alive = true;
+    // A new version is checked again: the notice of the one before does not stay.
+    setUnverified(false);
     backend
       .catalogDetail(skill.id)
-      .then((d) => alive && setReadme(d.readme ? renderReadme(d.readme, d.baseUrl) : ""))
+      .then((d) => {
+        if (!alive) return;
+        setUnverified(!!d.readmeUnverified);
+        setReadme(d.readme ? renderReadme(d.readme, d.baseUrl) : "");
+      })
       .catch(() => alive && setReadme(""));
     return () => {
       alive = false;
     };
   }, [backend, skill.id, skill.version]);
 
+  // The focus stays on the button the user touched.
+  useEffect(() => {
+    if (changed) action.current?.focus();
+  }, [changed]);
+
   // Una skill con lo stesso id ma di un altro repository non è un aggiornamento di quella installata.
   const ready = current?.present && current.version === skill.version && !skill.originChanged;
   const isUpdate = !!current?.present && current.version !== skill.version && !skill.originChanged;
+  // The label of the download button, when it is there: the notice of a changed catalog names it.
+  const downloadLabel = !progress && !ready && skill.supported && !skill.needsApp ? (isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica") : null;
   // What the new version may do that the installed one could not (a looser pace too).
   const changes = isUpdate && current ? describeChanges(current.manifest, skill) : [];
 
   const install = async (withoutAsking = false) => {
     setAsking(false);
     setError("");
+    setChanged(false);
     setProgress({ done: 0, total: 1 });
     try {
       // La conferma mostrata prima del download copre anche il cambio di repository.
       // It also covers the wipe of the skill's data, for the version it named (`resetsData`).
-      await onInstall(skill.id, (done, total) => setProgress({ done, total }), !!skill.originChanged, withoutAsking, skill.resetsData ? skill.version : undefined);
+      await onInstall(skill.id, (done, total) => setProgress({ done, total }), !!skill.originChanged, withoutAsking, skill.resetsData ? skill.version : undefined, skill.fingerprint);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if ((e as BackendError).catalogChanged) setChanged(true);
+      else setError(e instanceof Error ? e.message : String(e));
     } finally {
       setProgress(null);
     }
@@ -391,6 +431,7 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
             {skill.creator ? `Di ${skill.creator}. ` : ""}Versione {skill.version}, {formatSize(skill.size)}
             {skill.kind === "connector" && ", connettore"}
           </p>
+          {skill.signed === false && <p className="notice">{UNSIGNED_SKILL}</p>}
         </div>
         <div className="detail-action">
           {progress ? (
@@ -409,13 +450,14 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
             <p className="notice">Serve Personal {skill.needsApp}: aggiorna l'app</p>
           ) : (
             <button
+              ref={action}
               type="button"
               className="btn btn-primary"
               // An update that may do nothing more than the installed version asks nothing.
               // The backend checks it again on the version it installs (`withoutAsking`).
               onClick={() => ((asks.length && skill.updatePlan !== "auto") || skill.originChanged || skill.resetsData ? ask() : install(asks.length > 0))}
             >
-              <Icon name="download" size={18} /> {isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica"}
+              <Icon name="download" size={18} /> {downloadLabel}
             </button>
           )}
           {progress && (
@@ -424,12 +466,15 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
         </div>
       </div>
 
+      {changed && downloadLabel && <p className="notice" role="status">{changedNotice(downloadLabel)}</p>}
       {error && <p className="notice is-error" role="alert">Download non riuscito. {error}</p>}
       {linkError && <p className="notice is-error" role="alert">{linkError}</p>}
 
       <div className="detail-cols">
         <article className="prose" onClick={onReadmeClick}>
-          {readme === null ? (
+          {unverified ? (
+            <p className="notice">{README_UNVERIFIED}</p>
+          ) : readme === null ? (
             <p className="hint">Carico la descrizione…</p>
           ) : readme ? (
             <div dangerouslySetInnerHTML={{ __html: readme }} />

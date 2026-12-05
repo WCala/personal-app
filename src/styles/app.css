@@ -850,6 +850,22 @@ input:disabled {
   color: #8c1d18;
 }
 
+/* A catalog's public key (base64, 56 characters): it wraps anywhere, in the text font. */
+.catalog-key {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+
+/* In the box of a catalog's key, each label sits right above its key, apart from the text. */
+.repos .notice .help {
+  margin: 12px 0 2px;
+}
+
+.repos .catalog-key + .btn {
+  margin-top: 12px;
+}
+
 /* A `marks` setting of a skill: its groups, and for each element a pair of toggle buttons,
    "yes" and "no" (`aria-pressed`). The sign says the state, the colour repeats it. */
 .marks-group {

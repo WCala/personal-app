@@ -16,6 +16,9 @@ pub mod public_ip;
 pub mod registry;
 pub mod safe_json;
 pub mod settings;
+pub mod signing;
+#[cfg(test)]
+mod signing_fixtures;
 pub mod store;
 pub mod sync;
 pub mod update;
