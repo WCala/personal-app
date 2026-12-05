@@ -8,7 +8,9 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:core": "cargo test -p personal-core -p personal"
+    "test:core": "cargo test -p personal-core -p personal",
+    "release:linux": "node scripts/release-build.mjs linux",
+    "release:android": "node scripts/release-build.mjs android"
   },
   "dependencies": {
     "@fontsource-variable/bricolage-grotesque": "^5.2.0",
