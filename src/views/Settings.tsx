@@ -39,7 +39,7 @@ class LicensesBoundary extends Component<{ onBack: () => void; children: React.R
     return (
       <LicensesShell onBack={this.props.onBack}>
         <p className="help" role="alert">
-          Non riesco ad aprire la pagina delle licenze. Torna alle Impostazioni e riprova.
+          Non riesco ad aprire la pagina delle licenze. Chiudi l'app e riaprila, poi riprova.
         </p>
       </LicensesShell>
     );
