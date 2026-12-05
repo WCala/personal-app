@@ -504,16 +504,6 @@
        "via": "gradle"
       },
       {
-       "name": "personal",
-       "version": "0.1.5",
-       "kind": "crate"
-      },
-      {
-       "name": "personal-core",
-       "version": "0.1.5",
-       "kind": "crate"
-      },
-      {
        "name": "pin-project-lite",
        "version": "0.2.19",
        "kind": "crate"
