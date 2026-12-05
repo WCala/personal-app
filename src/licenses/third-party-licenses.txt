@@ -293,8 +293,8 @@ Apache License 2.0 (Apache-2.0): 263 components
 - org.jetbrains.kotlinx:kotlinx-serialization-core-jvm 1.7.3
 - org.jetbrains:annotations 23.0.0
 - org.jspecify:jspecify 1.0.0
-- personal 0.1.4
-- personal-core 0.1.4
+- personal 0.1.5
+- personal-core 0.1.5
 - pin-project-lite 0.2.19
 - proc-macro2 1.0.107
 - quote 1.0.47

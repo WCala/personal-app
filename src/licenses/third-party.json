@@ -505,12 +505,12 @@
       },
       {
        "name": "personal",
-       "version": "0.1.4",
+       "version": "0.1.5",
        "kind": "crate"
       },
       {
        "name": "personal-core",
-       "version": "0.1.4",
+       "version": "0.1.5",
        "kind": "crate"
       },
       {
@@ -2873,5 +2873,6 @@
   "androidx.activity:activity-ktx:1.10.1",
   "com.google.android.material:material:1.12.0",
   "androidx.lifecycle:lifecycle-process:2.10.0"
- ]
+ ],
+ "marker": "personal-third-party-licenses:3f9c27d1b8e4"
 }
