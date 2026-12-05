@@ -118,6 +118,11 @@ pub fn redact(text: &str) -> String {
     replace_user(text, "***").unwrap_or_else(|| text.to_string())
 }
 
+/// A GitHub owner or repository name as GitHub writes it.
+fn github_name(p: &str) -> bool {
+    !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
 impl Source {
     /// Accetta `proprietario/repo`, `proprietario/repo@ramo`, un URL https che punta
     /// alla radice del catalogo, oppure il percorso assoluto di una cartella.
@@ -140,17 +145,24 @@ impl Source {
             }
             url.set_query(None);
             url.set_fragment(None);
+            // GitHub decodes the path, the catalog's identity does not: an owner or repository
+            // written otherwise than plainly would escape the default catalog's key.
+            if crate::signing::SIGNED_CATALOGS && crate::signing::is_raw_github(&url) {
+                let plain = url.path_segments().is_some_and(|parts| parts.filter(|p| !p.is_empty()).take(2).all(github_name));
+                if !plain {
+                    return Err(Error::invalid("Per un repository GitHub scrivi «proprietario/repo»"));
+                }
+            }
             return Ok(Source::Http(url));
         }
         let path_like = s.starts_with('/') || s.starts_with('~') || s.starts_with('.') || s.contains('\\')
             || s.as_bytes().get(1) == Some(&b':');
         if !path_like {
             let (repo, branch) = s.split_once('@').unwrap_or((s, "main"));
-            let ok = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
             if let Some((owner, name)) = repo.split_once('/') {
                 let branch_ok = !branch.is_empty() && !branch.contains("..")
                     && branch.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'));
-                if ok(owner) && ok(name) && branch_ok {
+                if github_name(owner) && github_name(name) && branch_ok {
                     return Ok(Source::GitHub { owner: owner.into(), repo: name.into(), branch: branch.into() });
                 }
             }
@@ -636,7 +648,8 @@ impl Registry {
         }
         let bytes = match self.file(id, "README.md", MAX_README).await {
             Ok(bytes) => bytes,
-            Err(Error::NotFound(_)) if listed.is_none() => return Ok(Some(String::new())),
+            // On Windows, as before: a missing README is an empty description.
+            Err(Error::NotFound(_)) if listed.is_none() || !crate::signing::SIGNED_CATALOGS => return Ok(Some(String::new())),
             Err(e) => return Err(e),
         };
         if crate::signing::SIGNED_CATALOGS && listed.is_some_and(|f| f.sha256 != sha256_hex(&bytes)) {

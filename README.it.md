@@ -83,7 +83,8 @@ versione più nuova, e lo dice in Home. Non scarica e non installa mai nulla da 
 - Per ogni skill: chi l'ha creata e da quale repository arriva.
 - Scheda di ogni skill con la descrizione presa dal suo README (fino alla riga `<!-- personal:end -->`, se c'è) e il bottone per scaricarla.
 - Installazione con controllo dell'impronta di ogni file e richiesta dei permessi.
-- Aggiornamenti delle skill: su Linux e Android una versione più alta si installa da sola quando arriva dallo stesso repository e non chiede nulla di più (mai mentre la skill è aperta; si spegne nelle Impostazioni); ogni altro aggiornamento mostra un pallino sull'icona della skill e «Aggiorna» nella skill. Una versione che chiede un'app più nuova non si installa, e la sua scheda dice quale app serve; una versione che azzera i dati della skill non è mai automatica: l'app chiede prima.
+- Cataloghi firmati, su Linux e Android: chi cura un catalogo firma il suo elenco di skill con una chiave sua, e l'app installa e aggiorna solo ciò che quella chiave ha firmato. La chiave del catalogo predefinito è scritta nell'app; per ogni altro catalogo l'app ricorda la prima chiave che vede. Un catalogo non firmato funziona lo stesso, segnato «non firmato», e i suoi aggiornamenti chiedono sempre. Prima di installare, l'app controlla che la skill sia quella mostrata nella sua scheda.
+- Aggiornamenti delle skill: su Linux e Android una versione più alta si installa da sola quando arriva dallo stesso repository, firmata, e non chiede nulla di più (mai mentre la skill è aperta; si spegne nelle Impostazioni); ogni altro aggiornamento mostra un pallino sull'icona della skill e «Aggiorna» nella skill. Una versione che chiede un'app più nuova non si installa, e la sua scheda dice quale app serve; una versione che azzera i dati della skill non è mai automatica: l'app chiede prima.
 - Controllo dei file delle skill installate, su Linux e Android: dalle Impostazioni l'app ricontrolla i file sul dispositivo contro l'elenco fatto all'installazione, dice quali sono cambiati, in più o mancanti, e reinstalla la skill. Trova file rovinati o cambiati dopo l'installazione; non protegge da un programma che può già scrivere nei dati dell'app.
 - Avviso degli aggiornamenti dell'app, su Linux e Android: all'avvio, al massimo una volta al giorno, l'app chiede a GitHub l'elenco delle sue versioni e, se ce n'è una più nuova, lo dice in Home. GitHub riceve l'indirizzo IP del dispositivo e la versione dell'app; si spegne nelle Impostazioni. «Scarica» apre il browser: l'app non scarica e non installa nulla da sé.
 - Skill eseguite in un riquadro isolato, con archivio privato e rete limitata agli host dichiarati.
@@ -100,13 +101,14 @@ Che cosa l'app protegge, e che cosa non ancora:
 - **Su Linux i file scaricati non sono firmati.** Il `.sha256` dice che un file è arrivato
   intero, non chi l'ha fatto. Su Android il sistema controlla la firma di ogni
   aggiornamento; la prima installazione, su ogni sistema, si fida della pagina della release.
-- **Un repository che aggiungi è fidato.** Chi lo controlla decide quali skill arrivano e,
-  con gli aggiornamenti automatici accesi, quando gira una versione nuova, sempre dentro i
-  permessi che hai approvato. Aggiungi solo repository di persone di cui ti fidi; gli
-  aggiornamenti automatici si spengono nelle Impostazioni.
-- **Ciò che approvi all'installazione l'app lo ricontrolla, ma non lo confronta con ciò che
-  hai visto.** Se un repository cambia una skill nell'attimo tra la scheda e
-  l'installazione, l'app installa la versione nuova con i suoi permessi.
+- **Un catalogo che aggiungi è fidato con la prima chiave che mostra.** Chi tiene quella
+  chiave decide quali skill arrivano e, con gli aggiornamenti automatici accesi, quando gira
+  una versione nuova, sempre dentro i permessi che hai approvato. Se la prima volta che l'app
+  lo legge il repository è già in mano ad altri, la chiave ricordata è la loro. Un catalogo
+  non firmato è fidato quanto il repository. Aggiungi solo cataloghi di persone di cui ti
+  fidi; gli aggiornamenti automatici si spengono nelle Impostazioni.
+- **Una chiave di un catalogo rubata non si revoca dall'app.** Per il catalogo predefinito
+  serve una versione nuova dell'app.
 - **Una skill può mostrare un campo per scegliere un file.** Il file che scegli lì va a
   quella skill, come andrebbe a un sito.
 - **Una skill può far contattare al dispositivo indirizzi che non le sono stati dati, e
@@ -236,7 +238,8 @@ crates/core/           Logica senza Tauri, con i suoi test
   settings.rs          Le impostazioni dichiarate dalle skill e il controllo dei loro valori
   country.rs           Il paese dell'utente: dalla lingua del sistema, o scelto
   catalog.rs           L'unione di più repository in un solo catalogo
-  registry.rs          Il catalogo: index.json da GitHub (con ETag) o da una cartella
+  registry.rs          Il catalogo: index.signed.json (o index.json) da GitHub, con ETag, o da una cartella
+  signing.rs           La firma del catalogo: verifica, la chiave di ogni catalogo
   installer.rs         Download con verifica sha256 e sostituzione in un colpo solo
   store.rs             Archivio a documenti su SQLite, pronto per la sincronizzazione
   backup.rs            Il file di backup dei dati di una skill, controllato per intero in ingresso
@@ -276,7 +279,10 @@ Le skill sono codice scaricato, quindi l'app non si fida:
    distingue le richieste di un riquadro da quelle della pagina (su Linux e sui sistemi
    Android meno recenti non lo fa), e questa chiave è ciò che tiene comunque fuori le skill.
 5. **File verificati.** Ogni file scaricato deve corrispondere per dimensione e sha256 a
-   `index.json`; altrimenti l'installazione si annulla e resta la versione precedente.
+   `index.json`; altrimenti l'installazione si annulla e resta la versione precedente. Su
+   Linux e Android quell'elenco si legge solo dopo aver controllato la firma del catalogo
+   (`index.signed.json`, minisign): un elenco cambiato senza la chiave blocca il catalogo, e
+   le skill già installate si aprono.
 6. **Impostazioni disegnate dall'app.** Una skill dichiara le sue impostazioni nel manifest;
    nelle Impostazioni le voci le disegna l'app, come testo, senza eseguire codice della
    skill. Ogni valore è controllato dal backend sul manifest approvato, e una skill non può
@@ -289,10 +295,13 @@ Le skill sono codice scaricato, quindi l'app non si fida:
    file esportato è in chiaro; quello importato viene controllato per intero prima di
    scrivere qualcosa, ed entra solo nei dati di quella skill.
 
-Chi controlla un repository controlla comunque quali skill arrivano e con quali permessi,
-e, con gli aggiornamenti automatici accesi, quando gira una versione nuova di una skill
-installata (sempre dentro i permessi che hai già approvato): proteggi il tuo (ramo `main` protetto, niente collaboratori di cui non ti fidi) e aggiungi
-repository di altri solo se ti fidi di chi li cura.
+Chi tiene la chiave di un catalogo controlla comunque quali skill arrivano e con quali
+permessi, e, con gli aggiornamenti automatici accesi, quando gira una versione nuova di una
+skill installata (sempre dentro i permessi che hai già approvato); per un catalogo non
+firmato, chi controlla il repository. Tieni la chiave fuori dal repository, proteggi anche il
+repository (ramo `main` protetto, niente collaboratori di cui non ti fidi), e aggiungi
+cataloghi di altri solo se ti fidi di chi li cura. Come si firma un catalogo: il README di
+[personal-skills](https://github.com/WCala/personal-skills).
 
 ## Licenze di terzi
 

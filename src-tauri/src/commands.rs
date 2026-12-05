@@ -359,6 +359,9 @@ fn trust_key(state: &AppState, label: &str, public_key: &str) -> Result<()> {
             _ => None,
         })
         .ok_or_else(|| Error::NotFound(format!("il catalogo «{label}» non è più tra quelli scelti")))?;
+    if personal_core::signing::is_default(&personal_core::signing::identity(registry.source())) {
+        return Err(Error::Permission("la chiave del catalogo predefinito non si cambia da qui".into()));
+    }
     registry.trust_offered(&state.store, public_key)
 }
 
@@ -2338,11 +2341,12 @@ mod tests {
     #[test]
     fn trust_key_refusals() {
         let (state, dir) = state_in("fidati");
-        // The default catalog is in the list when nothing was chosen.
-        let default = trust_key(&state, crate::state::DEFAULT_REGISTRY, "RWR4BfTypiEQlIXBfJfA9xVsU57u7X/2YNY/i7xERC0/uHScSAT7lnxa");
-        assert!(default.is_err());
-        // Nothing offered yet: refused.
-        assert!(trust_key(&state, crate::state::DEFAULT_REGISTRY, "x").unwrap_err().to_string().contains("Il catalogo è cambiato"));
+        // The default catalog (in the list when nothing was chosen) never, whatever is offered:
+        // refused before looking at the offer.
+        for key in [personal_core::signing::DEFAULT_CATALOG_KEY, "x"] {
+            let refused = trust_key(&state, crate::state::DEFAULT_REGISTRY, key).unwrap_err().to_string();
+            assert!(refused.contains("catalogo predefinito non si cambia"), "{key}: {refused}");
+        }
         // A catalog that is not among the chosen ones.
         assert!(matches!(trust_key(&state, "altro/skills", "x"), Err(Error::NotFound(_))));
         drop(state);

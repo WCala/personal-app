@@ -27,6 +27,9 @@ each skill is what matters most. These count:
   without going through `window.personal`, or opens a page the app did not open for it;
 - an installation or an update that does not match what you approved: other files, other
   permissions, another repository, data wiped without your yes;
+- on Linux and Android, a skill installed or updated from a signed catalog without that
+  catalog's key: a list of skills the key did not sign, a key accepted that was not, an older
+  list taken for a newer one;
 - a backup file that, when imported, does more than the app says: writes outside that
   skill's data, or anything at all before you confirm;
 - the app sending your data somewhere you were not told about.
@@ -35,7 +38,8 @@ These do not count:
 
 - a program that can already write to the app's data folder or to its files on your device:
   it can change Personal as it can change any other program of yours;
-- what a skill does inside the permissions you approved: a repository you added decides which
+- what a skill does inside the permissions you approved: whoever holds the key of a catalog you
+  added (for a catalog that is not signed, whoever controls its repository) decides which
   skills arrive and, with automatic updates on, when a new version runs;
 - the limits already listed in the README, under «Known limitations», unless you find a way
   to do more than they say;

@@ -362,6 +362,8 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
 
   useEffect(() => {
     let alive = true;
+    // A new version is checked again: the notice of the one before does not stay.
+    setUnverified(false);
     backend
       .catalogDetail(skill.id)
       .then((d) => {
@@ -383,6 +385,8 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
   // Una skill con lo stesso id ma di un altro repository non è un aggiornamento di quella installata.
   const ready = current?.present && current.version === skill.version && !skill.originChanged;
   const isUpdate = !!current?.present && current.version !== skill.version && !skill.originChanged;
+  // The download button is there: the notice of a changed catalog names it.
+  const canDownload = !progress && !ready && skill.supported && !skill.needsApp;
   // What the new version may do that the installed one could not (a looser pace too).
   const changes = isUpdate && current ? describeChanges(current.manifest, skill) : [];
 
@@ -462,7 +466,7 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
         </div>
       </div>
 
-      {changed && <p className="notice" role="status">{changedNotice(isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica")}</p>}
+      {changed && canDownload && <p className="notice" role="status">{changedNotice(isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica")}</p>}
       {error && <p className="notice is-error" role="alert">Download non riuscito. {error}</p>}
       {linkError && <p className="notice is-error" role="alert">{linkError}</p>}
 

@@ -203,7 +203,7 @@ pub fn identity(source: &Source) -> String {
         Source::GitHub { owner, repo, branch } => github(owner, repo, branch),
         Source::Http(url) => {
             let parts: Vec<&str> = url.path_segments().map(|p| p.filter(|s| !s.is_empty()).collect()).unwrap_or_default();
-            if url.host_str() == Some("raw.githubusercontent.com") && parts.len() >= 3 {
+            if is_raw_github(url) && parts.len() >= 3 {
                 github(parts[0], parts[1], &parts[2..].join("/"))
             } else {
                 format!("url:{url}")
@@ -211,6 +211,11 @@ pub fn identity(source: &Source) -> String {
         }
         Source::Local(path) => format!("dir:{}", path.display()),
     }
+}
+
+/// Whether the address is on `raw.githubusercontent.com`, also written with the final dot.
+pub fn is_raw_github(url: &url::Url) -> bool {
+    url.host_str().is_some_and(|h| h.trim_end_matches('.') == "raw.githubusercontent.com")
 }
 
 /// Whether the identity is the default catalog, on any branch.
@@ -335,9 +340,13 @@ fn judge_with(store: &Store, identity: &str, builtin: &str, signed: &Signed, gen
             .as_ref()
             .is_some_and(|c| same_key(&c.public_key, &anchor) && verifies(&anchor, signed.public_key.as_bytes(), &c.signature));
         if !valid_change {
+            // Older than the pin: an older index, whatever its key (a stale copy right after a key
+            // change is the common case), so the registry can keep the one in memory.
+            if pin.as_ref().is_some_and(|p| older(p, when, &index_sha256)) {
+                return blocked(Refusal::Older);
+            }
             let retired = pin.as_ref().is_some_and(|p| p.changes.iter().any(|c| c.from.as_deref().is_some_and(|f| same_key(f, &signed.public_key))));
-            let stale = pin.as_ref().is_some_and(|p| older(p, when, &index_sha256));
-            let can_trust = !default && !retired && !stale && !same_id_other_bytes(&anchor, &signed.public_key);
+            let can_trust = !default && !retired && !same_id_other_bytes(&anchor, &signed.public_key);
             let refusal = Refusal::OtherKey { known: anchor, offered: signed.public_key.clone(), can_trust };
             return Ok(Verdict::Blocked { refusal, offer: can_trust.then_some(offer) });
         }
@@ -733,6 +742,16 @@ mod tests {
         );
     }
 
+    // Right after a key change, a stale copy of the index before it (cache of GitHub) is an
+    // older index, not another key: the registry keeps the one in memory (decision 16).
+    #[test]
+    fn stale_copy_after_rotation() {
+        let s = store();
+        read(&s, ID, &file(INDEX_1, KEY_A, SIG_A_1)).unwrap();
+        read(&s, ID, &rotated(INDEX_2, KEY_C, SIG_C_2, KEY_A, CHANGE_A_TO_C)).unwrap();
+        assert_eq!(refusal(read(&s, ID, &file(INDEX_1, KEY_A, SIG_A_1))), Refusal::Older);
+    }
+
     // A key with the id of the pinned one and other bytes is an imitation: not offered.
     #[test]
     fn no_trust_for_impostor() {
@@ -744,12 +763,12 @@ mod tests {
         ));
     }
 
-    // A file older than the pin is not offered either.
+    // A file older than the pin is not offered either: it is an older index, with any key.
     #[test]
     fn no_trust_for_older() {
         let s = store();
         read(&s, ID, &file(INDEX_3, KEY_A, SIG_A_3)).unwrap();
-        assert!(matches!(refusal(read(&s, ID, &file(INDEX_2, KEY_B, SIG_B_2))), Refusal::OtherKey { can_trust: false, .. }));
+        assert_eq!(read(&s, ID, &file(INDEX_2, KEY_B, SIG_B_2)).unwrap(), Verdict::Blocked { refusal: Refusal::Older, offer: None });
     }
 
     // At most the last 20 key changes are kept.
@@ -779,6 +798,13 @@ mod tests {
         }
         for other in ["WCala/personal-skills-2", "altro/personal-skills", "https://raw.githubusercontent.com/WCala/"] {
             assert!(!is_default(&id(other)), "{other}");
+        }
+        // The host with its final dot is the same host.
+        assert!(is_default(&id("https://raw.githubusercontent.com./WCala/personal-skills/main/")));
+        // GitHub decodes the path: an encoded owner or repository is refused, not read as another
+        // catalog (it would escape the built-in key).
+        for encoded in ["https://raw.githubusercontent.com/WCala/personal%2Dskills/main/", "https://raw.githubusercontent.com/%57Cala/personal-skills/main/"] {
+            assert!(Source::parse(encoded).is_err(), "{encoded}");
         }
     }
 
