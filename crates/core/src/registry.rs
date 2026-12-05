@@ -222,6 +222,13 @@ pub struct FileEntry {
     pub size: u64,
 }
 
+impl FileEntry {
+    /// Whether downloaded bytes are this file of the index: size and sha256.
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        bytes.len() as u64 == self.size && sha256_hex(bytes).eq_ignore_ascii_case(&self.sha256)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexEntry {
     #[serde(flatten)]
@@ -595,6 +602,8 @@ impl Registry {
 
     /// Pins the key the last read offered (`signing::trust`), if it is the one the user saw.
     pub fn trust_offered(&self, store: &crate::store::Store, key: &str) -> Result<()> {
+        // The default catalog never, whatever was offered: before looking at the offer.
+        crate::signing::refuse_default(&self.identity())?;
         let offer = self.offer.lock().unwrap().clone();
         match offer {
             Some(offer) if offer.key == key => {
@@ -642,20 +651,18 @@ impl Registry {
     /// list with the same sha256: `None` when it is listed and differs; empty when not listed.
     pub async fn readme(&self, entry: &IndexEntry) -> Result<Option<String>> {
         let id = &entry.manifest.id;
-        let listed = entry.files.iter().find(|f| f.path == "README.md");
-        if crate::signing::SIGNED_CATALOGS && listed.is_none() {
-            return Ok(Some(String::new()));
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        if crate::signing::SIGNED_CATALOGS {
+            let Some(listed) = entry.files.iter().find(|f| f.path == "README.md") else { return Ok(Some(String::new())) };
+            let bytes = self.file(id, "README.md", MAX_README).await?;
+            return Ok(listed.matches(&bytes).then(|| text(&bytes)));
         }
-        let bytes = match self.file(id, "README.md", MAX_README).await {
-            Ok(bytes) => bytes,
-            // On Windows, as before: a missing README is an empty description.
-            Err(Error::NotFound(_)) if listed.is_none() || !crate::signing::SIGNED_CATALOGS => return Ok(Some(String::new())),
-            Err(e) => return Err(e),
-        };
-        if crate::signing::SIGNED_CATALOGS && listed.is_some_and(|f| f.sha256 != sha256_hex(&bytes)) {
-            return Ok(None);
+        // On Windows, as before: a missing README is an empty description.
+        match self.file(id, "README.md", MAX_README).await {
+            Ok(bytes) => Ok(Some(text(&bytes))),
+            Err(Error::NotFound(_)) => Ok(Some(String::new())),
+            Err(e) => Err(e),
         }
-        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     /// L'icona come `data:` URI, pronta per un `<img>`.
@@ -670,7 +677,7 @@ impl Registry {
         };
         let bytes = self.file(&entry.manifest.id, icon, MAX_ICON).await?;
         // Not the icon of the verified index: the initial letter, as for a missing icon.
-        if crate::signing::SIGNED_CATALOGS && !entry.files.iter().any(|f| f.path == *icon && f.sha256 == sha256_hex(&bytes)) {
+        if crate::signing::SIGNED_CATALOGS && !entry.files.iter().any(|f| f.path == *icon && f.matches(&bytes)) {
             return Ok(None);
         }
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);

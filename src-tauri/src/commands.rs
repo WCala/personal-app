@@ -326,7 +326,8 @@ pub async fn catalog_detail(state: State<'_, AppState>, token: String, id: Strin
     let registry = &view.repos[skill.source];
     // Not the README of the verified index: not shown, and the card says so.
     let readme = registry.readme(&skill.entry).await?;
-    Ok(json!({ "readme": readme.clone().unwrap_or_default(), "readmeUnverified": readme.is_none(), "baseUrl": registry.base_url(&id) }))
+    let unverified = readme.is_none();
+    Ok(json!({ "readme": readme.unwrap_or_default(), "readmeUnverified": unverified, "baseUrl": registry.base_url(&id) }))
 }
 
 #[tauri::command]
@@ -359,9 +360,6 @@ fn trust_key(state: &AppState, label: &str, public_key: &str) -> Result<()> {
             _ => None,
         })
         .ok_or_else(|| Error::NotFound(format!("il catalogo «{label}» non è più tra quelli scelti")))?;
-    if personal_core::signing::is_default(&personal_core::signing::identity(registry.source())) {
-        return Err(Error::Permission("la chiave del catalogo predefinito non si cambia da qui".into()));
-    }
     registry.trust_offered(&state.store, public_key)
 }
 

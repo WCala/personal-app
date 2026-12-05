@@ -316,6 +316,11 @@ fn judge_with(store: &Store, identity: &str, builtin: &str, signed: &Signed, gen
     let index_sha256 = sha256_hex(signed.index.as_bytes());
     let offer = Offer { key: signed.public_key.clone(), generated_at: generated_at.to_string(), index_sha256: index_sha256.clone() };
     let default = is_default(identity);
+    // Older than the pin: an older index, whatever its key (a stale copy right after a key
+    // change is the common case), so the registry can keep the one in memory.
+    if pin.as_ref().is_some_and(|p| older(p, when, &index_sha256)) {
+        return blocked(Refusal::Older);
+    }
     // The key the file must have, or start a valid change from.
     let anchor = match &pin {
         Some(p) if !default || p.builtin.as_deref() == Some(builtin) => Some(p.public_key.clone()),
@@ -340,20 +345,12 @@ fn judge_with(store: &Store, identity: &str, builtin: &str, signed: &Signed, gen
             .as_ref()
             .is_some_and(|c| same_key(&c.public_key, &anchor) && verifies(&anchor, signed.public_key.as_bytes(), &c.signature));
         if !valid_change {
-            // Older than the pin: an older index, whatever its key (a stale copy right after a key
-            // change is the common case), so the registry can keep the one in memory.
-            if pin.as_ref().is_some_and(|p| older(p, when, &index_sha256)) {
-                return blocked(Refusal::Older);
-            }
             let retired = pin.as_ref().is_some_and(|p| p.changes.iter().any(|c| c.from.as_deref().is_some_and(|f| same_key(f, &signed.public_key))));
             let can_trust = !default && !retired && !same_id_other_bytes(&anchor, &signed.public_key);
             let refusal = Refusal::OtherKey { known: anchor, offered: signed.public_key.clone(), can_trust };
             return Ok(Verdict::Blocked { refusal, offer: can_trust.then_some(offer) });
         }
         rotation = Some(change(Some(&anchor), &signed.public_key, "rotation"));
-    }
-    if pin.as_ref().is_some_and(|p| older(p, when, &index_sha256)) {
-        return blocked(Refusal::Older);
     }
 
     let unchanged = rotation.is_none()
@@ -376,12 +373,18 @@ fn judge_with(store: &Store, identity: &str, builtin: &str, signed: &Signed, gen
     Ok(Verdict::Accepted { key: signed.public_key.clone() })
 }
 
-/// Pins the key of an offer, by the user's choice in the Settings. Never for the default catalog;
-/// the accepted `generatedAt` never goes down.
-pub fn trust(store: &Store, identity: &str, offer: &Offer) -> Result<()> {
+/// The key of the default catalog is never changed by the user.
+pub fn refuse_default(identity: &str) -> Result<()> {
     if is_default(identity) {
         return Err(Error::Permission("la chiave del catalogo predefinito non si cambia da qui".into()));
     }
+    Ok(())
+}
+
+/// Pins the key of an offer, by the user's choice in the Settings. Never for the default catalog;
+/// the accepted `generatedAt` never goes down.
+pub fn trust(store: &Store, identity: &str, offer: &Offer) -> Result<()> {
+    refuse_default(identity)?;
     let pin = load(store, identity)?;
     let from = pin.as_ref().map(|p| p.public_key.clone());
     let keep_date = pin.as_ref().is_some_and(|p| match (instant(&offer.generated_at), instant(&p.generated_at)) {

@@ -385,8 +385,8 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
   // Una skill con lo stesso id ma di un altro repository non è un aggiornamento di quella installata.
   const ready = current?.present && current.version === skill.version && !skill.originChanged;
   const isUpdate = !!current?.present && current.version !== skill.version && !skill.originChanged;
-  // The download button is there: the notice of a changed catalog names it.
-  const canDownload = !progress && !ready && skill.supported && !skill.needsApp;
+  // The label of the download button, when it is there: the notice of a changed catalog names it.
+  const downloadLabel = !progress && !ready && skill.supported && !skill.needsApp ? (isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica") : null;
   // What the new version may do that the installed one could not (a looser pace too).
   const changes = isUpdate && current ? describeChanges(current.manifest, skill) : [];
 
@@ -457,7 +457,7 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
               // The backend checks it again on the version it installs (`withoutAsking`).
               onClick={() => ((asks.length && skill.updatePlan !== "auto") || skill.originChanged || skill.resetsData ? ask() : install(asks.length > 0))}
             >
-              <Icon name="download" size={18} /> {isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica"}
+              <Icon name="download" size={18} /> {downloadLabel}
             </button>
           )}
           {progress && (
@@ -466,7 +466,7 @@ function SkillDetail({ skill, icon, current, backend, onInstall, onOpenSkill }: 
         </div>
       </div>
 
-      {changed && canDownload && <p className="notice" role="status">{changedNotice(isUpdate ? `Aggiorna alla ${skill.version}` : "Scarica")}</p>}
+      {changed && downloadLabel && <p className="notice" role="status">{changedNotice(downloadLabel)}</p>}
       {error && <p className="notice is-error" role="alert">Download non riuscito. {error}</p>}
       {linkError && <p className="notice is-error" role="alert">{linkError}</p>}
 

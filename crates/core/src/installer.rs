@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::manifest::{is_safe_path, is_valid_id, Manifest};
-use crate::registry::{sha256_hex, FileEntry, IndexEntry, Registry, MAX_FILE, MAX_FILES};
+use crate::registry::{FileEntry, IndexEntry, Registry, MAX_FILE, MAX_FILES};
 use std::path::{Path, PathBuf};
 
 /// The most entries of a skill's folder a check reads: a folder filled by something else must
@@ -250,7 +250,7 @@ impl Installer {
                 continue;
             }
             let bytes = registry.file(&entry.manifest.id, &f.path, MAX_FILE).await?;
-            if bytes.len() as u64 != f.size || !sha256_hex(&bytes).eq_ignore_ascii_case(&f.sha256) {
+            if !f.matches(&bytes) {
                 return Err(Error::Invalid(format!(
                     "Il file «{}» non corrisponde al catalogo: installazione annullata",
                     f.path
@@ -323,7 +323,7 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::Source;
+    use crate::registry::{sha256_hex, Source};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_repo(dir: &Path, tamper: bool) -> IndexEntry {

@@ -4,10 +4,11 @@
 // sull'interfaccia; i controlli veri (impronte dei file, permessi, isolamento) stanno nel
 // backend Rust.
 
-import { SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SourceRef, type SourceStatus, type StoreChange } from "./types";
+import { DEFAULT_REGISTRY, SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SourceRef, type SourceStatus, type StoreChange } from "./types";
 import { countryInUse, isCountryCode } from "./countries";
 import { allowedUrl } from "./permissions";
 import { backendError } from "./backend-error";
+import { BLOCK_SHORT, changedNotice } from "./catalog-signing";
 
 const REGISTRY = "/demo-registry";
 const APP_VERSION = "0.1.5";
@@ -43,7 +44,7 @@ const MOCK_NEW_KEY = "RWSb2iJ0wXq8VnLd5c1T7pEaRgYhK3uZmN9oFsB4tC6vD2xQyW8eHj0k";
 const SIGN_CASES: string[] =
   typeof location === "undefined" ? [] : (new URLSearchParams(location.search).get("firma") ?? "").split(",").filter(Boolean);
 const OTHER = { label: "altro/skills", home: "https://github.com/altro/skills" };
-const DEFAULT = { label: "WCala/personal-skills", home: "https://github.com/WCala/personal-skills" };
+const DEFAULT = { label: DEFAULT_REGISTRY, home: `https://github.com/${DEFAULT_REGISTRY}` };
 const BLOCKED: Record<string, { source: SourceRef; isDefault: boolean; pinned: boolean; blocked: NonNullable<SourceStatus["blocked"]> }> = {
   mancante: { source: OTHER, isDefault: false, pinned: false, blocked: { reason: "missing", canTrust: false } },
   "mancante-fissato": { source: OTHER, isDefault: false, pinned: true, blocked: { reason: "missing", canTrust: false } },
@@ -57,7 +58,6 @@ const BLOCKED: Record<string, { source: SourceRef; isDefault: boolean; pinned: b
     blocked: { reason: "otherKey", known: "RWR4BfTypiEQlIXBfJfA9xVsU57u7X/2YNY/i7xERC0/uHScSAT7lnxa", offered: MOCK_NEW_KEY, canTrust: false },
   },
 };
-const BLOCK_TEXT = { missing: "firma mancante", signature: "firma non valida", otherKey: "chiave diversa", older: "indice più vecchio" };
 // The labels whose offered key the user trusted in this page.
 const trusted = new Set<string>();
 // The first install after the page loads fails, for the `cambiato` case.
@@ -72,7 +72,7 @@ function blockedSources(): SourceStatus[] {
     if (c === "chiave" && trusted.has(b.source.label)) {
       out.push({ ...b.source, ok: true, name: "Altro catalogo", count: 0, signing: "signed", pinned: true, isDefault: false });
     } else {
-      out.push({ ...b.source, ok: false, error: `Catalogo bloccato: ${BLOCK_TEXT[b.blocked.reason]}`, count: 0, signing: "blocked", pinned: b.pinned, isDefault: b.isDefault, blocked: b.blocked });
+      out.push({ ...b.source, ok: false, error: `Catalogo bloccato: ${BLOCK_SHORT[b.blocked.reason]}`, count: 0, signing: "blocked", pinned: b.pinned, isDefault: b.isDefault, blocked: b.blocked });
     }
   }
   return out;
@@ -216,7 +216,7 @@ export const backend: Backend = {
   async install(id, onProgress, _allowOriginChange, _withoutAsking, _reinstall, allowReset, _fingerprint) {
     if (changeOnInstall) {
       changeOnInstall = false;
-      throw backendError({ message: "Il catalogo è cambiato mentre guardavi questa scheda: controlla di nuovo che cosa chiede la skill, poi tocca «Scarica».", code: "catalog_changed" });
+      throw backendError({ message: changedNotice("Scarica"), code: "catalog_changed" });
     }
     await fetchCatalog();
     const skill = cached!.skills.find((s) => s.id === id);
