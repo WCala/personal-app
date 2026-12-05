@@ -4,9 +4,10 @@
 // sull'interfaccia; i controlli veri (impronte dei file, permessi, isolamento) stanno nel
 // backend Rust.
 
-import { SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SourceRef, type StoreChange } from "./types";
+import { SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SourceRef, type SourceStatus, type StoreChange } from "./types";
 import { countryInUse, isCountryCode } from "./countries";
 import { allowedUrl } from "./permissions";
+import { backendError } from "./backend-error";
 
 const REGISTRY = "/demo-registry";
 const APP_VERSION = "0.1.5";
@@ -25,6 +26,64 @@ const resets = (skill: CatalogSkill) => {
   return !!skill.resetDataBelow && !!installed && below(installed, skill.resetDataBelow);
 };
 const SOURCE: SourceRef = { label: "anteprima", home: null };
+// Made-up keys for the preview: not the app's key and not a test key.
+const MOCK_KEY = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+const MOCK_NEW_KEY = "RWSb2iJ0wXq8VnLd5c1T7pEaRgYhK3uZmN9oFsB4tC6vD2xQyW8eHj0k";
+// The signature cases for the preview (`SPEC-firma-cataloghi.md`, «Proposta grafica»):
+// `?firma=non-firmato,chiave` … One or more values, separated by commas; an unknown one is
+// ignored; with no parameter everything is signed.
+//   non-firmato            the example catalog is unsigned
+//   da-confermare          the example catalog offers a key to confirm
+//   mancante, mancante-fissato, firma, chiave, chiave-lasciata, vecchio
+//                          an extra blocked catalog (`altro/skills`)
+//   predefinito-mancante, predefinito-chiave
+//                          the default catalog, blocked
+//   readme                 every README differs from the signed one
+//   cambiato               the first install fails with `catalogChanged`
+const SIGN_CASES: string[] =
+  typeof location === "undefined" ? [] : (new URLSearchParams(location.search).get("firma") ?? "").split(",").filter(Boolean);
+const OTHER = { label: "altro/skills", home: "https://github.com/altro/skills" };
+const DEFAULT = { label: "WCala/personal-skills", home: "https://github.com/WCala/personal-skills" };
+const BLOCKED: Record<string, { source: SourceRef; isDefault: boolean; pinned: boolean; blocked: NonNullable<SourceStatus["blocked"]> }> = {
+  mancante: { source: OTHER, isDefault: false, pinned: false, blocked: { reason: "missing", canTrust: false } },
+  "mancante-fissato": { source: OTHER, isDefault: false, pinned: true, blocked: { reason: "missing", canTrust: false } },
+  firma: { source: OTHER, isDefault: false, pinned: true, blocked: { reason: "signature", canTrust: false } },
+  chiave: { source: OTHER, isDefault: false, pinned: true, blocked: { reason: "otherKey", known: MOCK_KEY, offered: MOCK_NEW_KEY, canTrust: true } },
+  "chiave-lasciata": { source: OTHER, isDefault: false, pinned: true, blocked: { reason: "otherKey", known: MOCK_KEY, offered: MOCK_NEW_KEY, canTrust: false } },
+  vecchio: { source: OTHER, isDefault: false, pinned: true, blocked: { reason: "older", canTrust: false } },
+  "predefinito-mancante": { source: DEFAULT, isDefault: true, pinned: false, blocked: { reason: "missing", canTrust: false } },
+  "predefinito-chiave": {
+    source: DEFAULT, isDefault: true, pinned: false,
+    blocked: { reason: "otherKey", known: "RWR4BfTypiEQlIXBfJfA9xVsU57u7X/2YNY/i7xERC0/uHScSAT7lnxa", offered: MOCK_NEW_KEY, canTrust: false },
+  },
+};
+const BLOCK_TEXT = { missing: "firma mancante", signature: "firma non valida", otherKey: "chiave diversa", older: "indice più vecchio" };
+// The labels whose offered key the user trusted in this page.
+const trusted = new Set<string>();
+// The first install after the page loads fails, for the `cambiato` case.
+let changeOnInstall = SIGN_CASES.includes("cambiato");
+
+/** The extra blocked sources of the cases chosen, the first one of each label; a trusted `chiave` is signed. */
+function blockedSources(): SourceStatus[] {
+  const out: SourceStatus[] = [];
+  for (const c of SIGN_CASES) {
+    const b = BLOCKED[c];
+    if (!b || out.some((o) => o.label === b.source.label)) continue;
+    if (c === "chiave" && trusted.has(b.source.label)) {
+      out.push({ ...b.source, ok: true, name: "Altro catalogo", count: 0, signing: "signed", pinned: true, isDefault: false });
+    } else {
+      out.push({ ...b.source, ok: false, error: `Catalogo bloccato: ${BLOCK_TEXT[b.blocked.reason]}`, count: 0, signing: "blocked", pinned: b.pinned, isDefault: b.isDefault, blocked: b.blocked });
+    }
+  }
+  return out;
+}
+
+/** How the example catalog stands now: signed, unsigned, or offering a key to confirm. */
+function exampleSigning(): Pick<SourceStatus, "signing" | "pinned" | "offered"> {
+  if (SIGN_CASES.includes("da-confermare") && !trusted.has(SOURCE.label)) return { signing: "pending", offered: MOCK_NEW_KEY, pinned: false };
+  if (SIGN_CASES.includes("non-firmato")) return { signing: "unsigned", pinned: false };
+  return { signing: "signed", pinned: true };
+}
 const key = (ns: string, collection: string, id: string) => `gp:${ns}/${collection}/${id}`;
 const listeners = new Set<(c: StoreChange) => void>();
 // When each skill last started a request to each host, as the backend does (`fetch_clock.rs`).
@@ -75,6 +134,7 @@ async function fetchCatalog(): Promise<Catalog> {
   if (!res.ok) throw new Error("Non trovato: index.json nel repository");
   const index = await res.json();
   const before = JSON.stringify(cached?.skills ?? null);
+  const example = exampleSigning();
   cached = {
     skills: index.skills.map((s: CatalogSkill & { files: { size: number }[] }) => ({
       ...s,
@@ -89,12 +149,14 @@ async function fetchCatalog(): Promise<Catalog> {
       reinstall: read<Installed>("local", "installed", s.id)?.version === s.version,
       needsApp: s.minAppVersion && below(APP_VERSION, s.minAppVersion) ? s.minAppVersion : null,
       resetsData: resets(s),
+      signed: example.signing === "signed",
+      fingerprint: `anteprima:${s.id}:${s.version}`,
     })),
   };
   return {
     skills: cached.skills,
     notes: [],
-    sources: [{ ...SOURCE, ok: true, name: index.name ?? null, count: cached.skills.length }],
+    sources: [{ ...SOURCE, ok: true, name: index.name ?? null, count: cached.skills.length, ...example, isDefault: false }, ...blockedSources()],
     changed: before !== JSON.stringify(cached.skills),
   };
 }
@@ -133,6 +195,7 @@ export const backend: Backend = {
 
   async catalogDetail(id) {
     const res = await fetch(`${REGISTRY}/skills/${id}/README.md`, { cache: "no-cache" });
+    if (SIGN_CASES.includes("readme")) return { readme: "", readmeUnverified: true, baseUrl: `${location.origin}${REGISTRY}/skills/${id}/` };
     return { readme: res.ok ? await res.text() : "", baseUrl: `${location.origin}${REGISTRY}/skills/${id}/` };
   },
 
@@ -141,9 +204,20 @@ export const backend: Backend = {
     return skill ? iconUrl(skill) : null;
   },
 
+  async catalogTrustKey(label, publicKey) {
+    const offers = (label === SOURCE.label && exampleSigning().offered === publicKey)
+      || (label === OTHER.label && SIGN_CASES.includes("chiave") && !trusted.has(label) && publicKey === MOCK_NEW_KEY);
+    if (!offers) throw new Error("Il catalogo è cambiato: riapri le Impostazioni");
+    trusted.add(label);
+  },
+
   installed: async () => list("local", "installed").map((d) => ({ ...(d.data as Installed), present: true })),
 
-  async install(id, onProgress, _allowOriginChange, _withoutAsking, _reinstall, allowReset) {
+  async install(id, onProgress, _allowOriginChange, _withoutAsking, _reinstall, allowReset, _fingerprint) {
+    if (changeOnInstall) {
+      changeOnInstall = false;
+      throw backendError({ message: "Il catalogo è cambiato mentre guardavi questa scheda: controlla di nuovo che cosa chiede la skill, poi tocca «Scarica».", code: "catalog_changed" });
+    }
     await fetchCatalog();
     const skill = cached!.skills.find((s) => s.id === id);
     if (!skill) throw new Error(`Non trovato: la skill «${id}» non è più nel catalogo`);
