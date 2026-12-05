@@ -93,6 +93,8 @@ export default function Settings({ settings, info, backend, installed, onChange,
   const [status, setStatus] = useState<SourceStatus[] | null>(null);
   const [trusting, setTrusting] = useState<{ label: string; key: string; title: string } | null>(null);
   const [trustError, setTrustError] = useState("");
+  // After «Fidati» the box and its button are gone: the focus goes back to the list.
+  const repoList = useRef<HTMLUListElement>(null);
 
   // Lo stato di ogni repository: quante skill pubblica, o perché non si carica.
   const check = useCallback(async () => {
@@ -216,7 +218,7 @@ export default function Settings({ settings, info, backend, installed, onChange,
 
         {rows.length > 0 ? (
           <>
-          <ul className="repos">
+          <ul className="repos" ref={repoList} tabIndex={-1}>
             {rows.map(({ value, status: s }) => {
               const box = s ? trustBox(s) : null;
               return (
@@ -413,6 +415,7 @@ export default function Settings({ settings, info, backend, installed, onChange,
               setTrustError(err instanceof Error ? err.message : String(err));
             }
             await check();
+            repoList.current?.focus();
           }}
           onCancel={() => setTrusting(null)}
         >
