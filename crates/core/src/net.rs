@@ -396,6 +396,8 @@ mod tests {
         }
         let declared = vec!["nas.local".to_string()];
         assert_eq!(check_url("https://nas.local/", &declared).unwrap_err().code(), Some(NetCode::Address));
+        // Should a local name ever get this far, it lets nothing in.
+        assert!(!host_allowed("nas.local", &declared));
     }
 
     // A `*.` pattern lets nothing in, should one ever get this far: not a subdomain, not the

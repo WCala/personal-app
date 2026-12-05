@@ -277,11 +277,15 @@ fn installed_record(state: &AppState, mut data: Value) -> Value {
     let id = data["id"].as_str().unwrap_or_default().to_string();
     let version = data["version"].as_str().unwrap_or_default().to_string();
     data["present"] = json!(state.installer.is_present(&id, &version));
-    // The page reads the approved manifest from here: without the `*.` that an older version
-    // accepted (ADR 0014), and with what was taken away, for the notice when the skill opens.
-    let dropped = Manifest::drop_wildcards_json(&mut data["manifest"]);
-    if !dropped.is_empty() {
-        data["droppedHosts"] = json!(dropped);
+    // The page reads the approved manifest from here: without what an older version accepted
+    // and this one refuses (ADR 0014), and with what was taken away, for the notice when the
+    // skill opens: `droppedHosts` the `*.` patterns, `droppedLocal` the local names.
+    let dropped = Manifest::drop_refused_json(&mut data["manifest"]);
+    if !dropped.wildcards.is_empty() {
+        data["droppedHosts"] = json!(dropped.wildcards);
+    }
+    if !dropped.local.is_empty() {
+        data["droppedLocal"] = json!(dropped.local);
     }
     data
 }

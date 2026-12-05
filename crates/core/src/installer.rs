@@ -140,8 +140,8 @@ impl Installer {
         Ok(self.skills_dir.join(id))
     }
 
-    /// The manifest saved at install time, the one the user approved, without the `*.` of
-    /// `net.allow` that an older version accepted (ADR 0014): what counts for the network, the
+    /// The manifest saved at install time, the one the user approved, without the `*.` patterns
+    /// and local names an older version accepted (ADR 0014): what counts for the network, the
     /// CSP and updates.
     pub fn manifest(&self, id: &str) -> Result<Manifest> {
         let path = self.dir(id)?.join("manifest.json");
@@ -150,7 +150,7 @@ impl Installer {
         if m.id != id {
             return Err(Error::invalid("Manifest della skill non coerente"));
         }
-        m.drop_wildcards();
+        m.drop_refused();
         m.validate()?;
         Ok(m)
     }
@@ -383,14 +383,19 @@ mod tests {
         installer.install(&registry, &entry, |_, _| {}).await.unwrap();
         let file = data.path().join("skills/prova/manifest.json");
         let mut written: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        written["net"]["allow"] = serde_json::json!(["*.personal-prova.invalid", "www.example.com"]);
+        written["net"]["allow"] = serde_json::json!(["*.personal-prova.invalid", "www.example.com", "nas.local"]);
+        written["net"]["pace"] = serde_json::json!({ "nas.local": 5 });
         std::fs::write(&file, serde_json::to_vec(&written).unwrap()).unwrap();
         let read = installer.manifest("prova").unwrap();
         assert_eq!(read.net.allow, ["www.example.com"]);
+        assert!(read.net.pace.is_empty());
         assert!(read.has_permission("net"));
 
-        entry.manifest.net.allow.push("*.personal-prova.invalid".into());
-        assert!(installer.install(&registry, &entry, |_, _| {}).await.is_err());
+        for refused in ["*.personal-prova.invalid", "nas.local"] {
+            let mut bad = entry.clone();
+            bad.manifest.net.allow.push(refused.into());
+            assert!(installer.install(&registry, &bad, |_, _| {}).await.is_err(), "{refused}");
+        }
     }
 
     // A tampered file aborts the install and keeps the previous version.

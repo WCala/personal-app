@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { SkillSync, SyncStatus } from "../lib/sync";
 import { exportMessage, importMessage, originWarning } from "../lib/backup";
 import { attachBridge, type BridgeHandle } from "../lib/bridge";
+import { droppedNotice } from "../lib/permissions";
 import type { AppInfo, Backend, ImportMode, Installed, OriginConfirm } from "../lib/types";
 import { useBack } from "../lib/useBack";
 import ActionsMenu from "./ActionsMenu";
@@ -107,16 +108,12 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // Il backup scelto viene da un altro repository: non è entrato nulla, si aspetta la risposta.
   const [otherOrigin, setOtherOrigin] = useState<(OriginConfirm & { mode: ImportMode }) | null>(null);
   // Com'è andata l'ultima azione: l'esito di un'esportazione o di un'importazione, o un errore.
-  // On opening, the sites an older version of the app allowed with a `*.` and that no longer
-  // count (ADR 0014), until the author publishes a new version.
-  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(() =>
-    skill.droppedHosts?.length
-      ? {
-          text: `Personal non permette più a «${skill.name}» di raggiungere ${skill.droppedHosts.map((h) => `«${h}»`).join(", ")}: i siti vanno nominati uno per uno. I dati restano. Se qualcosa non funziona, aggiornala quando l'autore pubblica una versione nuova, oppure disinstallala.`,
-          error: false,
-        }
-      : null,
-  );
+  // On opening, the sites an older version of the app allowed (a `*.`, a local name) and that
+  // no longer count (ADR 0014), until the author publishes a new version.
+  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(() => {
+    const text = droppedNotice(skill.name, skill.droppedHosts, skill.droppedLocal);
+    return text ? { text, error: false } : null;
+  });
   // La finestra dei file del sistema è aperta, o il file è in lavorazione. Su Linux quella
   // finestra non blocca l'app: intanto non si avviano altre azioni.
   const [busy, setBusy] = useState(false);

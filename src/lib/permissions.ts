@@ -70,6 +70,19 @@ export function allowedUrl(m: Manifest, raw: string): URL | null {
   return allowed ? url : null;
 }
 
+/** The notice when a skill opens whose approved manifest lost hosts an older version accepted
+ * (ADR 0014): one reason for the `*.` patterns, one for the local names, both if needed. */
+export function droppedNotice(name: string, wildcards: string[] = [], local: string[] = []): string | null {
+  const reach = (hosts: string[], why: string) =>
+    `Personal non permette più a «${name}» di raggiungere ${hosts.map((h) => `«${h}»`).join(", ")}: ${why}.`;
+  const reasons = [
+    ...(wildcards.length ? [reach(wildcards, "i siti vanno nominati uno per uno")] : []),
+    ...(local.length ? [reach(local, "i nomi della rete di casa non sono ammessi")] : []),
+  ];
+  if (!reasons.length) return null;
+  return `${reasons.join(" ")} I dati restano. Se qualcosa non funziona, aggiornala quando l'autore pubblica una versione nuova, oppure disinstallala.`;
+}
+
 export function describePlatforms(m: Manifest): string {
   if (!m.platforms.length) return "Tutti i dispositivi";
   return m.platforms.map((p) => PLATFORM_NAMES[p] ?? p).join(", ");

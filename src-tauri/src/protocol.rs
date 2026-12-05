@@ -189,9 +189,12 @@ mod tests {
     fn csp_hosts_only() {
         let csp = csp_for(&manifest(serde_json::json!({
             "id": "lista", "name": "Lista", "version": "1",
-            "permissions": ["net"], "net": {"allow": ["*.example.org", "www.personal-prova.invalid"]}
+            "permissions": ["net"], "net": {"allow": ["*.example.org", "www.personal-prova.invalid", "nas.local", "router.lan.", "db.internal"]}
         })));
         assert!(!csp.contains('*'), "{csp}");
+        for local in ["nas.local", "router.lan", "db.internal"] {
+            assert!(!csp.contains(local), "{local}: {csp}");
+        }
         assert!(csp.contains(" https://www.personal-prova.invalid;"), "{csp}");
     }
 

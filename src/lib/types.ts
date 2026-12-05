@@ -98,6 +98,8 @@ export type Installed = {
   present: boolean;
   /** The `*.` of `net.allow` that an older version accepted and that no longer count (ADR 0014). */
   droppedHosts?: string[];
+  /** The local names of `net.allow` that an older version accepted and that no longer count (ADR 0014). */
+  droppedLocal?: string[];
 };
 
 export type AppInfo = {

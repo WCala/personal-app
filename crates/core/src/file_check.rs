@@ -78,8 +78,8 @@ pub fn may_reinstall(store: &Store, entry: &IndexEntry, origin: &str) -> Result<
     let id = &entry.manifest.id;
     let Some(record) = store.get(NS_LOCAL, "installed", id)? else { return Ok(false) };
     let Ok(mut approved) = serde_json::from_value::<Manifest>(record.data["manifest"].clone()) else { return Ok(false) };
-    // Without the `*.` that an older version accepted (ADR 0014), as everywhere else.
-    approved.drop_wildcards();
+    // Without what an older version accepted and this one refuses (ADR 0014), as everywhere else.
+    approved.drop_refused();
     if !crate::update::is_reinstall(&approved, record.data["source"]["label"].as_str(), &entry.manifest, origin) {
         return Ok(false);
     }
