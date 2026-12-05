@@ -19,7 +19,7 @@ pub enum Kind {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetPolicy {
-    /// Host raggiungibili con `personal.net.fetch`, ciascuno per intero: niente `*.` (ADR 0014).
+    /// Hosts reachable with `personal.net.fetch`, each written in full: no `*.` (ADR 0014).
     #[serde(default)]
     pub allow: Vec<String>,
     /// The skill's own pace for a site: at least so many seconds between two requests to the

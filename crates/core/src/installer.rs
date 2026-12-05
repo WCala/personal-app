@@ -140,9 +140,9 @@ impl Installer {
         Ok(self.skills_dir.join(id))
     }
 
-    /// Il manifest salvato all'installazione: è quello che l'utente ha approvato, senza i
-    /// `*.` di `net.allow` che una versione più vecchia accettava (ADR 0014): ciò che vale per
-    /// la rete, la CSP e gli aggiornamenti.
+    /// The manifest saved at install time, the one the user approved, without the `*.` of
+    /// `net.allow` that an older version accepted (ADR 0014): what counts for the network, the
+    /// CSP and updates.
     pub fn manifest(&self, id: &str) -> Result<Manifest> {
         let path = self.dir(id)?.join("manifest.json");
         let bytes = std::fs::read(path).map_err(|_| Error::NotFound(format!("la skill «{id}» non è su questo dispositivo")))?;

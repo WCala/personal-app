@@ -96,7 +96,7 @@ export type Installed = {
   creator?: string | null;
   /** I file sono su questo dispositivo: mancano se l'archivio c'è e la cartella delle skill no. */
   present: boolean;
-  /** I `*.` di `net.allow` che una versione più vecchia aveva accettato e che non valgono più (ADR 0014). */
+  /** The `*.` of `net.allow` that an older version accepted and that no longer count (ADR 0014). */
   droppedHosts?: string[];
 };
 

@@ -107,8 +107,8 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // Il backup scelto viene da un altro repository: non è entrato nulla, si aspetta la risposta.
   const [otherOrigin, setOtherOrigin] = useState<(OriginConfirm & { mode: ImportMode }) | null>(null);
   // Com'è andata l'ultima azione: l'esito di un'esportazione o di un'importazione, o un errore.
-  // All'apertura, i siti che una versione più vecchia dell'app permetteva con un `*.` e che non
-  // valgono più (ADR 0014), finché l'autore non pubblica una versione nuova.
+  // On opening, the sites an older version of the app allowed with a `*.` and that no longer
+  // count (ADR 0014), until the author publishes a new version.
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(() =>
     skill.droppedHosts?.length
       ? {
