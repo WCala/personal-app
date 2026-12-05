@@ -219,6 +219,8 @@ impl Manifest {
                 _ => true,
             });
         }
+        // A domain of `net.pace` goes without a word: a pace alone reaches nothing, and the notice
+        // lists only what the skill can no longer reach.
         if let Some(pace) = manifest.pointer_mut("/net/pace").and_then(serde_json::Value::as_object_mut) {
             pace.retain(|d, _| refused(d).is_none());
         }
@@ -270,6 +272,10 @@ impl Manifest {
         }
         for h in &self.net.allow {
             if let Some(base) = h.strip_prefix("*.") {
+                // Over a local name, «www.{base}» would be refused too: the reason is the name.
+                if crate::registry::is_local_domain(base) {
+                    return bad(format!("net.allow non ammette «{h}»: {LOCAL_REFUSED}"));
+                }
                 return bad(format!("net.allow non ammette «{h}»: scrivi ogni host per intero, per esempio «www.{base}»"));
             }
             if refused(h) == Some(Refused::Local) {
@@ -455,6 +461,14 @@ mod tests {
             );
             assert!(!is_valid_host_pattern(name), "{name}");
         }
+        // A `*.` over a local name: the reason is the local name, never «www.nas.local».
+        let mut m = base();
+        m.permissions = vec!["net".into()];
+        m.net.allow = vec!["*.nas.local".into()];
+        assert_eq!(
+            m.validate().unwrap_err().to_string(),
+            "Manifest di «blocco-note»: net.allow non ammette «*.nas.local»: i nomi di questa macchina o della rete di casa non si possono raggiungere"
+        );
     }
 
     // A manifest approved by an older version loses its local names too, in `net.allow` and in

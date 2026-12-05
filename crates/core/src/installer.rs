@@ -391,10 +391,14 @@ mod tests {
         assert!(read.net.pace.is_empty());
         assert!(read.has_permission("net"));
 
-        for refused in ["*.personal-prova.invalid", "nas.local"] {
+        for (refused, why) in [
+            ("*.personal-prova.invalid", "scrivi ogni host per intero, per esempio «www.personal-prova.invalid»"),
+            ("nas.local", "i nomi di questa macchina o della rete di casa non si possono raggiungere"),
+        ] {
             let mut bad = entry.clone();
             bad.manifest.net.allow.push(refused.into());
-            assert!(installer.install(&registry, &bad, |_, _| {}).await.is_err(), "{refused}");
+            let err = installer.install(&registry, &bad, |_, _| {}).await.unwrap_err().to_string();
+            assert!(err.ends_with(&format!("net.allow non ammette «{refused}»: {why}")), "{err}");
         }
     }
 
