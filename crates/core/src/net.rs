@@ -49,7 +49,7 @@ pub fn check_form(raw: &str) -> Result<Url> {
     if url.scheme() != "https" {
         return Err(address(Error::Permission("sono ammessi solo indirizzi https".into())));
     }
-    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+    if crate::registry::url_has_credentials(&url) || url.port().is_some() {
         return Err(address(Error::Permission("URL con credenziali o porta non ammessi".into())));
     }
     match url.host() {
@@ -65,14 +65,12 @@ pub fn check_form(raw: &str) -> Result<Url> {
 /// Codes: an undeclared host is `permission`, everything else `address`.
 pub fn check_url(raw: &str, allow: &[String]) -> Result<Url> {
     let url = check_form(raw)?;
-    match url.host() {
-        Some(url::Host::Domain(d)) if host_allowed(d, allow) => Ok(url),
-        Some(url::Host::Domain(d)) => Err(Error::Permission(format!(
-            "l'host «{d}» non è tra quelli dichiarati dalla skill"
-        ))
-        .coded(NetCode::Permission)),
-        _ => unreachable!("check_form lets only names through"),
+    // `check_form` lets only domain names through.
+    let host = url.host_str().unwrap_or_default();
+    if host_allowed(host, allow) {
+        return Ok(url);
     }
+    Err(Error::Permission(format!("l'host «{host}» non è tra quelli dichiarati dalla skill")).coded(NetCode::Permission))
 }
 
 /// The client for the requests of the skills: no automatic redirects (each one is checked

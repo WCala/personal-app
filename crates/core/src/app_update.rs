@@ -238,7 +238,7 @@ mod tests {
     // readable), and in a field the app ignores it is skipped, however deep and however written.
     #[test]
     fn reserved_key() {
-        let key = "$serde_json::private::RawValue";
+        let key = crate::safe_json::RAW_VALUE_KEY;
         let hidden = serde_json::to_string(&entry("v9.9.9", false).to_string()).unwrap();
         let text = format!(r#"[{},{{"{key}":{hidden}}}]"#, entry("v0.1.4", false));
         assert!(parse(text.as_bytes()).is_err());

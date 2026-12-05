@@ -135,6 +135,11 @@ pub fn has_visible_text(s: &str) -> bool {
     s.chars().any(|c| !c.is_whitespace() && !matches!(c, '\u{200C}' | '\u{200D}'))
 }
 
+/// A `*.` pattern of `net.allow`, which older versions accepted (ADR 0014).
+fn is_wildcard(host: &str) -> bool {
+    host.starts_with("*.")
+}
+
 /// A host of `net.allow` or a domain of `net.pace`: a lowercase name with at least one dot,
 /// written in full. No `*.`: under many names anyone can open a site (ADR 0014).
 pub fn is_valid_host_pattern(host: &str) -> bool {
@@ -151,13 +156,11 @@ pub fn is_valid_host_pattern(host: &str) -> bool {
 }
 
 impl Manifest {
-    /// Takes the `*.` patterns out of `net.allow` and returns them. For a manifest already
-    /// approved by an older version, which accepted them (ADR 0014): the skill keeps working
-    /// with its other hosts. Never for a manifest that is being installed.
-    pub fn drop_wildcards(&mut self) -> Vec<String> {
-        let (dropped, kept) = std::mem::take(&mut self.net.allow).into_iter().partition(|h| h.starts_with("*."));
-        self.net.allow = kept;
-        dropped
+    /// Takes the `*.` patterns out of `net.allow`. For a manifest already approved by an older
+    /// version, which accepted them (ADR 0014): the skill keeps working with its other hosts.
+    /// Never for a manifest that is being installed.
+    pub fn drop_wildcards(&mut self) {
+        self.net.allow.retain(|h| !is_wildcard(h));
     }
 
     /// The same for the copy of an approved manifest kept as JSON (`local/installed/<id>`, which
@@ -166,7 +169,7 @@ impl Manifest {
         let Some(allow) = manifest.pointer_mut("/net/allow").and_then(serde_json::Value::as_array_mut) else { return vec![] };
         let mut dropped = vec![];
         allow.retain(|h| match h.as_str() {
-            Some(p) if p.starts_with("*.") => {
+            Some(p) if is_wildcard(p) => {
                 dropped.push(p.to_string());
                 false
             }
@@ -365,10 +368,11 @@ mod tests {
         let mut m = base();
         m.permissions = vec!["net".into()];
         m.net.allow = vec!["*.personal-prova.invalid".into(), "www.example.com".into(), "*.example.com".into()];
-        assert_eq!(m.drop_wildcards(), ["*.personal-prova.invalid", "*.example.com"]);
+        m.drop_wildcards();
         assert_eq!(m.net.allow, ["www.example.com"]);
         m.validate().unwrap();
-        assert!(m.drop_wildcards().is_empty());
+        m.drop_wildcards();
+        assert_eq!(m.net.allow, ["www.example.com"]);
 
         let mut copy = serde_json::json!({ "id": "prova", "net": { "allow": ["*.personal-prova.invalid", "www.example.com"] } });
         assert_eq!(Manifest::drop_wildcards_json(&mut copy), ["*.personal-prova.invalid"]);

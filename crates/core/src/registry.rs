@@ -89,7 +89,8 @@ fn read_url(text: &str) -> Option<Url> {
     Url::parse(s).ok()
 }
 
-fn url_has_credentials(url: &Url) -> bool {
+/// True if the address carries a user or a password.
+pub fn url_has_credentials(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
@@ -98,28 +99,23 @@ pub fn has_credentials(text: &str) -> bool {
     read_url(text).is_some_and(|u| url_has_credentials(&u))
 }
 
+/// The address with the password dropped and `user` in place of the user, or `None` if it
+/// has no credentials.
+fn replace_user(text: &str, user: &str) -> Option<String> {
+    let mut u = read_url(text).filter(url_has_credentials)?;
+    let _ = u.set_password(None);
+    let _ = u.set_username(user);
+    Some(u.to_string())
+}
+
 /// The address without user and password, as text; unchanged if it has none.
 pub fn without_credentials(text: &str) -> String {
-    match read_url(text) {
-        Some(mut u) if url_has_credentials(&u) => {
-            let _ = u.set_password(None);
-            let _ = u.set_username("");
-            u.to_string()
-        }
-        _ => text.to_string(),
-    }
+    replace_user(text, "").unwrap_or_else(|| text.to_string())
 }
 
 /// The text with the user hidden and the password dropped, for showing it; unchanged without credentials.
 pub fn redact(text: &str) -> String {
-    match read_url(text) {
-        Some(mut u) if url_has_credentials(&u) => {
-            let _ = u.set_password(None);
-            let _ = u.set_username("***");
-            u.to_string()
-        }
-        _ => text.to_string(),
-    }
+    replace_user(text, "***").unwrap_or_else(|| text.to_string())
 }
 
 impl Source {
@@ -659,7 +655,7 @@ mod tests {
     // skipped and the others stay, wherever the key is and however it is written.
     #[test]
     fn reserved_key_entry() {
-        let key = "$serde_json::private::RawValue";
+        let key = crate::safe_json::RAW_VALUE_KEY;
         let sha = "a".repeat(64);
         let good = serde_json::json!({"id": "buona", "name": "Buona", "version": "1.0.0",
             "files": [{"path": "index.html", "sha256": sha, "size": 10}]});

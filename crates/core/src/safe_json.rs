@@ -17,13 +17,17 @@ pub const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
 /// Sotto il limite di `serde_json` (128), così a decidere è questo.
 pub const MAX_DEPTH: usize = 100;
 
-/// The depth reached so far, and the most allowed.
 #[derive(Clone, Copy)]
-struct Seed(usize, usize);
+struct Seed {
+    /// The depth reached so far.
+    depth: usize,
+    /// The most allowed.
+    max: usize,
+}
 
 impl Seed {
     fn inner(self) -> Seed {
-        Seed(self.0 + 1, self.1)
+        Seed { depth: self.depth + 1, ..self }
     }
 }
 
@@ -71,7 +75,7 @@ impl<'de> Visitor<'de> for Seed {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        if self.0 >= self.1 {
+        if self.depth >= self.max {
             return Err(de::Error::custom(TOO_DEEP));
         }
         let mut out = Vec::new();
@@ -82,7 +86,7 @@ impl<'de> Visitor<'de> for Seed {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        if self.0 >= self.1 {
+        if self.depth >= self.max {
             return Err(de::Error::custom(TOO_DEEP));
         }
         let mut out = Map::new();
@@ -110,7 +114,7 @@ pub fn from_str(text: &str) -> Result<Value, serde_json::Error> {
 /// 127 `serde_json` refuses first, with its own message.
 pub fn from_str_depth(text: &str, max: usize) -> Result<Value, serde_json::Error> {
     let mut d = serde_json::Deserializer::from_str(text);
-    let v = Seed(0, max).deserialize(&mut d)?;
+    let v = Seed { depth: 0, max }.deserialize(&mut d)?;
     d.end()?;
     Ok(v)
 }
@@ -124,7 +128,7 @@ pub fn problem(e: &serde_json::Error) -> Option<&'static str> {
 
 /// Per `#[serde(deserialize_with)]`: un valore che può essere `null`.
 pub fn deserialize_opt<'de, D: de::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Ok(match Seed(0, MAX_DEPTH).deserialize(d)? {
+    Ok(match (Seed { depth: 0, max: MAX_DEPTH }).deserialize(d)? {
         Value::Null => None,
         v => Some(v),
     })

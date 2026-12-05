@@ -70,17 +70,24 @@ pub fn migrate(store: &Store) -> Result<()> {
 /// «Reinstalla» compare with the catalog's). Without the last two, a skill would look bound to
 /// another repository. At every start; it writes only what still has them. Linux and Android.
 fn drop_credentials(store: &Store) -> Result<()> {
-    use personal_core::registry::{has_credentials, without_credentials};
-    let clean = |v: &mut Value| match v.as_str() {
-        Some(t) if has_credentials(t) => {
-            *v = json!(without_credentials(t));
-            true
+    // True if the text had credentials and was rewritten without them.
+    let clean = |v: &mut Value| {
+        let Some(t) = v.as_str() else { return false };
+        let out = personal_core::registry::without_credentials(t);
+        let changed = out != t;
+        if changed {
+            *v = json!(out);
         }
-        _ => false,
+        changed
     };
     if let Some(mut doc) = store.get(NS_LOCAL, "settings", "registries")?.map(|d| d.data) {
         if let Some(entries) = doc.get_mut("value").and_then(Value::as_array_mut) {
-            if entries.iter_mut().map(clean).fold(false, |a, b| a | b) {
+            // Every entry is cleaned, not only up to the first change.
+            let mut changed = false;
+            for e in entries.iter_mut() {
+                changed |= clean(e);
+            }
+            if changed {
                 // The same catalog may now be there twice: the first one stays.
                 let mut seen = std::collections::HashSet::new();
                 entries.retain(|e| seen.insert(e.clone()));

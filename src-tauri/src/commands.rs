@@ -1835,7 +1835,7 @@ mod tests {
     // first, in an array, deep, written with escapes, nested in its own value.
     #[test]
     fn params_reserved_key() {
-        let key = "$serde_json::private::RawValue";
+        let key = personal_core::safe_json::RAW_VALUE_KEY;
         let twice = format!(r#"{{"{key}":{}}}"#, serde_json::to_string(&format!(r#"{{"{key}":"[1]"}}"#)).unwrap());
         for text in [
             format!(r#"{{"{key}":"{{\"collection\":\"x\"}}"}}"#),
