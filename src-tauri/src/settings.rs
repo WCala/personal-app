@@ -108,8 +108,21 @@ fn valid(p: &Patch) -> Result<()> {
     }
 }
 
+/// Refuses entries with credentials that are not already saved; old ones do not block other edits.
+fn new_registries_ok(store: &Store, p: &Patch) -> Result<()> {
+    if let Some(Some(list)) = &p.registries {
+        let saved = read(store)?.registries.unwrap_or_default();
+        let new_bad = list.iter().any(|r| !saved.contains(r) && personal_core::registry::has_credentials(r));
+        if new_bad {
+            return Err(Error::invalid(personal_core::registry::CREDENTIALS_REFUSED));
+        }
+    }
+    Ok(())
+}
+
 pub fn write(store: &Store, p: &Patch) -> Result<()> {
     valid(p)?;
+    new_registries_ok(store, p)?;
     if SPLIT {
         for (ns, id, v) in [
             (NS_APP, "accent", p.accent.as_ref().map(|a| a.as_ref().map(|s| json!(s)))),
@@ -171,6 +184,26 @@ mod tests {
         for bad in [json!({ "accent": "rosso" }), json!({ "country": "es" }), json!({ "registries": [""] })] {
             assert!(write(&store, &serde_json::from_value(bad).unwrap()).is_err());
         }
+    }
+
+    // An old entry with credentials stays and does not block edits; a new one with credentials is refused.
+    #[test]
+    fn new_registries_checked() {
+        let store = Store::open_in_memory("pc0000000001").unwrap();
+        let old = ["https://u:p@vecchio.personal-prova.invalid/", "a/b"];
+        if SPLIT {
+            store.put(NS_LOCAL, "settings", "registries", &json!({ "value": old })).unwrap();
+        } else {
+            store.put(NS_APP, "settings", "main", &json!({ "registries": old })).unwrap();
+        }
+        let keep = json!({ "registries": [old[0], old[1], "c/d"] });
+        write(&store, &serde_json::from_value(keep).unwrap()).unwrap();
+        let saved = read(&store).unwrap().registries;
+        assert_eq!(saved.as_ref().map(Vec::len), Some(3));
+        let bad = json!({ "registries": [old[0], old[1], "c/d", "https://x:y@altro.personal-prova.invalid/"] });
+        let e = write(&store, &serde_json::from_value(bad).unwrap()).unwrap_err();
+        assert_eq!(e.to_string(), personal_core::registry::CREDENTIALS_REFUSED);
+        assert_eq!(read(&store).unwrap().registries, saved);
     }
 
     // Whether the app looks for its own updates, and for trial versions too: never chosen
