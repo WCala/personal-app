@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { backendError } from "./backend-error";
+import { paramsText } from "./params";
 import type { AppInfo, Backend, Catalog, Installed, StoreChange } from "./types";
 
 // La chiave di sessione viene consegnata una sola volta per caricamento della pagina,
@@ -67,12 +68,12 @@ export const backend: Backend = {
   exportSkill: (id) => call("skill_export", { id, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   importSkill: (id, mode, originTicket) => call("skill_import", { id, mode, originTicket: originTicket ?? null }),
   // The parameters travel as text, read by the backend with its own checks (the reserved key
-  // of serde_json, the depth) rather than by Tauri. `JSON.stringify` throws on a BigInt or a
-  // cycle as `invoke` did when it wrote the request: the same error, through `backendError`.
+  // of serde_json, the depth) rather than by Tauri. `paramsText` throws where `invoke` did when
+  // it wrote the request: the same error, through `backendError`.
   async skillCall(skillId, method, params) {
     let text: string;
     try {
-      text = JSON.stringify(params ?? null);
+      text = paramsText(params);
     } catch (e) {
       throw backendError(e);
     }
