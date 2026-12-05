@@ -476,7 +476,7 @@ impl Registry {
         signing::verify_own(&signed).map_err(|r| self.blocked(r, None))?;
         // Only now, and only these bytes, are read as the index.
         let (index_sha256, index) = self.parse_index(signed.index().as_bytes())?;
-        let signing = match signing::judge(store, &identity, &signed, &index.generated_at)? {
+        let state = match signing::judge(store, &identity, &signed, &index.generated_at)? {
             Verdict::Accepted { key } => {
                 *self.offer.lock().unwrap() = None;
                 Signing::Signed { key }
@@ -496,7 +496,7 @@ impl Registry {
             }
             Verdict::Blocked { refusal, offer } => return Err(self.blocked(refusal, offer)),
         };
-        Ok(self.remember(index_sha256, index, signing))
+        Ok(self.remember(index_sha256, index, state))
     }
 
     /// A blocked read: the offer (if any) is kept for the Settings, and the next read starts fresh.
