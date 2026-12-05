@@ -19,7 +19,7 @@ pub enum Kind {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetPolicy {
-    /// Host raggiungibili con `personal.net.fetch`. Ammesso il prefisso `*.`.
+    /// Host raggiungibili con `personal.net.fetch`, ciascuno per intero: niente `*.` (ADR 0014).
     #[serde(default)]
     pub allow: Vec<String>,
     /// The skill's own pace for a site: at least so many seconds between two requests to the
@@ -135,8 +135,9 @@ pub fn has_visible_text(s: &str) -> bool {
     s.chars().any(|c| !c.is_whitespace() && !matches!(c, '\u{200C}' | '\u{200D}'))
 }
 
-pub fn is_valid_host_pattern(p: &str) -> bool {
-    let host = p.strip_prefix("*.").unwrap_or(p);
+/// A host of `net.allow` or a domain of `net.pace`: a lowercase name with at least one dot,
+/// written in full. No `*.`: under many names anyone can open a site (ADR 0014).
+pub fn is_valid_host_pattern(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host.contains('.')
@@ -150,6 +151,30 @@ pub fn is_valid_host_pattern(p: &str) -> bool {
 }
 
 impl Manifest {
+    /// Takes the `*.` patterns out of `net.allow` and returns them. For a manifest already
+    /// approved by an older version, which accepted them (ADR 0014): the skill keeps working
+    /// with its other hosts. Never for a manifest that is being installed.
+    pub fn drop_wildcards(&mut self) -> Vec<String> {
+        let (dropped, kept) = std::mem::take(&mut self.net.allow).into_iter().partition(|h| h.starts_with("*."));
+        self.net.allow = kept;
+        dropped
+    }
+
+    /// The same for the copy of an approved manifest kept as JSON (`local/installed/<id>`, which
+    /// the app's page reads): the `*.` patterns out of `net.allow`, and returned.
+    pub fn drop_wildcards_json(manifest: &mut serde_json::Value) -> Vec<String> {
+        let Some(allow) = manifest.pointer_mut("/net/allow").and_then(serde_json::Value::as_array_mut) else { return vec![] };
+        let mut dropped = vec![];
+        allow.retain(|h| match h.as_str() {
+            Some(p) if p.starts_with("*.") => {
+                dropped.push(p.to_string());
+                false
+            }
+            _ => true,
+        });
+        dropped
+    }
+
     pub fn validate(&self) -> Result<()> {
         let bad = |m: String| Err(Error::Invalid(format!("Manifest di «{}»: {m}", self.id)));
         if !is_valid_id(&self.id) {
@@ -194,6 +219,9 @@ impl Manifest {
             }
         }
         for h in &self.net.allow {
+            if let Some(base) = h.strip_prefix("*.") {
+                return bad(format!("net.allow non ammette «{h}»: scrivi ogni host per intero, per esempio «www.{base}»"));
+            }
             if !is_valid_host_pattern(h) {
                 return bad(format!("host non valido in net.allow: «{h}»"));
             }
@@ -308,10 +336,44 @@ mod tests {
         assert!(m.validate().is_err(), "net.allow senza permesso net");
         m.permissions = vec!["net".into()];
         m.validate().unwrap();
-        for h in ["localhost", "10.0.0.1", "*.com.", "EXAMPLE.com", "a b.com", "*"] {
+        for h in ["localhost", "10.0.0.1", "*.com.", "EXAMPLE.com", "a b.com", "*", "*.example.com"] {
             assert!(!is_valid_host_pattern(h), "{h}");
         }
-        assert!(is_valid_host_pattern("*.example.com"));
+    }
+
+    // No `*.` in `net.allow` (ADR 0014): refused with what to write instead; hosts written in
+    // full are accepted.
+    #[test]
+    fn no_wildcards() {
+        let with = |allow: &[&str]| {
+            let mut m = base();
+            m.permissions = vec!["net".into()];
+            m.net.allow = allow.iter().map(|h| h.to_string()).collect();
+            m.validate()
+        };
+        assert_eq!(
+            with(&["www.example.com", "*.example.com"]).unwrap_err().to_string(),
+            "Manifest di «blocco-note»: net.allow non ammette «*.example.com»: scrivi ogni host per intero, per esempio «www.example.com»"
+        );
+        assert!(with(&["*.personal-prova.invalid"]).is_err());
+        with(&["www.example.com", "un-sito.personal-prova.invalid"]).unwrap();
+    }
+
+    // A manifest approved by an older version loses only its `*.` patterns.
+    #[test]
+    fn wildcards_dropped() {
+        let mut m = base();
+        m.permissions = vec!["net".into()];
+        m.net.allow = vec!["*.personal-prova.invalid".into(), "www.example.com".into(), "*.example.com".into()];
+        assert_eq!(m.drop_wildcards(), ["*.personal-prova.invalid", "*.example.com"]);
+        assert_eq!(m.net.allow, ["www.example.com"]);
+        m.validate().unwrap();
+        assert!(m.drop_wildcards().is_empty());
+
+        let mut copy = serde_json::json!({ "id": "prova", "net": { "allow": ["*.personal-prova.invalid", "www.example.com"] } });
+        assert_eq!(Manifest::drop_wildcards_json(&mut copy), ["*.personal-prova.invalid"]);
+        assert_eq!(copy["net"]["allow"], serde_json::json!(["www.example.com"]));
+        assert!(Manifest::drop_wildcards_json(&mut serde_json::json!({ "id": "prova" })).is_empty());
     }
 
     // `net.pace`: the skill's own pace for a site. A domain without wildcards, 1–60 seconds,

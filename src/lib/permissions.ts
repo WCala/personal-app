@@ -61,11 +61,9 @@ export function allowedUrl(m: Manifest, raw: string): URL | null {
   }
   if (!m.permissions.includes("net") || url.protocol !== "https:" || url.username || url.password || url.port) return null;
   const host = url.hostname.toLowerCase();
-  const allowed = (m.net?.allow ?? []).some((h) => {
-    const pattern = h.toLowerCase();
-    // `*.dominio.it` vale per i sottodomini: serve almeno un carattere prima del punto.
-    return pattern.startsWith("*.") ? host.length > pattern.length - 1 && host.endsWith(pattern.slice(1)) : host === pattern;
-  });
+  // Each host written in full, as in the backend (`net::host_allowed`): a `*.` opens nothing
+  // (ADR 0014).
+  const allowed = (m.net?.allow ?? []).some((h) => !h.includes("*") && host === h.toLowerCase());
   return allowed ? url : null;
 }
 

@@ -32,13 +32,11 @@ pub struct NetResponse {
     pub body: String,
 }
 
+/// Whether `host` is one of the hosts of `net.allow`: the same name, written in full. No `*.`
+/// (ADR 0014): an entry that is not a valid host, a pattern among them, matches nothing.
 pub fn host_allowed(host: &str, allow: &[String]) -> bool {
     let host = host.to_ascii_lowercase();
-    allow.iter().any(|p| match p.strip_prefix("*.") {
-        Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(suffix)
-            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.',
-        None => host == *p,
-    })
+    allow.iter().any(|p| *p == host && crate::manifest::is_valid_host_pattern(p))
 }
 
 /// Solo https, porta standard, nessuna credenziale nell'URL, host tra quelli ammessi.
@@ -324,7 +322,7 @@ mod tests {
 
     #[test]
     fn allowlist() {
-        let allow = vec!["www.personal-prova.invalid".to_string(), "*.example.org".to_string()];
+        let allow = vec!["www.personal-prova.invalid".to_string(), "api.example.org".to_string()];
         assert!(check_url("https://www.personal-prova.invalid/cerca/?q=x", &allow).is_ok());
         assert!(check_url("https://api.example.org/v1", &allow).is_ok());
         assert!(check_url("https://WWW.PERSONAL-PROVA.INVALID/", &allow).is_ok());
@@ -332,6 +330,7 @@ mod tests {
             "http://www.personal-prova.invalid/",
             "https://personal-prova.invalid/",
             "https://example.org/",
+            "https://altro.example.org/",
             "https://evilexample.org/",
             "https://www.personal-prova.invalid.evil.net/",
             "https://user:pw@www.personal-prova.invalid/",
@@ -349,7 +348,19 @@ mod tests {
     use crate::public_ip::PublicOnly;
 
     fn allow() -> Vec<String> {
-        vec!["*.personal-prova.invalid".to_string()]
+        ["www", "api", "casa", "cdn", "files", "sconosciuto"].iter().map(|h| format!("{h}.personal-prova.invalid")).collect()
+    }
+
+    // A `*.` pattern lets nothing in, should one ever get this far: not a subdomain, not the
+    // pattern written as a host (`url` accepts `*` in a name), not the name itself.
+    #[test]
+    fn no_wildcard_match() {
+        let allow = vec!["*.example.org".to_string(), "*.personal-prova.invalid".to_string()];
+        for url in ["https://api.example.org/", "https://*.example.org/", "https://example.org/", "https://a.b.personal-prova.invalid/"] {
+            assert!(check_url(url, &allow).is_err(), "{url}");
+        }
+        assert!(!host_allowed("*.example.org", &allow));
+        assert!(!host_allowed("api.example.org", &allow));
     }
 
     // A host the skill did not declare is a "permission" refusal; a malformed or forbidden
@@ -401,8 +412,9 @@ mod tests {
             ("locale6.personal-prova.invalid", "fc00::1"),
         ];
         let client = fake_client(MAP);
+        let declared: Vec<String> = MAP.iter().map(|(host, _)| host.to_string()).collect();
         for (host, _) in MAP {
-            let err = fetch(&client, get(&format!("https://{host}/")), &NetPolicy { allow: allow(), ..Default::default() }, &Pace::off()).await.unwrap_err();
+            let err = fetch(&client, get(&format!("https://{host}/")), &NetPolicy { allow: declared.clone(), ..Default::default() }, &Pace::off()).await.unwrap_err();
             assert_eq!(err.code(), Some(NetCode::Address), "{host}: {err}");
             assert!(err.to_string().contains("non è pubblico"), "{host}: {err}");
         }
@@ -437,7 +449,7 @@ mod tests {
         for _ in 0..3 {
             pace.reserve("personal-prova.invalid", Duration::from_secs(5), crate::pace::MAX_WAIT).unwrap().unwrap();
         }
-        let net = NetPolicy { allow: vec!["*.esempio.invalid".into()], pace: paced(5).pace };
+        let net = NetPolicy { allow: vec!["www.esempio.invalid".into()], pace: paced(5).pace };
         let started = std::time::Instant::now();
         let err = fetch(&fake_client(&[]), get("https://www.esempio.invalid/"), &net, &pace).await.unwrap_err();
         assert_eq!(err.code(), Some(NetCode::Network), "{err}");

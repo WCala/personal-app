@@ -539,6 +539,22 @@ mod tests {
         assert_eq!(index.skipped.len(), 4);
     }
 
+    // An entry with a `*.` in `net.allow` is skipped, with what the author should write: the
+    // reason is shown under «N skill ignorate» in the catalog (ADR 0014).
+    #[test]
+    fn wildcard_entry_skipped() {
+        let sha = "a".repeat(64);
+        let json = serde_json::json!({"schema": 1, "skills": [
+            {"id": "jolly", "name": "Jolly", "version": "1.0.0", "permissions": ["net"], "net": {"allow": ["*.example.com"]},
+             "files": [{"path": "index.html", "sha256": sha, "size": 10}]},
+            {"id": "intera", "name": "Intera", "version": "1.0.0", "permissions": ["net"], "net": {"allow": ["www.example.com"]},
+             "files": [{"path": "index.html", "sha256": sha, "size": 10}]}
+        ]});
+        let index = Index::parse(json.to_string().as_bytes()).unwrap();
+        assert_eq!(index.skills.iter().map(|s| s.manifest.id.as_str()).collect::<Vec<_>>(), ["intera"]);
+        assert_eq!(index.skipped, ["jolly: Manifest di «jolly»: net.allow non ammette «*.example.com»: scrivi ogni host per intero, per esempio «www.example.com»"]);
+    }
+
     // The reserved key of `serde_json` in an entry is refused, not expanded: the entry is
     // skipped and the others stay, wherever the key is and however it is written.
     #[test]

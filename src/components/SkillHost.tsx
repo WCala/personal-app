@@ -107,7 +107,16 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // Il backup scelto viene da un altro repository: non è entrato nulla, si aspetta la risposta.
   const [otherOrigin, setOtherOrigin] = useState<(OriginConfirm & { mode: ImportMode }) | null>(null);
   // Com'è andata l'ultima azione: l'esito di un'esportazione o di un'importazione, o un errore.
-  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  // All'apertura, i siti che una versione più vecchia dell'app permetteva con un `*.` e che non
+  // valgono più (ADR 0014), finché l'autore non pubblica una versione nuova.
+  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(() =>
+    skill.droppedHosts?.length
+      ? {
+          text: `Personal non permette più a «${skill.name}» di raggiungere ${skill.droppedHosts.map((h) => `«${h}»`).join(", ")}: i siti vanno nominati uno per uno. I dati restano. Se qualcosa non funziona, aggiornala quando l'autore pubblica una versione nuova, oppure disinstallala.`,
+          error: false,
+        }
+      : null,
+  );
   // La finestra dei file del sistema è aperta, o il file è in lavorazione. Su Linux quella
   // finestra non blocca l'app: intanto non si avviano altre azioni.
   const [busy, setBusy] = useState(false);
