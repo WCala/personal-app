@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import LicensesShell from "./LicensesShell";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import licensesUrl from "../licenses/third-party.json?url";
 import { componentLabel, isLicenseData, licenseCount, countComponents, type License, type LicenseData } from "../lib/licenses";
 
@@ -58,9 +57,9 @@ function LicenseBox({ license }: { license: License }) {
   );
 }
 
-export default function Licenses({ onBack }: { onBack: () => void }) {
+// The body of the page: the header, with the focus, is LicensesShell in Settings.
+export default function Licenses() {
   const [state, setState] = useState<State>({ kind: "loading" });
-  const title = useRef<HTMLHeadingElement>(null);
 
   const load = useCallback(async () => {
     setState({ kind: "loading" });
@@ -76,15 +75,18 @@ export default function Licenses({ onBack }: { onBack: () => void }) {
   }, []);
 
   useEffect(() => {
-    title.current?.focus();
     load();
   }, [load]);
 
   const data = state.kind === "ready" ? state.data : null;
   return (
-    <LicensesShell onBack={onBack} busy={state.kind === "loading"} titleRef={title}>
+    <div className="licenses-body" aria-busy={state.kind === "loading"}>
 
-      {state.kind === "loading" && <p className="help">Carico le licenze…</p>}
+      {state.kind === "loading" && (
+        <p className="help" role="status">
+          Carico le licenze…
+        </p>
+      )}
       {state.kind === "error" && (
         <>
           <p className="notice is-error" role="alert">
@@ -122,6 +124,6 @@ export default function Licenses({ onBack }: { onBack: () => void }) {
           )}
         </>
       )}
-    </LicensesShell>
+    </div>
   );
 }

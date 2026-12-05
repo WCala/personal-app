@@ -14,7 +14,7 @@ import LicensesShell from "./LicensesShell";
 const Licenses = lazy(() => import("./Licenses"));
 
 // A chunk that fails to load would unmount the whole app: the failure stays on this page.
-class LicensesBoundary extends Component<{ onBack: () => void; children: React.ReactNode }, { failed: boolean }> {
+class LicensesBoundary extends Component<{ children: React.ReactNode }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
@@ -22,11 +22,9 @@ class LicensesBoundary extends Component<{ onBack: () => void; children: React.R
   render() {
     if (!this.state.failed) return this.props.children;
     return (
-      <LicensesShell onBack={this.props.onBack}>
-        <p className="notice is-error" role="alert">
-          Non riesco ad aprire la pagina delle licenze. Chiudi l'app e riaprila, poi riprova.
-        </p>
-      </LicensesShell>
+      <p className="notice is-error" role="alert">
+        Non riesco ad aprire la pagina delle licenze. Chiudi l'app e riaprila, poi riprova.
+      </p>
     );
   }
 }
@@ -144,17 +142,19 @@ export default function Settings({ settings, info, backend, installed, onChange,
 
   if (openLicenses)
     return (
-      <LicensesBoundary onBack={closeLicenses}>
-        <Suspense
-          fallback={
-            <LicensesShell onBack={closeLicenses} busy>
-              <p className="help">Carico le licenze…</p>
-            </LicensesShell>
-          }
-        >
-          <Licenses onBack={closeLicenses} />
-        </Suspense>
-      </LicensesBoundary>
+      <LicensesShell onBack={closeLicenses}>
+        <LicensesBoundary>
+          <Suspense
+            fallback={
+              <p className="help" role="status">
+                Carico le licenze…
+              </p>
+            }
+          >
+            <Licenses />
+          </Suspense>
+        </LicensesBoundary>
+      </LicensesShell>
     );
 
   return (

@@ -1885,7 +1885,7 @@ select {
 }
 
 /* Same space above the section titles as between the fields of the other pages. */
-.licenses > h2 {
+.licenses-body > h2 {
   margin-top: 26px;
 }
 
