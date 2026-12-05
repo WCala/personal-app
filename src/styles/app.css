@@ -372,7 +372,8 @@ code {
   background: var(--accent);
 }
 
-.update-bar summary {
+.update-bar summary,
+.license-text > summary {
   width: fit-content;
   padding: 2px 4px;
   margin-left: -4px;
@@ -1845,4 +1846,106 @@ select {
   padding: 0;
   display: grid;
   gap: 0.5rem;
+}
+
+/* ---- Licenses page (Settings › Licenze) ------------------------------------------------ */
+.open-licenses-row {
+  margin-top: 8px;
+}
+
+/* Personal's own license: the only place that echoes the app's motif. */
+.licenses-own {
+  margin: 8px 0 20px;
+  padding: 14px 16px;
+  border-radius: 18px;
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.licenses-own h2,
+.licenses-own p {
+  margin-top: 0;
+}
+
+.license {
+  border-bottom: 1px solid var(--line);
+}
+
+.license > summary {
+  list-style: none;
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 12px;
+  min-height: 44px;
+  padding: 10px 0 10px 1.4em;
+  align-content: center;
+  cursor: pointer;
+}
+
+/* Same space above the section titles as between the fields of the other pages. */
+.licenses-body > h2 {
+  margin-top: 26px;
+}
+
+/* The native marker is removed above, so the sign is drawn here, out of the flow:
+   it stays beside the first line and wrapped lines align under the name. */
+.license > summary::-webkit-details-marker {
+  display: none;
+}
+
+.license > summary::before {
+  content: "▸";
+  position: absolute;
+  left: 0;
+  color: var(--muted);
+}
+
+.license[open] > summary::before {
+  content: "▾";
+}
+
+.license-name {
+  font-family: var(--display);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.license-count {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.license-text {
+  margin: 8px 0;
+}
+
+.license-components {
+  margin: 4px 0 8px;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.license-components li {
+  padding: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+.licenses pre {
+  max-width: 72ch;
+  margin: 10px 0;
+  font-family: var(--body);
+  font-size: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (forced-colors: active) {
+  .licenses-own {
+    box-shadow: none;
+    border: 1px solid CanvasText;
+  }
 }

@@ -3,8 +3,78 @@
 [English](README.md) · **Italiano**
 
 Un'app che ospita **skill**: piccoli programmi, ognuno con il suo scopo, che scarichi
-da un tuo repository e apri dentro l'app. Una sola base di codice per Windows, Linux
-e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
+da un tuo repository e apri dentro l'app. C'è per Linux e Android; Windows è nei piani ma
+non ancora disponibile (Tauri 2: interfaccia React + Three.js, backend Rust).
+
+## Scaricare e installare
+
+Ogni versione è una [release di questo repository](https://github.com/WCala/personal-app/releases),
+con il tag `v<versione>`, e contiene i file di tutte le piattaforme. Scegli quello del tuo
+sistema:
+
+| Sistema | File |
+| --- | --- |
+| Android 7.0 o più recente | `personal-<versione>-android-universal.apk` |
+| Linux con `rpm` (Fedora e simili) | `personal-<versione>-linux-x86_64.rpm` |
+| Linux con `apt` (Debian, Ubuntu e simili) | `personal-<versione>-linux-x86_64.deb` |
+| Windows | non ancora disponibile |
+
+Accanto a ogni file c'è un file `.sha256`, e nella release c'è anche
+`personal-<versione>-third-party-licenses.txt`, le licenze dei componenti che l'app contiene.
+
+**Le versioni `0.y.z` sono di prova**: funzionano, ma sono state provate su pochi
+dispositivi, e una versione successiva può ancora cambiare l'aspetto o ciò che le skill
+possono fare. La prima versione stabile sarà la `1.0.0`.
+
+### Controllare il file scaricato
+
+Metti il file e il suo `.sha256` nella stessa cartella e lancia:
+
+```bash
+sha256sum -c personal-<versione>-android-universal.apk.sha256
+```
+
+`OK` vuol dire che il file è arrivato intero. Non dice chi l'ha pubblicato: il `.sha256`
+viene dalla stessa pagina del file, quindi chi potesse cambiare l'uno potrebbe cambiare
+anche l'altro. Su Android gli aggiornamenti li protegge invece la firma: il sistema installa
+un aggiornamento solo se è firmato con la stessa chiave dell'app installata.
+
+### Android
+
+Apri la pagina della release sul telefono, scarica l'`.apk` e aprilo: la prima volta Android
+chiede di permettere l'installazione di app dal browser (o dal gestore dei file). Per
+aggiornare, scarica il nuovo `.apk` e aprilo allo stesso modo: si installa sopra il vecchio e
+tiene i tuoi dati. Per aprire le skill serve Android System WebView 101 o più recente (sotto
+la 94 l'app non parte); Android lo aggiorna dal Play Store.
+
+L'app è stata provata su Android 17, nell'emulatore e su un telefono vero, e su Android 11
+nell'emulatore. Altri telefoni e altre versioni non sono stati provati.
+
+### Linux
+
+Su Fedora:
+
+```bash
+sudo dnf install ./personal-<versione>-linux-x86_64.rpm
+```
+
+Su Debian o Ubuntu:
+
+```bash
+sudo apt install ./personal-<versione>-linux-x86_64.deb
+```
+
+Per aggiornare, installa allo stesso modo il file più nuovo: sostituisce la versione vecchia
+e tiene i tuoi dati. I pacchetti vogliono glibc 2.34 o più recente e WebKitGTK 2.38 o più
+recente con l'API 4.1 (su Debian e Ubuntu `libwebkit2gtk-4.1-0`, che il pacchetto installa).
+Sono stati provati solo su Fedora 45; il `.deb` non è ancora stato installato su Debian o
+Ubuntu.
+
+### Aggiornamenti
+
+Su Linux e Android l'app controlla, al massimo una volta al giorno, se qui è uscita una
+versione più nuova, e lo dice in Home. Non scarica e non installa mai nulla da sola:
+«Scarica» apre la release nel browser. Il controllo si spegne nelle Impostazioni.
 
 ## Cosa c'è in questa versione
 
@@ -23,18 +93,52 @@ e Android (Tauri 2: interfaccia React + Three.js, backend Rust).
 - Backup dei dati di una skill: dal suo menu «Altre azioni» li esporti in un file e li reimporti, unendoli a quelli presenti o ripristinandoli. Se il file viene da un repository diverso da quello della skill installata, l'app chiede prima di importarlo.
 - Archivio già pronto per la sincronizzazione tra dispositivi; le skill installate sono di ogni dispositivo.
 
-## Avvio
+## Limiti noti
+
+Che cosa l'app protegge, e che cosa non ancora:
+
+- **Su Linux i file scaricati non sono firmati.** Il `.sha256` dice che un file è arrivato
+  intero, non chi l'ha fatto. Su Android il sistema controlla la firma di ogni
+  aggiornamento; la prima installazione, su ogni sistema, si fida della pagina della release.
+- **Un repository che aggiungi è fidato.** Chi lo controlla decide quali skill arrivano e,
+  con gli aggiornamenti automatici accesi, quando gira una versione nuova, sempre dentro i
+  permessi che hai approvato. Aggiungi solo repository di persone di cui ti fidi; gli
+  aggiornamenti automatici si spengono nelle Impostazioni.
+- **Ciò che approvi all'installazione l'app lo ricontrolla, ma non lo confronta con ciò che
+  hai visto.** Se un repository cambia una skill nell'attimo tra la scheda e
+  l'installazione, l'app installa la versione nuova con i suoi permessi.
+- **Una skill può mostrare un campo per scegliere un file.** Il file che scegli lì va a
+  quella skill, come andrebbe a un sito.
+- **Una skill può far contattare al dispositivo indirizzi che non le sono stati dati, e
+  usarli per far uscire piccole quantità di dati.** Su Android e su Linux può far aprire al
+  dispositivo una connessione verso un indirizzo e una porta che sceglie lei, anche senza il
+  permesso di rete. Chi controlla quell'indirizzo vede il contatto, e l'indirizzo, la porta
+  o il nome che una skill sceglie possono portare pezzi dei suoi dati. Su ogni sistema, se
+  uno degli host che dichiara punta a un dispositivo della tua rete di casa, le immagini e i
+  contenuti che carica si chiedono a quel dispositivo. La skill non riceve mai ciò che torna
+  indietro. Non contare sull'assenza del permesso di rete per tenere sul dispositivo i dati
+  di una skill.
+- **Una skill aperta può disturbare l'app**, per esempio rallentarla, far fallire il
+  caricamento di una pagina dell'app o farla chiudere. Non ottiene i dati dell'app né
+  quelli di un'altra skill.
+- **I backup sono testo in chiaro.** Il file esportato da una skill contiene i suoi dati
+  senza cifratura: tienilo dove terresti i dati stessi.
+- **Non ancora provati**: il `.deb` su Debian o Ubuntu; altre distribuzioni Linux; telefoni
+  Android diversi da uno; versioni di Android sotto la 17 fuori dall'emulatore.
+
+Per segnalare una vulnerabilità: [SECURITY.it.md](SECURITY.it.md).
+
+## Costruirla dai sorgenti
 
 Servono Node 22+, Rust e i [prerequisiti di Tauri](https://tauri.app/start/prerequisites/)
 per il tuo sistema.
 
 ```bash
-npm install
+npm ci
 npm run tauri dev
 
 # Con un catalogo che sta in una cartella del computer (percorso assoluto):
 PERSONAL_REGISTRY="<cartella del catalogo>" npm run tauri dev
-# Windows (PowerShell):  $env:PERSONAL_REGISTRY="<cartella del catalogo>"; npm run tauri dev
 ```
 
 Senza `PERSONAL_REGISTRY` l'app usa i repository elencati nelle Impostazioni
@@ -55,7 +159,7 @@ Altri comandi:
 | Comando | Cosa fa |
 | --- | --- |
 | `npm run dev` | Solo l'interfaccia nel browser, con un backend finto. Comodo per lavorare sulla grafica. Il catalogo è la prima cartella indicata in `PERSONAL_REGISTRY`; senza, è vuoto. |
-| `npm run tauri build` | Crea il programma installabile per il sistema su cui lo esegui. |
+| `npm run release:linux` | Crea i pacchetti `.deb` e `.rpm` per Linux (vedi «Costruire una versione»). |
 | `npm run test:core` | Esegue i test del backend. |
 
 ### Android
@@ -68,7 +172,7 @@ le variabili `ANDROID_HOME`, `NDK_HOME` e `JAVA_HOME`, e i target Rust:
 rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 npm run tauri android dev                # sul telefono collegato o sull'emulatore
 npm run tauri android build -- --debug --apk --target x86_64   # un APK di prova per l'emulatore
-npm run tauri android build -- --apk     # l'APK per tutte le architetture, firmato se c'è la chiave
+npm run release:android                  # l'APK per tutte le architetture, firmato se c'è la chiave
 ```
 
 Il progetto Android è in `src-tauri/gen/android` (lo ha creato `tauri android init`: non
@@ -90,14 +194,39 @@ volta con `keytool -genkeypair -keystore <file>.jks -keyalg RSA -keysize 2048 -v
 installata, quindi va tenuta anche in un backup.
 
 `keystore.properties` segue le regole dei file `.properties` di Java: una `\` inizia una
-sequenza di escape, quindi va scritta `\\` (nei percorsi `/` va bene anche su Windows).
-Ogni APK nuovo vuole anche una `version` più alta in `src-tauri/tauri.conf.json`, da cui
-Android prende `versionCode`: un telefono non installa un aggiornamento con un numero
-uguale o più basso.
+sequenza di escape, quindi va scritta `\\`. Ogni APK nuovo vuole anche una `version` più alta
+in `src-tauri/tauri.conf.json`, da cui Android prende `versionCode`: un telefono non installa
+un aggiornamento con un numero uguale o più basso.
 
-Su Android l'app è stata provata **solo in un emulatore** (Android 17), mai su un telefono
-vero né su versioni precedenti di Android: funzionano il catalogo, l'installazione e
-l'uso delle skill, le Impostazioni, il Profilo e il backup dei dati.
+L'app è stata provata su Android 17, nell'emulatore e su un telefono vero, e su Android 11
+nell'emulatore: funzionano il catalogo, l'installazione e l'uso delle skill, le
+Impostazioni, il Profilo e il backup dei dati.
+
+### Costruire una versione
+
+```bash
+npm ci
+npm run release:linux      # su Linux: .deb e .rpm in target/release/bundle/
+npm run release:android    # l'APK universale in src-tauri/gen/android/app/build/outputs/apk/
+```
+
+Tutti e due i comandi costruiscono il codice Rust con `--locked`, quindi con esattamente i
+crate di `Cargo.lock`. L'interfaccia si costruisce con i pacchetti di `node_modules`:
+esattamente quelli di `package-lock.json` se li hai installati con `npm ci`. Android non ha un
+lockfile: le librerie sono dichiarate con versioni fisse in `build.gradle.kts`, le versioni di
+ciò da cui dipendono le sceglie Gradle, e lo scaricamento di Gradle si controlla con il suo
+sha256. I comandi sostituiscono anche, in ciò che scrive il compilatore Rust, le cartelle
+della macchina che costruisce (la cartella di questo repository, quella di Cargo, quella di
+rustup e la cartella di build, se Cargo la mette altrove) con nomi neutri, così quei percorsi
+non portano la tua cartella personale né il tuo nome utente. Altri strumenti possono scrivere
+comunque un percorso: cerca la tua cartella personale in un pacchetto prima di condividerlo. Le
+cartelle si leggono dalla macchina mentre costruisce (`CARGO_HOME` e `RUSTUP_HOME`, o i loro
+valori predefiniti): non c'è nulla da configurare. I comandi si fermano se è impostata
+`RUSTFLAGS` o `CARGO_ENCODED_RUSTFLAGS`, anche vuota, perché sostituirebbe le opzioni che lo
+fanno. Le build di sviluppo tengono i percorsi veri, che rendono più leggibili gli errori.
+
+I pacchetti per Linux funzionano solo su sistemi recenti almeno quanto quello che li
+costruisce, per glibc e WebKitGTK.
 
 ## Com'è fatto
 
@@ -122,6 +251,8 @@ src/                   Interfaccia (React)
   lib/mock.ts          Backend finto per l'anteprima nel browser
   avatar/              La mascotte 3D costruita in codice
 public/__sdk__/sdk.js  L'SDK che le skill includono
+src/licenses/          Le licenze di terzi mostrate in Impostazioni › «Licenze»
+scripts/release-build.mjs  Le build di rilascio, senza i percorsi della macchina
 ```
 
 ## Come sono isolate le skill
@@ -132,17 +263,18 @@ Le skill sono codice scaricato, quindi l'app non si fida:
    ha un'origine tutta sua, non vede la pagina dell'app, non ha `localStorage` e non può
    cambiare pagina alla finestra.
 2. **Niente rete diretta.** I file della skill arrivano con una Content-Security-Policy che
-   blocca ogni connessione, tranne immagini e media dagli host del manifest. La skill chiede all'app (`personal.net.fetch`) e il backend
-   accetta solo https verso gli host elencati nel manifest, reindirizzamenti compresi.
-   Anche per aprire una pagina nel browser la skill deve chiedere all'app
+   blocca ogni connessione, tranne immagini e media dagli host del manifest (per ciò che
+   non copre, vedi «Limiti noti»). La skill chiede all'app (`personal.net.fetch`) e il
+   backend accetta solo https verso gli host elencati nel manifest, reindirizzamenti
+   compresi. Anche per aprire una pagina nel browser la skill deve chiedere all'app
    (`personal.app.openExternal`): vale solo per gli stessi host, e ogni volta l'app ti
    chiede conferma mostrando l'indirizzo.
 3. **Permessi dal manifest approvato.** All'installazione l'app salva il manifest del catalogo;
    i controlli si fanno su quello, non su ciò che la skill dichiara mentre gira.
 4. **Chiave di sessione.** I comandi del backend che leggono o cambiano dati chiedono una
-   chiave consegnata una sola volta alla pagina principale. Il motore web non sempre distingue le richieste di un riquadro da
-   quelle della pagina (su Linux e sui sistemi Android meno recenti non lo fa), e questa
-   chiave è ciò che tiene comunque fuori le skill.
+   chiave consegnata una sola volta alla pagina principale. Il motore web non sempre
+   distingue le richieste di un riquadro da quelle della pagina (su Linux e sui sistemi
+   Android meno recenti non lo fa), e questa chiave è ciò che tiene comunque fuori le skill.
 5. **File verificati.** Ogni file scaricato deve corrispondere per dimensione e sha256 a
    `index.json`; altrimenti l'installazione si annulla e resta la versione precedente.
 6. **Impostazioni disegnate dall'app.** Una skill dichiara le sue impostazioni nel manifest;
@@ -161,6 +293,24 @@ Chi controlla un repository controlla comunque quali skill arrivano e con quali 
 e, con gli aggiornamenti automatici accesi, quando gira una versione nuova di una skill
 installata (sempre dentro i permessi che hai già approvato): proteggi il tuo (ramo `main` protetto, niente collaboratori di cui non ti fidi) e aggiungi
 repository di altri solo se ti fidi di chi li cura.
+
+## Licenze di terzi
+
+Personal contiene componenti open source: i crate Rust del backend, i pacchetti JavaScript
+dell'interfaccia, le librerie di Android e due caratteri. Nomi, versioni, licenze e testi
+delle licenze sono nell'app (Impostazioni › «Licenze»), in [`src/licenses/`](src/licenses/)
+e, per ogni versione, in `personal-<versione>-third-party-licenses.txt`. I pacchetti per
+Linux installano l'elenco anche in `/usr/share/doc/personal/` (`.deb`) e
+`/usr/share/licenses/personal/` (`.rpm`).
+
+## Contribuire
+
+Le issue sono benvenute: errori, domande, idee. Le pull request di altri per ora non si
+accettano, perché il progetto cambia ancora in fretta e lo rivede una persona sola: se hai
+una correzione o un'idea, apri una issue e descrivila lì.
+
+I problemi di sicurezza passano da una segnalazione privata, non da una issue: vedi
+[SECURITY.it.md](SECURITY.it.md).
 
 ## Licenza
 

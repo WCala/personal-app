@@ -20,10 +20,11 @@ base64 = "0.22"
 # 0.10.0 accende ring); tokio per I/O asincrono, tempi, sincronizzazione e (fase 3) la rete.
 snow = { version = "0.10", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "time", "sync", "macros", "rt", "net"] }
-# La stessa versione che porta snow: epoca, generazioni e segreto del codice.
+# Epoch, generations and the pairing-code secret. Since snow 0.10.3 (getrandom 0.4) this is
+# no longer snow's version, only ours.
 getrandom = "0.3"
-# Già nell'albero (da snow); la versione segue il lockfile: il MAC con chiave di BLAKE2s per
-# le etichette della ricerca in rete (fase 3).
+# Keyed BLAKE2s MAC for the discovery labels (phase 3). Since snow 0.10.3 (blake2 0.11) this
+# is no longer snow's version, only ours.
 blake2 = { version = "0.10.6", default-features = false }
 # Already in the tree (from snow, curve25519-dalek, digest); the version follows the
 # lockfile: constant-time comparison of the search labels (`sync/discovery.rs`).
