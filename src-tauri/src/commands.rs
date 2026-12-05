@@ -1331,7 +1331,7 @@ mod tests {
     fn open_external_form() {
         assert_eq!(external_link("https://github.com/WCala/personal-skills").unwrap().as_str(), "https://github.com/WCala/personal-skills");
         for bad in ["http://www.personal-prova.invalid/", "https://u:p@www.personal-prova.invalid/", "https://www.personal-prova.invalid:8443/",
-            "https://192.168.1.1/", "https://nas.local/", "file:///etc/passwd", "javascript:alert(1)", "mailto:a@personal-prova.invalid"] {
+            "https://192.168.1.1/", "https://nas.local/", "https://router/", "file:///etc/passwd", "javascript:alert(1)", "mailto:a@personal-prova.invalid"] {
             assert_eq!(
                 external_link(bad).unwrap_err().to_string(),
                 "Link non aperto: Personal apre solo pagine https con un nome di sito, senza utente, password o porta.",

@@ -42,7 +42,7 @@ pub fn host_allowed(host: &str, allow: &[String]) -> bool {
 /// The form every web address must have before Personal opens it or asks for it: https only,
 /// no user, password or port, and a name as host: never an IP address (in any of the forms
 /// `url` reads as one) nor a name of this machine or of the home network
-/// (`registry::is_local_domain`). Every refusal has code `address`.
+/// (`registry::is_local_domain`, or a name of one word). Every refusal has code `address`.
 pub fn check_form(raw: &str) -> Result<Url> {
     let address = |e: Error| e.coded(NetCode::Address);
     let url = Url::parse(raw).map_err(|_| address(Error::invalid("URL non valido")))?;
@@ -53,7 +53,8 @@ pub fn check_form(raw: &str) -> Result<Url> {
         return Err(address(Error::Permission("URL con credenziali o porta non ammessi".into())));
     }
     match url.host() {
-        Some(url::Host::Domain(d)) if crate::registry::is_local_domain(d) => {
+        // A name without a dot (`router`) is one of the home network too.
+        Some(url::Host::Domain(d)) if crate::registry::is_local_domain(d) || !d.trim_end_matches('.').contains('.') => {
             Err(address(Error::Permission("sono ammessi solo nomi di dominio pubblici".into())))
         }
         Some(url::Host::Domain(_)) => Ok(url),
@@ -384,6 +385,9 @@ mod tests {
             ("https://router.lan./", "sono ammessi solo nomi di dominio pubblici"),
             ("https://casa.home.arpa/", "sono ammessi solo nomi di dominio pubblici"),
             ("https://db.internal/", "sono ammessi solo nomi di dominio pubblici"),
+            // A name of one word is a name of the home network.
+            ("https://router/", "sono ammessi solo nomi di dominio pubblici"),
+            ("https://nas./", "sono ammessi solo nomi di dominio pubblici"),
             ("non un url", "URL non valido"),
         ] {
             let err = check_form(bad).unwrap_err();

@@ -95,16 +95,18 @@ fn drop_credentials(store: &Store) -> Result<()> {
             }
         }
     }
+    // `pointer_mut`, not an index: a document of another shape is skipped, never a panic.
+    let clean_at = |data: &mut Value, at: &str| data.pointer_mut(at).is_some_and(|v| clean(v));
     for d in store.list(NS_APP, "origins", None, None)? {
         let mut data = d.data;
-        if clean(&mut data["source"]) {
+        if clean_at(&mut data, "/source") {
             store.put(NS_APP, "origins", &d.id, &data)?;
         }
     }
     for d in store.list(NS_LOCAL, "installed", None, None)? {
         let mut data = d.data;
-        let label = clean(&mut data["source"]["label"]);
-        let home = clean(&mut data["source"]["home"]);
+        let label = clean_at(&mut data, "/source/label");
+        let home = clean_at(&mut data, "/source/home");
         if label || home {
             store.put(NS_LOCAL, "installed", &d.id, &data)?;
         }
@@ -287,6 +289,9 @@ mod tests {
         store.put(NS_APP, "origins", "altra", &json!({ "source": "a/b" })).unwrap();
         store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova", "source": { "label": with, "home": null } })).unwrap();
         store.put(NS_LOCAL, "installed", "altra", &json!({ "id": "altra", "source": { "label": "a/b", "home": "https://github.com/a/b" } })).unwrap();
+        // Documents of another shape (the origins travel with the sync) are skipped, never a panic.
+        store.put(NS_APP, "origins", "testo", &json!("solo testo")).unwrap();
+        store.put(NS_LOCAL, "installed", "testo", &json!({ "id": "testo", "source": "solo testo" })).unwrap();
         let before = |ns, c, id| store.get(ns, c, id).unwrap().unwrap().updated;
         let untouched = (before(NS_APP, "origins", "altra"), before(NS_LOCAL, "installed", "altra"));
 
