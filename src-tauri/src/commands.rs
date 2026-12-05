@@ -2271,12 +2271,13 @@ mod tests {
 
     /// A catalog view with the one skill `prova` at `version`, read as `signing`, from a catalog
     /// folder that does not need to exist.
-    fn view_with(label: &str, version: &str, signing: Signing) -> CatalogView {
+    /// A catalog of one skill: `text` stands for the sha256 of its entry's text.
+    fn view_with(label: &str, version: &str, text: char, signing: Signing) -> CatalogView {
         let registry = Arc::new(Registry::new(personal_core::registry::Source::parse(label).unwrap()).unwrap());
         let entry = IndexEntry {
             manifest: serde_json::from_value(json!({ "id": "prova", "name": "Prova", "version": version })).unwrap(),
             files: Vec::new(),
-            text_sha256: "e".repeat(64),
+            text_sha256: text.to_string().repeat(64),
         };
         let skill = personal_core::catalog::CatalogEntry { source: 0, entry, origin_changed: None };
         CatalogView {
@@ -2297,7 +2298,7 @@ mod tests {
         install_at(&state, &dir, "1.0.0");
         state.store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova", "version": "1.0.0", "source": { "label": label } })).unwrap();
         let plan = |signing: Signing| {
-            let view = view_with(&label, "1.1.0", signing);
+            let view = view_with(&label, "1.1.0", 'e', signing);
             update_plan(&state, &view.merged.skills[0], &view.repos[0], &view.signing[0])
         };
         assert_eq!(plan(Signing::Signed { key: "K".into() }), UpdatePlan::Auto);
@@ -2310,21 +2311,17 @@ mod tests {
     // Known problem 1: only the entry the card showed is installed.
     #[test]
     fn install_needs_same_fingerprint() {
-        let view = view_with("/catalogo", "1.0.0", Signing::Signed { key: "K".into() });
+        let view = view_with("/catalogo", "1.0.0", 'e', Signing::Signed { key: "K".into() });
         let skill = &view.merged.skills[0];
         let shown = fingerprint(&view, skill);
         assert!(check_fingerprint(&view, skill, Some(&shown), false).is_ok());
         // Another entry text, another key, or the same text from an unsigned read: changed.
         for other in [
-            view_with("/catalogo", "1.0.1", Signing::Signed { key: "K".into() }),
-            view_with("/catalogo", "1.0.0", Signing::Signed { key: "L".into() }),
-            view_with("/catalogo", "1.0.0", Signing::Unsigned),
-            view_with("/altro", "1.0.0", Signing::Signed { key: "K".into() }),
+            view_with("/catalogo", "1.0.0", 'f', Signing::Signed { key: "K".into() }),
+            view_with("/catalogo", "1.0.0", 'e', Signing::Signed { key: "L".into() }),
+            view_with("/catalogo", "1.0.0", 'e', Signing::Unsigned),
+            view_with("/altro", "1.0.0", 'e', Signing::Signed { key: "K".into() }),
         ] {
-            let mut other = other;
-            if other.merged.skills[0].entry.manifest.version == "1.0.1" {
-                other.merged.skills[0].entry.text_sha256 = "f".repeat(64);
-            }
             let error = check_fingerprint(&other, &other.merged.skills[0], Some(&shown), false).unwrap_err();
             assert!(matches!(error, Error::CatalogChanged(_)));
             assert_eq!(serde_json::to_value(&error).unwrap()["code"], "catalog_changed");
