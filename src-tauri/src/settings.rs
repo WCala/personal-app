@@ -59,6 +59,48 @@ fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::res
 pub fn migrate(store: &Store) -> Result<()> {
     if SPLIT {
         store.migrate_settings()?;
+        drop_credentials(store)?;
+    }
+    Ok(())
+}
+
+/// Catalog addresses saved with a user or a password, before Personal refused them (known
+/// problem 5), rewritten without: in the list of this device, in the provenance of each skill
+/// (`app/origins`, which travels) and in its record (`local/installed`, whose label updates and
+/// «Reinstalla» compare with the catalog's). Without the last two, a skill would look bound to
+/// another repository. At every start; it writes only what still has them. Linux and Android.
+fn drop_credentials(store: &Store) -> Result<()> {
+    use personal_core::registry::{has_credentials, without_credentials};
+    let clean = |v: &mut Value| match v.as_str() {
+        Some(t) if has_credentials(t) => {
+            *v = json!(without_credentials(t));
+            true
+        }
+        _ => false,
+    };
+    if let Some(mut doc) = store.get(NS_LOCAL, "settings", "registries")?.map(|d| d.data) {
+        if let Some(entries) = doc.get_mut("value").and_then(Value::as_array_mut) {
+            if entries.iter_mut().map(clean).fold(false, |a, b| a | b) {
+                // The same catalog may now be there twice: the first one stays.
+                let mut seen = std::collections::HashSet::new();
+                entries.retain(|e| seen.insert(e.clone()));
+                store.put(NS_LOCAL, "settings", "registries", &doc)?;
+            }
+        }
+    }
+    for d in store.list(NS_APP, "origins", None, None)? {
+        let mut data = d.data;
+        if clean(&mut data["source"]) {
+            store.put(NS_APP, "origins", &d.id, &data)?;
+        }
+    }
+    for d in store.list(NS_LOCAL, "installed", None, None)? {
+        let mut data = d.data;
+        let label = clean(&mut data["source"]["label"]);
+        let home = clean(&mut data["source"]["home"]);
+        if label || home {
+            store.put(NS_LOCAL, "installed", &d.id, &data)?;
+        }
     }
     Ok(())
 }
@@ -223,6 +265,33 @@ mod tests {
             assert!(store.get(NS_APP, "settings", "appUpdates").unwrap().is_none(), "of this device: never synchronized");
         }
         assert!(serde_json::from_value::<Patch>(json!({ "appUpdates": "sì" })).is_err());
+    }
+
+    // Catalogs saved with a user or a password lose them at start, in the list, in the
+    // provenance and in the record of the installed skill; a second start writes nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn credentials_migrated() {
+        let store = Store::open_in_memory("pc0000000001").unwrap();
+        let with = "http://utente:segreto@127.0.0.1:8796/";
+        let without = "http://127.0.0.1:8796/";
+        store.put(NS_LOCAL, "settings", "registries", &json!({ "value": ["https://u:p@catalogo.personal-prova.invalid/cat", with, "a/b", without] })).unwrap();
+        store.put(NS_APP, "origins", "prova", &json!({ "source": with })).unwrap();
+        store.put(NS_APP, "origins", "altra", &json!({ "source": "a/b" })).unwrap();
+        store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova", "source": { "label": with, "home": null } })).unwrap();
+        store.put(NS_LOCAL, "installed", "altra", &json!({ "id": "altra", "source": { "label": "a/b", "home": "https://github.com/a/b" } })).unwrap();
+        let before = |ns, c, id| store.get(ns, c, id).unwrap().unwrap().updated;
+        let untouched = (before(NS_APP, "origins", "altra"), before(NS_LOCAL, "installed", "altra"));
+
+        migrate(&store).unwrap();
+        assert_eq!(read(&store).unwrap().registries.unwrap(), ["https://catalogo.personal-prova.invalid/cat", without, "a/b"]);
+        assert_eq!(store.get(NS_APP, "origins", "prova").unwrap().unwrap().data["source"], without);
+        assert_eq!(store.get(NS_LOCAL, "installed", "prova").unwrap().unwrap().data["source"], json!({ "label": without, "home": null }));
+        assert_eq!((before(NS_APP, "origins", "altra"), before(NS_LOCAL, "installed", "altra")), untouched);
+
+        let again = (before(NS_LOCAL, "settings", "registries"), before(NS_APP, "origins", "prova"), before(NS_LOCAL, "installed", "prova"));
+        migrate(&store).unwrap();
+        assert_eq!((before(NS_LOCAL, "settings", "registries"), before(NS_APP, "origins", "prova"), before(NS_LOCAL, "installed", "prova")), again);
     }
 
     // On Linux the settings are kept split, and the old ones are migrated.
