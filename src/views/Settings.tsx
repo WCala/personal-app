@@ -7,26 +7,11 @@ import type { AppInfo, Backend, Installed, Settings as SettingsData, SourceStatu
 import Devices from "./Devices";
 import SkillSettings from "./SkillSettings";
 import SyncSkills from "./SyncSkills";
-import Icon from "../components/Icon";
 import { useBack } from "../lib/useBack";
+import LicensesShell from "./LicensesShell";
 
 // Loaded when opened: the page and its data stay out of the first chunk.
 const Licenses = lazy(() => import("./Licenses"));
-
-// Header and body of the licenses page while it loads or when it cannot open.
-function LicensesShell({ onBack, busy, children }: { onBack: () => void; busy?: boolean; children: React.ReactNode }) {
-  return (
-    <section className="page settings licenses" aria-busy={busy}>
-      <header className="settings-head">
-        <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
-          <Icon name="back" />
-        </button>
-        <h1>Licenze</h1>
-      </header>
-      {children}
-    </section>
-  );
-}
 
 // A chunk that fails to load would unmount the whole app: the failure stays on this page.
 class LicensesBoundary extends Component<{ onBack: () => void; children: React.ReactNode }, { failed: boolean }> {
@@ -38,7 +23,7 @@ class LicensesBoundary extends Component<{ onBack: () => void; children: React.R
     if (!this.state.failed) return this.props.children;
     return (
       <LicensesShell onBack={this.props.onBack}>
-        <p className="help" role="alert">
+        <p className="notice is-error" role="alert">
           Non riesco ad aprire la pagina delle licenze. Chiudi l'app e riaprila, poi riprova.
         </p>
       </LicensesShell>
@@ -68,7 +53,8 @@ export default function Settings({ settings, info, backend, installed, onChange,
   const [openSync, setOpenSync] = useState<"devices" | "skills" | null>(null);
   useBack(openSync !== null, () => setOpenSync(null));
   const [openLicenses, setOpenLicenses] = useState(false);
-  useBack(openLicenses, () => setOpenLicenses(false));
+  const closeLicenses = () => setOpenLicenses(false);
+  useBack(openLicenses, closeLicenses);
   // Back from the licenses page the focus returns to its button.
   const wasLicenses = useRef(false);
   useEffect(() => {
@@ -158,15 +144,15 @@ export default function Settings({ settings, info, backend, installed, onChange,
 
   if (openLicenses)
     return (
-      <LicensesBoundary onBack={() => setOpenLicenses(false)}>
+      <LicensesBoundary onBack={closeLicenses}>
         <Suspense
           fallback={
-            <LicensesShell onBack={() => setOpenLicenses(false)} busy>
+            <LicensesShell onBack={closeLicenses} busy>
               <p className="help">Carico le licenze…</p>
             </LicensesShell>
           }
         >
-          <Licenses onBack={() => setOpenLicenses(false)} />
+          <Licenses onBack={closeLicenses} />
         </Suspense>
       </LicensesBoundary>
     );

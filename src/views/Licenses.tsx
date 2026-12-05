@@ -1,32 +1,42 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import Icon from "../components/Icon";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import LicensesShell from "./LicensesShell";
 import licensesUrl from "../licenses/third-party.json?url";
 import { componentLabel, isLicenseData, licenseCount, countComponents, type License, type LicenseData } from "../lib/licenses";
 
 type State = { kind: "loading" } | { kind: "error" } | { kind: "ready"; data: LicenseData };
 
-// The text goes in the DOM only while the box is open: the whole list is about 540 KB.
-function LicenseText({ label, text }: { label: string; text: string }) {
+// The content goes in the DOM only while the box is open: the whole list is about 540 KB.
+function LazyDetails({ className, summary, children }: { className: string; summary: ReactNode; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
-    <details className="license-text" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>{label}</summary>
-      {open && <pre>{text}</pre>}
+    <details className={className} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>{summary}</summary>
+      {open && children}
     </details>
   );
 }
 
+function LicenseText({ label, text }: { label: string; text: string }) {
+  return (
+    <LazyDetails className="license-text" summary={label}>
+      <pre>{text}</pre>
+    </LazyDetails>
+  );
+}
+
 function LicenseBox({ license }: { license: License }) {
-  const [open, setOpen] = useState(false);
   const n = licenseCount(license);
   return (
-    <details className="license" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>
-        <span className="license-name">{license.name}</span>
-        <span className="license-count">{n === 1 ? "1 componente" : `${n} componenti`}</span>
-      </summary>
-      {open && (
+    <LazyDetails
+      className="license"
+      summary={
         <>
+          <span className="license-name">{license.name}</span>
+          <span className="license-count">{n === 1 ? "1 componente" : `${n} componenti`}</span>
+        </>
+      }
+    >
+      <>
           {license.weakCopyleft && (
             <p className="help">Copyleft debole: il codice sorgente di questi componenti si scarica dall'indirizzo scritto accanto a ciascuno.</p>
           )}
@@ -43,9 +53,8 @@ function LicenseBox({ license }: { license: License }) {
               <LicenseText label="Leggi il testo" text={t.text} />
             </div>
           ))}
-        </>
-      )}
-    </details>
+      </>
+    </LazyDetails>
   );
 }
 
@@ -73,15 +82,7 @@ export default function Licenses({ onBack }: { onBack: () => void }) {
 
   const data = state.kind === "ready" ? state.data : null;
   return (
-    <section className="page settings licenses" aria-busy={state.kind === "loading"}>
-      <header className="settings-head">
-        <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
-          <Icon name="back" />
-        </button>
-        <h1 ref={title} tabIndex={-1}>
-          Licenze
-        </h1>
-      </header>
+    <LicensesShell onBack={onBack} busy={state.kind === "loading"} titleRef={title}>
 
       {state.kind === "loading" && <p className="help">Carico le licenze…</p>}
       {state.kind === "error" && (
@@ -121,6 +122,6 @@ export default function Licenses({ onBack }: { onBack: () => void }) {
           )}
         </>
       )}
-    </section>
+    </LicensesShell>
   );
 }

@@ -372,7 +372,8 @@ code {
   background: var(--accent);
 }
 
-.update-bar summary {
+.update-bar summary,
+.license-text > summary {
   width: fit-content;
   padding: 2px 4px;
   margin-left: -4px;
@@ -1916,19 +1917,6 @@ select {
   font-size: 14px;
 }
 
-.license-text > summary {
-  width: fit-content;
-  padding: 2px 4px;
-  margin-left: -4px;
-  border-radius: 8px;
-  color: var(--ink);
-  font-weight: 600;
-  text-decoration: underline;
-  text-decoration-color: var(--accent);
-  text-underline-offset: 3px;
-  cursor: pointer;
-}
-
 .license-text {
   margin: 8px 0;
 }
@@ -1951,12 +1939,8 @@ select {
   margin: 10px 0;
   font-family: var(--body);
   font-size: 14px;
-  line-height: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  background: none;
-  border: 0;
-  padding: 0;
 }
 
 @media (forced-colors: active) {

@@ -3,7 +3,7 @@
 export type Component = {
   name: string;
   version: string;
-  kind: "crate" | "npm" | "android" | "toolchain" | "embedded";
+  kind: (typeof KINDS)[number];
   in?: string;
   source?: string;
   via?: string;
@@ -21,7 +21,7 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 const isString = (value: unknown): value is string => typeof value === "string";
 const isArrayOf = (value: unknown, check: (item: unknown) => boolean): boolean => Array.isArray(value) && value.every(check);
 
-const KINDS = ["crate", "npm", "android", "toolchain", "embedded"];
+const KINDS = ["crate", "npm", "android", "toolchain", "embedded"] as const;
 const isOptionalString = (value: unknown): boolean => value === undefined || isString(value);
 
 const isComponent = (value: unknown): boolean =>
@@ -29,7 +29,7 @@ const isComponent = (value: unknown): boolean =>
   isString(value.name) &&
   isString(value.version) &&
   isString(value.kind) &&
-  KINDS.includes(value.kind) &&
+  (KINDS as readonly string[]).includes(value.kind) &&
   isOptionalString(value.in) &&
   isOptionalString(value.source) &&
   isOptionalString(value.via);
