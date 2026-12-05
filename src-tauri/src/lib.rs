@@ -149,6 +149,7 @@ pub fn run() {
             commands::catalog_list,
             commands::catalog_detail,
             commands::catalog_icon,
+            commands::catalog_trust_key,
             commands::installed_list,
             commands::skill_install,
             commands::skills_update,

@@ -342,7 +342,7 @@ mod tests {
             "id": "prova", "name": "Prova", "version": "1.2.0"
         }))
         .unwrap();
-        IndexEntry { manifest, files: list }
+        IndexEntry { manifest, files: list, text_sha256: String::new() }
     }
 
     #[tokio::test]

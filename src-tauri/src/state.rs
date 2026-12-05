@@ -42,6 +42,8 @@ pub enum Repo {
 /// L'ultimo catalogo composto: serve a ritrovare da quale repository arriva una skill.
 pub struct CatalogView {
     pub repos: Vec<Arc<Registry>>,
+    /// How each of `repos` was read (`Registry::index`), same order.
+    pub signing: Vec<personal_core::registry::Signing>,
     pub merged: Merged,
     pub labels: Vec<String>,
     /// Chi cura ciascun repository, se lo dichiara.
