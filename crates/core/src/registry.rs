@@ -307,8 +307,8 @@ impl Index {
             maintainer: Option<String>,
             // Each entry as text, read below one at a time with `safe_json`: read as a `Value`
             // here, `serde_json` would expand its reserved key. Since serde_json 1.0.157 an
-            // entry with that key already fails here, and with it the whole index; `safe_json`
-            // stays as the second defense.
+            // entry with that key as the first key of an object already fails here, and with it
+            // the whole index; anywhere else in an object only `safe_json` refuses the key.
             #[serde(default)]
             skills: Vec<Box<serde_json::value::RawValue>>,
         }
@@ -331,7 +331,8 @@ impl Index {
             ..Default::default()
         };
         let mut ids = std::collections::HashSet::new();
-        // A wrong entry does not hide the others; one with the reserved key does, see `skills`.
+        // A wrong entry does not hide the others; one with the reserved key as the first key of
+        // an object does, see `skills`.
         for text in raw.skills {
             let value = match crate::safe_json::from_str(text.get()) {
                 Ok(value) => value,
@@ -877,10 +878,28 @@ mod tests {
         ]);
     }
 
-    // An entry with the reserved key of `serde_json`, wherever the key is and however it is
-    // written, makes the whole index unreadable: since serde_json 1.0.157 the library refuses
-    // it while it keeps the entry as text, before `safe_json` (which stays as a second
-    // defense). The same index with an innocuous key in its place is read, with «buona».
+    // An entry that `safe_json` refuses (here: nested deeper than its limit, which serde_json
+    // does not check while it keeps the entry as text) is skipped, and the others are read.
+    #[test]
+    fn deep_entry_skipped() {
+        let sha = "a".repeat(64);
+        let files = format!(r#"[{{"path": "index.html", "sha256": "{sha}", "size": 10}}]"#);
+        let deep = format!("{}{}", "[".repeat(110), "]".repeat(110));
+        let json = format!(
+            r#"{{"schema": 1, "skills": [
+                {{"id": "profonda", "name": "Profonda", "version": "1.0.0", "provides": {deep}, "files": {files}}},
+                {{"id": "buona", "name": "Buona", "version": "1.0.0", "files": {files}}}
+            ]}}"#
+        );
+        let index = Index::parse(json.as_bytes()).unwrap();
+        assert_eq!(index.skills.iter().map(|s| s.manifest.id.as_str()).collect::<Vec<_>>(), ["buona"]);
+        assert_eq!(index.skipped, ["?: Dati non validi: valore troppo annidato"]);
+    }
+
+    // An entry with the reserved key of `serde_json` as the first key of an object, wherever
+    // that object is and however the key is written, makes the whole index unreadable: since
+    // serde_json 1.0.157 the library refuses it while it keeps the entry as text, before
+    // `safe_json`. The same index with an innocuous key in its place is read, with «buona».
     #[test]
     fn reserved_key_entry() {
         let sha = "a".repeat(64);
@@ -904,6 +923,25 @@ mod tests {
             assert!(Index::parse(index(bad).as_bytes()).is_err(), "{bad}");
             let read = Index::parse(index(fine).as_bytes()).unwrap();
             assert!(read.skills.iter().any(|s| s.manifest.id == "buona"), "{fine}");
+        }
+    }
+
+    // The library checks only the first key of an object: after another key, the reserved key
+    // reaches `safe_json`, which skips the entry; the others are read.
+    #[test]
+    fn reserved_key_later_entry() {
+        let key = crate::safe_json::RAW_VALUE_KEY;
+        let escaped = r"\u0024serde_json::private::RawValue";
+        let good = serde_json::json!({"id": "buona", "name": "Buona", "version": "1.0.0",
+            "files": [{"path": "index.html", "sha256": "a".repeat(64), "size": 10}]});
+        for bad in [
+            format!(r#"{{"id":"x","name":"X","version":"1.0.0","files":[],"{key}":"[1]"}}"#),
+            format!(r#"{{"id":"x","name":"X","version":"1.0.0","files":[],"x":{{"a":1,"{escaped}":"[1]"}}}}"#),
+            format!(r#"{{"id":"x","name":"X","version":"1.0.0","provides":[{}{{"a":1,"{key}":"1"}}{}],"files":[]}}"#, "[".repeat(60), "]".repeat(60)),
+        ] {
+            let index = Index::parse(format!(r#"{{"schema":1,"skills":[{good},{bad}]}}"#).as_bytes()).unwrap();
+            assert_eq!(index.skills.iter().map(|s| s.manifest.id.as_str()).collect::<Vec<_>>(), ["buona"], "{bad}");
+            assert_eq!(index.skipped, ["?: Dati non validi: chiave riservata"], "{bad}");
         }
     }
 
