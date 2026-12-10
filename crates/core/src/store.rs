@@ -37,6 +37,10 @@ pub const SETTINGS_DOC: &str = "main";
 /// gives while it runs (`settings::with_options`): a document apart, so a list saved by one
 /// device does not overwrite a value chosen on another.
 pub const SETTINGS_OPTIONS_DOC: &str = "opzioni";
+/// In `local`, one document per skill (its id): the values of the settings it declares with
+/// `"scope": "device"` (`settings::with_value_on`). Never synchronized, never exported; it goes
+/// with the skill's data (`Store::drop_skill_data`).
+pub const DEVICE_SETTINGS: &str = "deviceSettings";
 
 /// Le raccolte che iniziano con `_` sono dell'app: una skill non le scrive con `storage`,
 /// altrimenti salterebbe i controlli fatti sul manifest.
@@ -237,6 +241,11 @@ fn once_done(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
     }
     conn.execute("INSERT INTO meta (key, value) VALUES (?1, '1')", [key])?;
     Ok(false)
+}
+
+/// How many documents of namespace `ns` are alive.
+fn live_in(conn: &Connection, ns: &str) -> rusqlite::Result<usize> {
+    conn.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get::<_, i64>(0)).map(|n| n as usize)
 }
 
 /// Da chiamare prima di cancellare righe: mette da parte l'ultimo numero d'ordine.
@@ -522,11 +531,25 @@ impl Store {
     pub fn drop_namespace(&self, ns: &str) -> Result<usize> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let live: i64 = tx.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
-        keep_seq(&tx)?;
-        tx.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
+        let live = live_in(&tx, ns)?;
+        drop_ns(&tx, ns)?;
         tx.commit()?;
-        Ok(live as usize)
+        Ok(live)
+    }
+
+    /// The data of skill `id` and its device settings, physically and in one transaction, as
+    /// `drop_namespace`: every place that wipes a skill's data comes here («Elimina anche i
+    /// dati», the reset of `resetDataBelow` and its finishing). Returns how many documents of
+    /// the skill's namespace were alive.
+    pub fn drop_skill_data(&self, id: &str) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let ns = skill_ns(id);
+        let live = live_in(&tx, &ns)?;
+        drop_ns(&tx, &ns)?;
+        tx.execute("DELETE FROM docs WHERE ns=?1 AND collection=?2 AND id=?3", [NS_LOCAL, DEVICE_SETTINGS, id])?;
+        tx.commit()?;
+        Ok(live)
     }
 
     /// Le skill installate sono di ogni dispositivo: le prime versioni le tenevano in
@@ -841,6 +864,27 @@ mod tests {
         assert_eq!(rest.iter().map(|c| c.ns.as_str()).collect::<Vec<_>>(), ["skill:y", "app"]);
         // Ripeterlo non fa danni.
         assert_eq!(s.drop_namespace("skill:x").unwrap(), 0);
+    }
+
+    // The data of a skill and its device settings go together; nothing else does.
+    #[test]
+    fn drop_skill_data_both() {
+        let s = Store::open_in_memory("a").unwrap();
+        s.put("skill:x", "c", "1", &json!(1)).unwrap();
+        s.put("skill:x", SETTINGS_COLLECTION, SETTINGS_DOC, &json!({})).unwrap();
+        s.put(NS_LOCAL, DEVICE_SETTINGS, "x", &json!({ "swipe": true })).unwrap();
+        s.put(NS_LOCAL, DEVICE_SETTINGS, "y", &json!({ "swipe": false })).unwrap();
+        s.put(NS_LOCAL, "installed", "x", &json!({})).unwrap();
+        s.put("skill:y", "c", "1", &json!(1)).unwrap();
+        assert_eq!(s.drop_skill_data("x").unwrap(), 2);
+        assert!(s.get("skill:x", "c", "1").unwrap().is_none());
+        assert!(s.get(NS_LOCAL, DEVICE_SETTINGS, "x").unwrap().is_none());
+        assert!(s.get(NS_LOCAL, DEVICE_SETTINGS, "y").unwrap().is_some());
+        assert!(s.get(NS_LOCAL, "installed", "x").unwrap().is_some());
+        assert!(s.get("skill:y", "c", "1").unwrap().is_some());
+        // No tombstone left behind, here or in `local`.
+        assert!(rows(&s).iter().all(|r| !(r.0 == "skill:x" || (r.1 == DEVICE_SETTINGS && r.2 == "x"))));
+        assert_eq!(s.drop_skill_data("x").unwrap(), 0);
     }
 
     /// Tutte le righe, lapidi e `local` compresi, così come sono nell'archivio.

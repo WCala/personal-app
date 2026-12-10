@@ -1165,3 +1165,26 @@ async fn conflict_over_receive_merge_hint() {
     pc.set_skill_sync("note", true, Sorgente::Unisci).unwrap();
     assert!(!pc.skill_shares().unwrap()[0].in_ricezione);
 }
+
+// A device setting never travels: after a full replacement from the phone, the PC has the
+// skill's data and its normal settings, and not one byte of the phone's device value.
+#[tokio::test]
+async fn device_settings_stay() {
+    const MARK: &str = "valore-del-dispositivo-7f3a";
+    let (pc, tel) = due_con_note().await;
+    tel.store.put("skill:note", "note", "t", &json!({ "v": 1 })).unwrap();
+    tel.store.put("skill:note", "_impostazioni", "main", &json!({ "tema": "scuro" })).unwrap();
+    tel.store.put(NS_LOCAL, crate::store::DEVICE_SETTINGS, "note", &json!({ "swipe": MARK })).unwrap();
+    tel.set_skill_sync("note", true, Sorgente::Qui).unwrap();
+    for _ in 0..3 {
+        sync(&pc, &tel, "tel000000001").await;
+    }
+    assert_eq!(riga(&pc, "note").fase, stato::Fase::Completo);
+    assert_eq!(ids(&pc), ["t"], "the skill's data did travel");
+    assert!(pc.store.get("skill:note", "_impostazioni", "main").unwrap().is_some());
+    let everything: Vec<String> = pc.store.conn().prepare("SELECT ns || collection || id || data FROM docs").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert!(everything.iter().all(|row| !row.contains(MARK)), "the device value reached the PC");
+    // The pages the phone sends for the skill do not carry it either.
+    let page = data::page_full(&tel.store.conn(), "skill:note", None, 1000, 1 << 20).unwrap();
+    assert!(!format!("{:?}", page.items).contains(MARK));
+}

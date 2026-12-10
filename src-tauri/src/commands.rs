@@ -12,7 +12,7 @@ use personal_core::net::NetRequest;
 use personal_core::settings;
 use personal_core::update::{self, UpdatePlan};
 use personal_core::app_update;
-use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, SETTINGS_COLLECTION, SETTINGS_DOC, SETTINGS_OPTIONS_DOC};
+use personal_core::store::{is_reserved_collection, skill_ns, wall_ms, Doc, ImportMode, ImportOutcome, Store, NS_APP, NS_LOCAL, DEVICE_SETTINGS, SETTINGS_COLLECTION, SETTINGS_DOC, SETTINGS_OPTIONS_DOC};
 use personal_core::{error::NetCode, Error, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -78,6 +78,11 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         "openSkillOnly": OPEN_SKILL_ONLY,
         // Whether the files of the installed skills can be checked here (`skill_verify`).
         "fileCheck": FILE_CHECK,
+        // Whether a setting with "scope": "device" stays on this device (Linux and Android).
+        "deviceSettings": DEVICE_SETTINGS_HOLD,
+        // Whether the settings page of a skill shows its `settingsPages` and «Novità», for
+        // every skill (Linux and Android); elsewhere everything on one page, as before 0.1.6.
+        "settingsPages": SETTINGS_PAGES_HOLD,
         // Whether the app looks for its own updates here, and whether this version is a trial
         // one (`0.y.z`), which may be told about pre-releases too (`app_update.rs`).
         "appUpdates": APP_UPDATES,
@@ -508,7 +513,7 @@ fn swap_and_reset(state: &AppState, id: &str, version: &str, prepared: personal_
         // The lock of an import and of an uninstall: neither must cross the wipe. The data go
         // whatever became of the mark: the skill cannot have opened since the swap.
         let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
-        state.store.drop_namespace(&skill_ns(id))?;
+        state.store.drop_skill_data(id)?;
         state.store.delete(NS_LOCAL, update::PENDING_RESET, id).map(|_| ())
     });
     match done {
@@ -607,6 +612,20 @@ fn record_install(
     state.store.delete(NS_LOCAL, update::KEPT_DATA, &m.id)?;
     state.store.put(NS_APP, "origins", &m.id, &json!({ "source": registry.source().label() }))?;
     notify(app, NS_LOCAL, "installed", &m.id);
+    // The skill is already in place: a key left in `local` is ignored when reading, so a
+    // cleaning that fails does not make the install fail.
+    let moved = {
+        let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        settings_moved_out(&state.store, m).unwrap_or_else(|_e| {
+            #[cfg(debug_assertions)]
+            eprintln!("[settings] {}: device settings not cleaned: {_e}", m.id);
+            false
+        })
+    };
+    if moved {
+        // An open settings page reads the values again; nothing to send to other devices.
+        app.state::<crate::notices::Notices>().changed_on_device(&skill_ns(&m.id), SETTINGS_COLLECTION, Some(SETTINGS_DOC));
+    }
     #[cfg(all(target_os = "linux", debug_assertions))]
     crate::sync::installed(&m.id);
     // The files as they are on disk now, for `skill_verify`. The skill is already in place:
@@ -728,16 +747,24 @@ pub fn skill_update_log(state: State<'_, AppState>, token: String, id: String) -
 }
 
 /// The version a skill was updated to by itself, once: the first opening after the update
-/// shows it, then it is gone.
+/// shows it, then it is gone. Until then Home marks the skill's icon (`updatedByItself` in
+/// the record): the change is announced, so the mark goes without a restart.
 #[tauri::command]
-pub fn skill_update_notice(state: State<'_, AppState>, token: String, id: String) -> Result<Option<String>> {
+pub fn skill_update_notice(app: AppHandle, state: State<'_, AppState>, token: String, id: String) -> Result<Option<String>> {
     state.session.check(&token)?;
-    let Some(mut doc) = state.store.get(NS_LOCAL, "installed", &id)? else { return Ok(None) };
+    let Some(version) = take_update_notice(&state.store, &id)? else { return Ok(None) };
+    notify(&app, NS_LOCAL, "installed", &id);
+    Ok(Some(version))
+}
+
+/// Takes the mark of an automatic update away from the record of `id`, and gives the version.
+fn take_update_notice(store: &Store, id: &str) -> Result<Option<String>> {
+    let Some(mut doc) = store.get(NS_LOCAL, "installed", id)? else { return Ok(None) };
     let Some(record) = doc.data.as_object_mut() else { return Ok(None) };
     if record.remove("updatedByItself").is_none() {
         return Ok(None);
     }
-    state.store.put(NS_LOCAL, "installed", &id, &doc.data)?;
+    store.put(NS_LOCAL, "installed", id, &doc.data)?;
     Ok(doc.data["version"].as_str().map(String::from))
 }
 
@@ -826,7 +853,7 @@ fn forget_skill(store: &Store, id: &str, delete_data: bool) -> Result<()> {
     }
     store.delete(NS_LOCAL, "installed", id)?;
     if delete_data {
-        store.drop_namespace(&skill_ns(id))?;
+        store.drop_skill_data(id)?;
         // Senza più dati, la skill non è più legata a un repository.
         store.delete(NS_APP, "origins", id)?;
         store.delete(NS_LOCAL, update::KEPT_DATA, id)?;
@@ -1180,19 +1207,77 @@ fn storage_delete(store: &Store, ns: &str, p: &StorageParams) -> Result<bool> {
 fn skill_settings_read(store: &Store, manifest: &Manifest, ns: &str) -> Result<Value> {
     let doc = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?;
     let lists = store.get(ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC)?;
-    Ok(Value::Object(settings::values(&manifest.settings, doc.as_ref().map(|d| &d.data), lists.as_ref().map(|d| &d.data))))
+    let device = device_values(store, manifest)?;
+    Ok(Value::Object(settings::values_on(&manifest.settings, doc.as_ref().map(|d| &d.data), device.as_ref(), lists.as_ref().map(|d| &d.data), settings_platform())))
+}
+
+/// Device settings (`"scope": "device"`) only where they can be tried: Linux and Android.
+/// Elsewhere (Windows, untested) such an entry is a normal one, in `_impostazioni/main`.
+const DEVICE_SETTINGS_HOLD: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// Pages inside a skill's settings (`settingsPages`) and «Novità», where they can be tried.
+const SETTINGS_PAGES_HOLD: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// The platform the device settings are read for, or `None` where they do not hold.
+fn settings_platform() -> Option<&'static str> {
+    DEVICE_SETTINGS_HOLD.then(platform)
+}
+
+/// The document of the device settings of the skill `manifest` describes, in `local`: the
+/// place comes from the approved manifest of the skill the call is for, never from the skill.
+fn device_settings(store: &Store, manifest: &Manifest) -> Result<Option<Value>> {
+    Ok(store.get(NS_LOCAL, DEVICE_SETTINGS, &manifest.id)?.map(|d| d.data))
+}
+
+/// The device settings the values are read with: not read at all when no entry of the skill
+/// keeps its value on this device (most skills, and every one on Windows).
+fn device_values(store: &Store, manifest: &Manifest) -> Result<Option<Value>> {
+    if !manifest.settings.iter().any(|s| s.on_device(settings_platform())) {
+        return Ok(None);
+    }
+    device_settings(store, manifest)
 }
 
 /// Scrive una voce, se il manifest approvato la dichiara e il valore supera i controlli, e
-/// restituisce tutti i valori. Nell'archivio vanno solo le voci scelte, non i predefiniti.
+/// restituisce tutti i valori, and whether the value went in the device document rather than
+/// `main`. Nell'archivio vanno solo le voci scelte, non i predefiniti.
 /// Chi chiama tiene `settings_lock`: tra la lettura e la scrittura non deve entrare nessuno.
-fn skill_settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value: Value) -> Result<Value> {
-    let saved = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?;
+fn skill_settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value: Value) -> Result<(Value, bool)> {
+    let saved = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?.map(|d| d.data);
     let lists = store.get(ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC)?;
     let lists = lists.as_ref().map(|d| &d.data);
-    let doc = Value::Object(settings::with_value(&manifest.settings, saved.as_ref().map(|d| &d.data), lists, id, value)?);
-    store.put(ns, SETTINGS_COLLECTION, SETTINGS_DOC, &doc)?;
-    Ok(Value::Object(settings::values(&manifest.settings, Some(&doc), lists)))
+    let device = device_values(store, manifest)?;
+    let platform = settings_platform();
+    let (saved, device, on_device) = match settings::with_value_on(&manifest.settings, saved.as_ref(), device.as_ref(), lists, platform, id, value)? {
+        settings::Written::Main(doc) => {
+            let doc = Value::Object(doc);
+            store.put(ns, SETTINGS_COLLECTION, SETTINGS_DOC, &doc)?;
+            (Some(doc), device, false)
+        }
+        settings::Written::Device(doc) => {
+            let doc = Value::Object(doc);
+            store.put(NS_LOCAL, DEVICE_SETTINGS, &manifest.id, &doc)?;
+            (saved, Some(doc), true)
+        }
+    };
+    Ok((Value::Object(settings::values_on(&manifest.settings, saved.as_ref(), device.as_ref(), lists, platform)), on_device))
+}
+
+/// After an install or an update, what a change of `scope` left in the device document goes
+/// (`settings::misplaced`): written only when such a key is there, and only in `local`, never
+/// in a document that travels. Returns whether the device document changed. Chi chiama tiene
+/// `settings_lock`.
+fn settings_moved_out(store: &Store, manifest: &Manifest) -> Result<bool> {
+    if settings_platform().is_none() {
+        return Ok(false);
+    }
+    let device = device_settings(store, manifest)?;
+    match settings::misplaced(&manifest.settings, device.as_ref()) {
+        Some(Some(doc)) => store.put(NS_LOCAL, DEVICE_SETTINGS, &manifest.id, &Value::Object(doc)).map(|_| ())?,
+        Some(None) => store.delete(NS_LOCAL, DEVICE_SETTINGS, &manifest.id).map(|_| ())?,
+        None => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// `settings.setOptions`: the list of elements of a `marks` entry, given by the skill. It goes
@@ -1208,7 +1293,8 @@ fn skill_options_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, l
         store.put(ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC, doc)?;
     }
     let changed = new.is_some();
-    Ok((Value::Object(settings::values(&manifest.settings, saved, new.or(lists).as_ref())), changed))
+    let device = device_values(store, manifest)?;
+    Ok((Value::Object(settings::values_on(&manifest.settings, saved, device.as_ref(), new.or(lists).as_ref(), settings_platform())), changed))
 }
 
 /// The lists of elements of a skill's `marks` settings, as saved and checked again:
@@ -1352,12 +1438,18 @@ pub async fn skill_call(
         "settings.get" => skill_settings_read(&state.store, &manifest, &ns),
         "settings.set" => {
             let p: SettingParams = serde_json::from_value(params)?;
-            let all = {
+            let (all, on_device) = {
                 // Il mutex non custodisce dati: se un panico lo avesse «avvelenato» si può riprendere.
                 let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
                 skill_settings_write(&state.store, &manifest, &ns, &p.id, p.value)?
             };
-            notify(&app, &ns, SETTINGS_COLLECTION, SETTINGS_DOC);
+            // The skill hears of the change as of any of its settings; a device entry does not
+            // wake the synchronization, which has nothing to send for it.
+            if on_device {
+                app.state::<crate::notices::Notices>().changed_on_device(&ns, SETTINGS_COLLECTION, Some(SETTINGS_DOC));
+            } else {
+                notify(&app, &ns, SETTINGS_COLLECTION, SETTINGS_DOC);
+            }
             Ok(all)
         }
         "settings.setOptions" => {
@@ -1478,7 +1570,7 @@ mod tests {
         let ns = skill_ns("prova");
         assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
 
-        let dopo = skill_settings_write(&store, &m, &ns, "siti-evitati", json!(["NEGOZIOUNO"])).unwrap();
+        let (dopo, _) = skill_settings_write(&store, &m, &ns, "siti-evitati", json!(["NEGOZIOUNO"])).unwrap();
         assert_eq!(dopo, json!({ "siti-evitati": ["NEGOZIOUNO"], "soglia": 5.99 }));
         assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), dopo);
         // Nell'archivio va solo la voce scritta: la soglia mai toccata resta al predefinito del manifest.
@@ -1895,6 +1987,18 @@ mod tests {
             "storage.get", "storage.put", "storage.delete", "storage.list", "net.fetch", "net.image", "net.sinceLastFetch",
             "app.openExternal", "app.paese", "settings.get", "settings.set", "settings.setOptions",
         ]);
+    }
+
+    // No method of the bridge reaches the mark of an automatic update: only the app's page
+    // takes it (`skill_update_notice`), and only an automatic update writes it.
+    #[test]
+    fn update_mark_not_in_bridge() {
+        let body = source().split("pub async fn skill_call(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        for word in ["updatedByItself", "\"installed\"", "take_update_notice", "record_install"] {
+            assert!(!body.contains(word), "{word}");
+        }
+        let bridge = include_str!("../../src/lib/bridge.ts");
+        assert!(!bridge.contains("skillUpdateNotice") && !bridge.contains("updatedByItself"));
     }
 
     // The parameters a skill sends today read the same as text: Tauri read them from the body
@@ -2358,5 +2462,151 @@ mod tests {
             blocked_json(&Refusal::OtherKey { known: "A".into(), offered: "B".into(), can_trust: true }),
             json!({ "reason": "otherKey", "known": "A", "offered": "B", "canTrust": true })
         );
+    }
+
+    /// A skill with a device entry and a normal one, on an app that knows `scope`.
+    fn with_device(swipe_scope: Option<&str>) -> Manifest {
+        let mut swipe = json!({ "id": "swipe", "type": "boolean", "label": "Swipe", "default": false });
+        if let Some(scope) = swipe_scope {
+            swipe["scope"] = json!(scope);
+            swipe["platformDefault"] = json!({ "android": true });
+        }
+        let m: Manifest = serde_json::from_value(json!({
+            "id": "prova", "name": "Prova", "version": "1.0.0", "minAppVersion": "0.1.6",
+            "settings": [swipe, { "id": "soglia", "type": "number", "label": "Soglia", "default": 5, "min": 0, "max": 50 }]
+        }))
+        .unwrap();
+        m.validate().unwrap();
+        m
+    }
+
+    // A write of a device entry goes only to `local/deviceSettings/<id>`; `main` stays as it was.
+    #[test]
+    fn device_written_in_local() {
+        let store = archivio();
+        let ns = skill_ns("prova");
+        let m = with_device(Some("device"));
+        assert!(!skill_settings_write(&store, &m, &ns, "soglia", json!(8)).unwrap().1);
+        let main_before = store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap();
+        let (all, on_device) = skill_settings_write(&store, &m, &ns, "swipe", json!(true)).unwrap();
+        assert!(on_device);
+        assert_eq!(all, json!({ "swipe": true, "soglia": 8 }));
+        assert_eq!(store.get(NS_LOCAL, DEVICE_SETTINGS, "prova").unwrap().unwrap().data, json!({ "swipe": true }));
+        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap(), main_before);
+        // Read again, as after a restart.
+        assert_eq!(skill_settings_read(&store, &m, &ns).unwrap()["swipe"], json!(true));
+        // A key with the same id in `main` (from another device, from a file) does not count.
+        store.put(&ns, SETTINGS_COLLECTION, SETTINGS_DOC, &json!({ "swipe": false, "soglia": 8 })).unwrap();
+        assert_eq!(skill_settings_read(&store, &m, &ns).unwrap()["swipe"], json!(true));
+    }
+
+    // Installing or updating a skill whose entries keep their `scope` writes no settings at all.
+    #[test]
+    fn no_scope_change_no_write() {
+        let store = archivio();
+        let ns = skill_ns("prova");
+        let m = with_device(Some("device"));
+        skill_settings_write(&store, &m, &ns, "soglia", json!(8)).unwrap();
+        skill_settings_write(&store, &m, &ns, "swipe", json!(true)).unwrap();
+        let before = store.changes_since(0, 1000).unwrap().1;
+        assert!(!settings_moved_out(&store, &m).unwrap());
+        assert_eq!(store.changes_since(0, 1000).unwrap().1, before, "nothing written");
+        // A skill without device entries, with its values saved.
+        let plain = archivio();
+        skill_settings_write(&plain, &con_impostazioni(), &ns, "soglia", json!(8)).unwrap();
+        let before = plain.changes_since(0, 1000).unwrap().1;
+        assert!(!settings_moved_out(&plain, &con_impostazioni()).unwrap());
+        assert_eq!(plain.changes_since(0, 1000).unwrap().1, before, "nothing written");
+        // Nothing saved yet: nothing written either.
+        let empty = archivio();
+        assert!(!settings_moved_out(&empty, &m).unwrap());
+        assert_eq!(empty.changes_since(0, 1000).unwrap().0.len(), 0);
+    }
+
+    // A change of `scope` writes no document that travels, in either direction: moving an
+    // entry to the device leaves its old key in `main`, ignored; moving it back takes the
+    // device value away, and the key left in `main` counts again.
+    #[test]
+    fn scope_change_local_only() {
+        let store = archivio();
+        let ns = skill_ns("prova");
+        let normal = with_device(None);
+        skill_settings_write(&store, &normal, &ns, "swipe", json!(true)).unwrap();
+        skill_settings_write(&store, &normal, &ns, "soglia", json!(8)).unwrap();
+        let travelling = || store.changes_since(0, 1000).unwrap().1;
+        let before = travelling();
+        let device = with_device(Some("device"));
+        assert!(!settings_moved_out(&store, &device).unwrap());
+        assert_eq!(travelling(), before, "nothing that travels was written");
+        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap().data, json!({ "swipe": true, "soglia": 8 }));
+        assert_eq!(skill_settings_read(&store, &device, &ns).unwrap()["swipe"], json!(false), "the key in main is ignored");
+        skill_settings_write(&store, &device, &ns, "swipe", json!(false)).unwrap();
+        assert!(settings_moved_out(&store, &normal).unwrap());
+        assert_eq!(travelling(), before, "nothing that travels was written");
+        assert!(store.get(NS_LOCAL, DEVICE_SETTINGS, "prova").unwrap().is_none());
+        assert_eq!(skill_settings_read(&store, &normal, &ns).unwrap()["swipe"], json!(true), "the old key counts again");
+    }
+
+    // The mark of an automatic update is taken once; the record stays, without it.
+    #[test]
+    fn update_notice_once() {
+        let store = archivio();
+        store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova", "version": "1.2.0", "updatedByItself": true })).unwrap();
+        assert_eq!(take_update_notice(&store, "prova").unwrap().as_deref(), Some("1.2.0"));
+        assert_eq!(take_update_notice(&store, "prova").unwrap(), None);
+        assert_eq!(store.get(NS_LOCAL, "installed", "prova").unwrap().unwrap().data, json!({ "id": "prova", "version": "1.2.0" }));
+        assert_eq!(take_update_notice(&store, "altra").unwrap(), None);
+    }
+
+    // Device settings hold on Linux and Android, read for the platform the app runs on.
+    #[test]
+    fn device_settings_platforms() {
+        assert_eq!(DEVICE_SETTINGS_HOLD, cfg!(any(target_os = "linux", target_os = "android")));
+        assert_eq!(SETTINGS_PAGES_HOLD, cfg!(any(target_os = "linux", target_os = "android")));
+        if cfg!(target_os = "linux") {
+            assert_eq!(settings_platform(), Some("linux"));
+        }
+    }
+
+    // «Elimina anche i dati» takes the device settings away; uninstalling without it leaves them.
+    #[test]
+    fn device_settings_uninstall() {
+        for delete_data in [true, false] {
+            let store = archivio();
+            store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova", "version": "1.0.0" })).unwrap();
+            store.put(NS_LOCAL, DEVICE_SETTINGS, "prova", &json!({ "swipe": true })).unwrap();
+            store.put(NS_LOCAL, DEVICE_SETTINGS, "altra", &json!({ "swipe": true })).unwrap();
+            forget_skill(&store, "prova", delete_data).unwrap();
+            assert_eq!(store.get(NS_LOCAL, DEVICE_SETTINGS, "prova").unwrap().is_some(), !delete_data);
+            assert!(store.get(NS_LOCAL, DEVICE_SETTINGS, "altra").unwrap().is_some());
+        }
+    }
+
+    // The exported file has no byte of a device value; importing or restoring a file that
+    // has a key with its id in `main` does not change it.
+    #[test]
+    fn device_settings_backup() {
+        const MARK: &str = "valore-del-dispositivo-7f3a";
+        let store = archivio();
+        installata(&store);
+        let ns = skill_ns("prova");
+        let m: Manifest = serde_json::from_value(json!({
+            "id": "prova", "name": "Prova", "version": "1.0.0", "minAppVersion": "0.1.6",
+            "settings": [{ "id": "nome", "type": "text", "label": "Nome", "default": "", "scope": "device" }]
+        }))
+        .unwrap();
+        store.put(&ns, "note", "a", &json!({ "testo": "uno" })).unwrap();
+        skill_settings_write(&store, &m, &ns, "nome", json!(MARK)).unwrap();
+        let (_, bytes, _) = export_backup(&store, "prova", "PC Linux", 1_795_801_330, 60).unwrap();
+        assert!(!String::from_utf8(bytes).unwrap().contains(MARK));
+        // A file from elsewhere with the same key in `main`.
+        let other = archivio();
+        installata(&other);
+        other.put(&ns, SETTINGS_COLLECTION, SETTINGS_DOC, &json!({ "nome": "da fuori" })).unwrap();
+        let (_, foreign, _) = export_backup(&other, "prova", "Altro", 1_795_801_330, 60).unwrap();
+        for mode in [ImportMode::Merge, ImportMode::Restore] {
+            import_backup(&store, "prova", &foreign, mode, wall_ms(), false).unwrap();
+            assert_eq!(skill_settings_read(&store, &m, &ns).unwrap()["nome"], json!(MARK), "{mode:?}");
+        }
     }
 }

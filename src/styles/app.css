@@ -1400,6 +1400,57 @@ select {
   margin-bottom: 14px;
 }
 
+/* The rows that open the pages of a skill's settings, and its «Novità». */
+.settings-pages {
+  display: grid;
+  gap: 8px;
+  max-width: 560px;
+  margin: 28px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-page-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px 10px 16px;
+  border: 1.5px solid var(--line);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--paper) 80%, transparent);
+  color: var(--ink);
+  font: 600 1rem var(--body);
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-page-row span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-page-row svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.settings-page-row:hover {
+  border-color: var(--accent-line);
+}
+
+@media (forced-colors: active) {
+  .settings-page-row {
+    border-color: ButtonText;
+  }
+
+  .settings-page-row svg {
+    color: ButtonText;
+  }
+}
+
 .settings-origin {
   max-width: 62ch;
   margin-bottom: 28px;

@@ -2,12 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Icon from "../components/Icon";
 import SkillIcon from "../components/SkillIcon";
 import { renderNotes } from "../lib/markdown";
+import { entriesOn, pagesWith } from "../lib/settingsPages";
+import { useBack } from "../lib/useBack";
 import { SKILL_SETTINGS_COLLECTION, type Backend, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SettingSpec, type SettingValues } from "../lib/types";
 
-type Props = { skill: Installed; backend: Backend; onBack: () => void };
+type Props = { skill: Installed; backend: Backend; deviceSettings: boolean; pages: boolean; onBack: () => void };
+
+/** What is open inside the skill's settings when it has pages: one of its pages, or «Novità». */
+type Open = { kind: "page"; id: string } | { kind: "news" };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const asNumber = (text: string) => Number(text.trim().replace(",", "."));
+/** The non-empty ids as one `aria-describedby` value, or none. */
+const ids = (...list: (string | false | undefined)[]) => list.filter(Boolean).join(" ") || undefined;
 const shown = (value: unknown) => (typeof value === "number" ? String(value).replace(".", ",") : typeof value === "string" ? value : "");
 
 type DraftProps = {
@@ -70,12 +77,16 @@ const when = (ms: number) => {
   return `${day}, ${time}`;
 };
 
+/** The id of the `h1` of the «Novità» page. */
+const NEWS_TITLE = "settings-news-title";
+
 /**
  * The updates recorded on this device (those the app made by itself, and those that wiped
  * the skill's data), newest first, with what changed
  * as the skill tells it (its `NOVITA.md`, without images or links: `renderNotes`).
+ * `inPage`: it is the whole «Novità» page, so the page's `h1` (`NEWS_TITLE`) is its title.
  */
-function UpdateLog({ skillId, backend }: { skillId: string; backend: Backend }) {
+function UpdateLog({ skillId, backend, inPage }: { skillId: string; backend: Backend; inPage: boolean }) {
   const [log, setLog] = useState<LoggedUpdate[] | null>(null);
   useEffect(() => {
     let alive = true;
@@ -88,13 +99,14 @@ function UpdateLog({ skillId, backend }: { skillId: string; backend: Backend }) 
     };
   }, [backend, skillId]);
   if (log === null) return null;
+  const title = inPage ? NEWS_TITLE : "aggiornamenti";
   return (
-    <section className="field setting" aria-labelledby="aggiornamenti">
-      <h2 id="aggiornamenti">Aggiornamenti</h2>
+    <section className="field setting" aria-labelledby={inPage ? undefined : title}>
+      {!inPage && <h2 id={title}>Aggiornamenti</h2>}
       {log.length === 0 ? (
-        <p className="help">Nessun aggiornamento registrato su questo dispositivo.</p>
+        <p className="help">{inPage ? "Ancora nessun aggiornamento su questo dispositivo." : "Nessun aggiornamento registrato su questo dispositivo."}</p>
       ) : (
-        <ul className="repos update-log" aria-labelledby="aggiornamenti">
+        <ul className="repos update-log" aria-labelledby={title}>
           {log.map((u) => (
             <li key={`${u.data}:${u.a}`}>
               <div>
@@ -119,7 +131,7 @@ function UpdateLog({ skillId, backend }: { skillId: string; backend: Backend }) 
  * elementi di un elenco) finisce in un nodo di testo, mai in HTML. I valori passano dal
  * backend, che li controlla sul manifest approvato all'installazione.
  */
-export default function SkillSettings({ skill, backend, onBack }: Props) {
+export default function SkillSettings({ skill, backend, deviceSettings, pages, onBack }: Props) {
   const specs = skill.manifest.settings ?? [];
   const hasMarks = specs.some((s) => s.type === "marks");
   const [values, setValues] = useState<SettingValues | null>(null);
@@ -133,6 +145,23 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
   const [revisions, setRevisions] = useState<ReadonlyMap<string, number>>(new Map());
   const [pending, setPending] = useState(0);
   const title = useRef<HTMLHeadingElement>(null);
+  const [open, setOpen] = useState<Open | null>(null);
+  const close = () => {
+    // A field saves when it loses the focus (`Draft`). Android's Back key removes it with the
+    // page, and a removed field does not always lose it: leave it first, as a tap would.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    setOpen(null);
+  };
+  // «Indietro» of Android closes the page first (`useBack` is a stack), then leaves the skill.
+  useBack(open !== null, close);
+  // Opening a page moves the focus to its title; closing it, back to the row it was opened from.
+  const lastRow = useRef<string | null>(null);
+  useEffect(() => {
+    if (open) {
+      lastRow.current = open.kind === "page" ? `settings-page-${open.id}` : "settings-news";
+      title.current?.focus();
+    } else if (lastRow.current) document.getElementById(lastRow.current)?.focus();
+  }, [open]);
   // Letture e scritture vanno al backend una alla volta, nell'ordine in cui sono nate: ogni
   // risposta porta tutti i valori, e così l'ultima applicata è sempre la più recente.
   const queue = useRef<Promise<void>>(Promise.resolve());
@@ -223,17 +252,18 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
     const id = `setting-${s.id}`;
     const invalid = errors.has(s.id);
     const errorId = invalid ? `${id}-errore` : undefined;
+    const noteId = s.scope === "device" && deviceSettings ? `${id}-dispositivo` : undefined;
     switch (s.type) {
       case "boolean":
         return (
           <label className="check">
-            <input type="checkbox" checked={value === true} aria-describedby={errorId} onChange={(e) => save(s.id, e.target.checked)} />
+            <input type="checkbox" checked={value === true} aria-describedby={ids(errorId, noteId)} onChange={(e) => save(s.id, e.target.checked)} />
             {s.label}
           </label>
         );
       case "number": {
         const help = range(s);
-        const described = [help && `${id}-aiuto`, errorId].filter(Boolean).join(" ") || undefined;
+        const described = ids(help && `${id}-aiuto`, errorId, noteId);
         return (
           <>
             <label htmlFor={id}>{s.label}</label>
@@ -253,7 +283,7 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
           <>
             <label htmlFor={id}>{s.label}</label>
             <div className="row">
-              <Draft id={id} value={value} revision={revisions.get(s.id) ?? 0} numeric={false} describedBy={errorId} invalid={invalid} onSave={(text) => save(s.id, text)} />
+              <Draft id={id} value={value} revision={revisions.get(s.id) ?? 0} numeric={false} describedBy={ids(errorId, noteId)} invalid={invalid} onSave={(text) => save(s.id, text)} />
             </div>
           </>
         );
@@ -261,7 +291,7 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
         return (
           <>
             <label htmlFor={id}>{s.label}</label>
-            <select id={id} value={typeof value === "string" ? value : ""} aria-describedby={errorId} onChange={(e) => save(s.id, e.target.value)}>
+            <select id={id} value={typeof value === "string" ? value : ""} aria-describedby={ids(errorId, noteId)} onChange={(e) => save(s.id, e.target.value)}>
               {(s.options ?? []).map((o) => (
                 <option key={o.value} value={o.value}>
                   {o.label}
@@ -286,7 +316,7 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
               {s.label}
             </h2>
             {items.length > 0 ? (
-              <ul className="repos" aria-labelledby={id}>
+              <ul className="repos" aria-labelledby={id} aria-describedby={ids(errorId, noteId)}>
                 {items.map((item, i) => (
                   <li key={`${i}:${item}`}>
                     <div>{item}</div>
@@ -375,44 +405,82 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
     }
   };
 
+  /** One entry with its error and its device note: the same on the main page and on a page. */
+  const entry = (s: SettingSpec) => (
+    <div className="field setting" key={s.id}>
+      {control(s, values?.[s.id])}
+      {s.scope === "device" && deviceSettings && (
+        <p className="help" id={`setting-${s.id}-dispositivo`}>
+          Vale solo su questo dispositivo.
+        </p>
+      )}
+      {/* A refused mark is said under its own row, not here at the end of a long list. */}
+      {errors.has(s.id) && s.type !== "marks" && (
+        <p className="notice is-error" role="alert" id={`setting-${s.id}-errore`}>
+          {errors.get(s.id)}
+        </p>
+      )}
+    </div>
+  );
+
+  // Without pages (Windows) everything is on the main page, as before 0.1.6, and `open` stays null.
+  const rows = pages ? pagesWith(skill.manifest.settingsPages, specs) : [];
+  const page = open?.kind === "page" ? rows.find((p) => p.id === open.id) : undefined;
+  const readError = loadError && (
+    <p className="notice is-error" role="alert">
+      Le impostazioni non si leggono. {loadError}
+    </p>
+  );
+  const heading = open === null ? skill.name : open.kind === "news" ? "Novità" : (page?.label ?? "");
   return (
     <section className="page settings" aria-busy={values === null && !loadError}>
       <header className="settings-head">
-        <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
+        <button type="button" className="icon-btn" onClick={open ? close : onBack} aria-label={open ? `Torna a ${skill.name}` : "Torna alle Impostazioni"}>
           <Icon name="back" />
         </button>
         <SkillIcon src={skill.icon} name={skill.name} size={44} />
-        <h1 ref={title} tabIndex={-1}>
-          {skill.name}
+        <h1 ref={title} tabIndex={-1} id={open?.kind === "news" ? NEWS_TITLE : undefined}>
+          {heading}
         </h1>
       </header>
 
-      {/* Le voci qui sotto le ha scritte la skill: l'app dice di chi sono, con parole sue. */}
-      <p className="help settings-origin">
-        Queste voci le ha definite la skill, non l'app. Ciò che scrivi qui lo legge la skill: non metterci password.
-        {skill.source?.label ? ` La skill arriva da ${skill.source.label}.` : ""}
-      </p>
-
-      {loadError && (
-        <p className="notice is-error" role="alert">
-          Le impostazioni non si leggono. {loadError}
-        </p>
+      {open === null && (
+        <>
+          {/* Le voci qui sotto le ha scritte la skill: l'app dice di chi sono, con parole sue. */}
+          {specs.length > 0 && (
+            <p className="help settings-origin">
+              Queste voci le ha definite la skill, non l'app. Ciò che scrivi qui lo legge la skill: non metterci password.
+              {skill.source?.label ? ` La skill arriva da ${skill.source.label}.` : ""}
+            </p>
+          )}
+          {readError}
+          {values && (pages ? entriesOn(specs, null) : specs).map(entry)}
+          {pages ? (
+            <ul className="settings-pages">
+              {rows.map((p) => (
+                <li key={p.id}>
+                  <button type="button" className="settings-page-row" id={`settings-page-${p.id}`} onClick={() => setOpen({ kind: "page", id: p.id })}>
+                    <span>{p.label}</span>
+                    <Icon name="forward" size={20} />
+                  </button>
+                </li>
+              ))}
+              <li>
+                <button type="button" className="settings-page-row" id="settings-news" onClick={() => setOpen({ kind: "news" })}>
+                  <span>Novità</span>
+                  <Icon name="forward" size={20} />
+                </button>
+              </li>
+            </ul>
+          ) : (
+            <UpdateLog skillId={skill.id} backend={backend} inPage={false} />
+          )}
+        </>
       )}
-
-      {values &&
-        specs.map((s) => (
-          <div className="field setting" key={s.id}>
-            {control(s, values[s.id])}
-            {/* A refused mark is said under its own row, not here at the end of a long list. */}
-            {errors.has(s.id) && s.type !== "marks" && (
-              <p className="notice is-error" role="alert" id={`setting-${s.id}-errore`}>
-                {errors.get(s.id)}
-              </p>
-            )}
-          </div>
-        ))}
-
-      <UpdateLog skillId={skill.id} backend={backend} />
+      {/* A page's entries come from the same reading: without it the page would open empty. */}
+      {open?.kind === "page" && readError}
+      {open?.kind === "page" && values && entriesOn(specs, open.id).map(entry)}
+      {open?.kind === "news" && <UpdateLog skillId={skill.id} backend={backend} inPage />}
     </section>
   );
 }

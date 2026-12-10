@@ -1,3 +1,6 @@
+/** A page of a skill's settings: its entries name it with `page`. */
+export type SettingsPage = { id: string; label: string };
+
 /** Una voce di `settings` nel manifest: l'app la disegna e ne custodisce il valore. */
 export type SettingSpec = {
   id: string;
@@ -10,6 +13,12 @@ export type SettingSpec = {
   options?: { value: string; label: string }[];
   /** Only for `marks`: the groups its elements are shown in, in this order. */
   groups?: MarkGroup[];
+  /** The value stays on this device where `AppInfo.deviceSettings` is true; since 0.1.6. */
+  scope?: "device";
+  /** Only with `scope`: the default on that platform, in place of `default`. */
+  platformDefault?: Partial<Record<"windows" | "linux" | "macos" | "android", unknown>>;
+  /** The page of `settingsPages` the entry is shown in; none: the main page. */
+  page?: string;
 };
 
 /** A group of a `marks` setting. `min`: how many of its elements must stay not marked "no". */
@@ -41,6 +50,8 @@ export type Manifest = {
   requires?: string[];
   provides?: { id: string; description: string }[];
   settings?: SettingSpec[];
+  /** Pages inside the skill's settings, in the order they are shown (1 to 6). */
+  settingsPages?: SettingsPage[];
   /** The oldest app that can run this version of the skill. */
   minAppVersion?: string;
   /** Updating from a version below this one wipes the skill's data, after a confirmation. */
@@ -125,6 +136,8 @@ export type Installed = {
   droppedHosts?: string[];
   /** The local names of `net.allow` that an older version accepted and that no longer count (ADR 0014). */
   droppedLocal?: string[];
+  /** Updated by itself and not opened since (`skill_update_notice` takes it away): Home marks the icon. */
+  updatedByItself?: boolean;
 };
 
 export type AppInfo = {
@@ -140,6 +153,10 @@ export type AppInfo = {
   openSkillOnly: boolean;
   /** The files of the installed skills can be checked here (`verifySkills`): Linux and Android. */
   fileCheck?: boolean;
+  /** A setting with `scope: "device"` stays on this device here (Linux and Android). */
+  deviceSettings?: boolean;
+  /** A skill's settings can have pages, and every installed skill shows its «Novità» (Linux and Android). */
+  settingsPages?: boolean;
   /** The app looks for its own updates here (`appUpdateCheck`): Linux and Android. */
   appUpdates?: boolean;
   /** The version in use is a trial one (`0.y.z`): it may be told about pre-releases too. */
