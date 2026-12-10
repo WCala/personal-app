@@ -10,6 +10,10 @@ export type SettingSpec = {
   options?: { value: string; label: string }[];
   /** Only for `marks`: the groups its elements are shown in, in this order. */
   groups?: MarkGroup[];
+  /** The value stays on this device where `AppInfo.deviceSettings` is true; since 0.1.6. */
+  scope?: "device";
+  /** Only with `scope`: the default on that platform, in place of `default`. */
+  platformDefault?: Partial<Record<"windows" | "linux" | "macos" | "android", unknown>>;
 };
 
 /** A group of a `marks` setting. `min`: how many of its elements must stay not marked "no". */
@@ -140,6 +144,8 @@ export type AppInfo = {
   openSkillOnly: boolean;
   /** The files of the installed skills can be checked here (`verifySkills`): Linux and Android. */
   fileCheck?: boolean;
+  /** A setting with `scope: "device"` stays on this device here (Linux and Android). */
+  deviceSettings?: boolean;
   /** The app looks for its own updates here (`appUpdateCheck`): Linux and Android. */
   appUpdates?: boolean;
   /** The version in use is a trial one (`0.y.z`): it may be told about pre-releases too. */

@@ -139,7 +139,7 @@ export default function Settings({ settings, info, backend, installed, onChange,
   // Solo le skill che dichiarano impostazioni e hanno i file qui: i controlli si fanno sul manifest installato.
   const withSettings = installed.filter((s) => s.present && (s.manifest.settings?.length ?? 0) > 0);
   const skill = withSettings.find((s) => s.id === openSkill);
-  if (skill) return <SkillSettings key={skill.id} skill={skill} backend={backend} onBack={() => setOpenSkill(null)} />;
+  if (skill) return <SkillSettings key={skill.id} skill={skill} backend={backend} deviceSettings={info.deviceSettings === true} onBack={() => setOpenSkill(null)} />;
   if (openSync === "devices") return <Devices backend={backend} dev={import.meta.env.DEV} installed={installed} onBack={() => setOpenSync(null)} />;
   if (openSync === "skills") return <SyncSkills backend={backend} installed={installed} onBack={() => setOpenSync(null)} />;
 

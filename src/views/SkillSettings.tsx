@@ -4,10 +4,12 @@ import SkillIcon from "../components/SkillIcon";
 import { renderNotes } from "../lib/markdown";
 import { SKILL_SETTINGS_COLLECTION, type Backend, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SettingSpec, type SettingValues } from "../lib/types";
 
-type Props = { skill: Installed; backend: Backend; onBack: () => void };
+type Props = { skill: Installed; backend: Backend; deviceSettings: boolean; onBack: () => void };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const asNumber = (text: string) => Number(text.trim().replace(",", "."));
+/** The non-empty ids as one `aria-describedby` value, or none. */
+const ids = (...list: (string | false | undefined)[]) => list.filter(Boolean).join(" ") || undefined;
 const shown = (value: unknown) => (typeof value === "number" ? String(value).replace(".", ",") : typeof value === "string" ? value : "");
 
 type DraftProps = {
@@ -119,7 +121,7 @@ function UpdateLog({ skillId, backend }: { skillId: string; backend: Backend }) 
  * elementi di un elenco) finisce in un nodo di testo, mai in HTML. I valori passano dal
  * backend, che li controlla sul manifest approvato all'installazione.
  */
-export default function SkillSettings({ skill, backend, onBack }: Props) {
+export default function SkillSettings({ skill, backend, deviceSettings, onBack }: Props) {
   const specs = skill.manifest.settings ?? [];
   const hasMarks = specs.some((s) => s.type === "marks");
   const [values, setValues] = useState<SettingValues | null>(null);
@@ -223,17 +225,18 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
     const id = `setting-${s.id}`;
     const invalid = errors.has(s.id);
     const errorId = invalid ? `${id}-errore` : undefined;
+    const noteId = s.scope === "device" && deviceSettings ? `${id}-dispositivo` : undefined;
     switch (s.type) {
       case "boolean":
         return (
           <label className="check">
-            <input type="checkbox" checked={value === true} aria-describedby={errorId} onChange={(e) => save(s.id, e.target.checked)} />
+            <input type="checkbox" checked={value === true} aria-describedby={ids(errorId, noteId)} onChange={(e) => save(s.id, e.target.checked)} />
             {s.label}
           </label>
         );
       case "number": {
         const help = range(s);
-        const described = [help && `${id}-aiuto`, errorId].filter(Boolean).join(" ") || undefined;
+        const described = ids(help && `${id}-aiuto`, errorId, noteId);
         return (
           <>
             <label htmlFor={id}>{s.label}</label>
@@ -253,7 +256,7 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
           <>
             <label htmlFor={id}>{s.label}</label>
             <div className="row">
-              <Draft id={id} value={value} revision={revisions.get(s.id) ?? 0} numeric={false} describedBy={errorId} invalid={invalid} onSave={(text) => save(s.id, text)} />
+              <Draft id={id} value={value} revision={revisions.get(s.id) ?? 0} numeric={false} describedBy={ids(errorId, noteId)} invalid={invalid} onSave={(text) => save(s.id, text)} />
             </div>
           </>
         );
@@ -261,7 +264,7 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
         return (
           <>
             <label htmlFor={id}>{s.label}</label>
-            <select id={id} value={typeof value === "string" ? value : ""} aria-describedby={errorId} onChange={(e) => save(s.id, e.target.value)}>
+            <select id={id} value={typeof value === "string" ? value : ""} aria-describedby={ids(errorId, noteId)} onChange={(e) => save(s.id, e.target.value)}>
               {(s.options ?? []).map((o) => (
                 <option key={o.value} value={o.value}>
                   {o.label}
@@ -286,7 +289,7 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
               {s.label}
             </h2>
             {items.length > 0 ? (
-              <ul className="repos" aria-labelledby={id}>
+              <ul className="repos" aria-labelledby={id} aria-describedby={ids(errorId, noteId)}>
                 {items.map((item, i) => (
                   <li key={`${i}:${item}`}>
                     <div>{item}</div>
@@ -403,6 +406,11 @@ export default function SkillSettings({ skill, backend, onBack }: Props) {
         specs.map((s) => (
           <div className="field setting" key={s.id}>
             {control(s, values[s.id])}
+            {s.scope === "device" && deviceSettings && (
+              <p className="help" id={`setting-${s.id}-dispositivo`}>
+                Vale solo su questo dispositivo.
+              </p>
+            )}
             {/* A refused mark is said under its own row, not here at the end of a long list. */}
             {errors.has(s.id) && s.type !== "marks" && (
               <p className="notice is-error" role="alert" id={`setting-${s.id}-errore`}>

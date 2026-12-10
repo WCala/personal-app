@@ -173,6 +173,7 @@ export const backend: Backend = {
     registryLocked: true,
     openSkillOnly: true,
     fileCheck: true,
+    deviceSettings: true,
     appUpdates: true,
     trial: true,
   }),
@@ -317,10 +318,22 @@ export const backend: Backend = {
     if (!installed) throw new Error(`Non trovato: la skill «${skillId}» non è installata`);
     // I valori salvati sopra i predefiniti del manifest. I controlli veri (tipo, limiti)
     // li fa il backend Rust: nell'anteprima si salva ciò che arriva.
-    const settingValues = () => ({
-      ...Object.fromEntries((installed.manifest.settings ?? []).map((s) => [s.id, s.type === "marks" ? {} : s.default])),
-      ...(read<Record<string, unknown>>(ns, SKILL_SETTINGS_COLLECTION, "main") ?? {}),
-    });
+    const specs = installed.manifest.settings ?? [];
+    // A device setting lives in `local` / `deviceSettings` / <skill id>, the others in the skill's own namespace.
+    const deviceStored = () => read<Record<string, unknown>>("local", "deviceSettings", skillId) ?? {};
+    const mainStored = () => read<Record<string, unknown>>(ns, SKILL_SETTINGS_COLLECTION, "main") ?? {};
+    const settingValues = () => {
+      const device = deviceStored();
+      const main = mainStored();
+      return Object.fromEntries(
+        specs.map((s) => {
+          // The preview's platform is "browser": no `platformDefault` names it, so `default` applies.
+          const fallback = s.type === "marks" ? {} : s.scope === "device" ? ((s.platformDefault as Record<string, unknown> | undefined)?.browser ?? s.default) : s.default;
+          const stored = s.scope === "device" ? device : main;
+          return [s.id, Object.hasOwn(stored, s.id) ? stored[s.id] : fallback];
+        }),
+      );
+    };
     const lists = () => read<Record<string, MarkOption[]>>(ns, SKILL_SETTINGS_COLLECTION, "opzioni") ?? {};
     if ((method === "storage.put" || method === "storage.delete") && p.collection.startsWith("_")) {
       throw new Error("Permesso mancante: le raccolte che iniziano con «_» sono riservate all'app");
@@ -340,7 +353,9 @@ export const backend: Backend = {
           return g.min !== undefined && members.filter((o) => (value as Marks)[o.id] !== "no").length < Math.min(g.min, members.length);
         });
         if (under) throw new Error(`Impostazione «${id}»: in «${under.label}» deve restare almeno ${under.min} elemento non escluso`);
-        return write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...settingValues(), [id]: value }).data;
+        if (setting.scope === "device") write("local", "deviceSettings", skillId, { ...deviceStored(), [id]: value });
+        else write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: value });
+        return settingValues();
       }
       case "settings.setOptions": {
         const { id, options } = params as { id: string; options: MarkOption[] };
