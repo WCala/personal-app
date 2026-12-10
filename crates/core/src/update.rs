@@ -285,6 +285,7 @@ mod tests {
             requires: vec![],
             provides: vec![Export { id: "desideri".into(), description: String::new() }],
             settings: vec![],
+            settings_pages: None,
             min_app_version: None,
             reset_data_below: None,
         }

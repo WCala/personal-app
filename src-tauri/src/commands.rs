@@ -80,6 +80,9 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         "fileCheck": FILE_CHECK,
         // Whether a setting with "scope": "device" stays on this device (Linux and Android).
         "deviceSettings": DEVICE_SETTINGS_HOLD,
+        // Whether the settings page of a skill shows its `settingsPages` and «Novità», for
+        // every skill (Linux and Android); elsewhere everything on one page, as before 0.1.6.
+        "settingsPages": SETTINGS_PAGES_HOLD,
         // Whether the app looks for its own updates here, and whether this version is a trial
         // one (`0.y.z`), which may be told about pre-releases too (`app_update.rs`).
         "appUpdates": APP_UPDATES,
@@ -1205,6 +1208,9 @@ fn skill_settings_read(store: &Store, manifest: &Manifest, ns: &str) -> Result<V
 /// Device settings (`"scope": "device"`) only where they can be tried: Linux and Android.
 /// Elsewhere (Windows, untested) such an entry is a normal one, in `_impostazioni/main`.
 const DEVICE_SETTINGS_HOLD: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// Pages inside a skill's settings (`settingsPages`) and «Novità», where they can be tried.
+const SETTINGS_PAGES_HOLD: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 /// The platform the device settings are read for, or `None` where they do not hold.
 fn settings_platform() -> Option<&'static str> {
@@ -2545,6 +2551,7 @@ mod tests {
     #[test]
     fn device_settings_platforms() {
         assert_eq!(DEVICE_SETTINGS_HOLD, cfg!(any(target_os = "linux", target_os = "android")));
+        assert_eq!(SETTINGS_PAGES_HOLD, cfg!(any(target_os = "linux", target_os = "android")));
         if cfg!(target_os = "linux") {
             assert_eq!(settings_platform(), Some("linux"));
         }

@@ -98,7 +98,22 @@ pub struct Setting {
     /// Only with `scope`: platform → default, in place of `default` on that platform.
     #[serde(default, rename = "platformDefault", skip_serializing_if = "Option::is_none")]
     pub platform_default: Option<Value>,
+    /// The page of the settings this entry is shown in (`settingsPages`); none: the main page.
+    /// Only for the app's interface: the skill does not see it. Since 0.1.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
+
+/// A page inside a skill's settings, declared in `settingsPages`: its entries say `page`. No
+/// nesting; unknown fields are ignored, as for an entry. Since 0.1.6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsPage {
+    pub id: String,
+    pub label: String,
+}
+
+/// At most this many pages inside a skill's settings.
+pub const MAX_PAGES: usize = 6;
 
 /// The value of `scope` that keeps an entry on the device.
 pub const DEVICE_SCOPE: &str = "device";
@@ -370,6 +385,40 @@ pub fn check_declarations(settings: &[Setting]) -> std::result::Result<(), Strin
         .unwrap_or(0);
     if defaults > MAX_DEFAULTS_BYTES {
         return Err(format!("i valori predefiniti delle impostazioni occupano troppo spazio (max {} KB in tutto)", MAX_DEFAULTS_BYTES / 1024));
+    }
+    Ok(())
+}
+
+/// The pages of a skill's settings: 1 to `MAX_PAGES`, each with a valid id, said once, a short
+/// label and at least one entry; every `page` of an entry names one of them.
+pub fn check_pages(pages: Option<&[SettingsPage]>, settings: &[Setting]) -> std::result::Result<(), String> {
+    if pages.is_some_and(<[SettingsPage]>::is_empty) {
+        return Err(format!("`settingsPages` deve avere da 1 a {MAX_PAGES} pagine"));
+    }
+    let pages = pages.unwrap_or_default();
+    if pages.len() > MAX_PAGES {
+        return Err(format!("troppe pagine delle impostazioni (max {MAX_PAGES})"));
+    }
+    for (i, p) in pages.iter().enumerate() {
+        if !is_valid_id(&p.id) {
+            return Err(format!("id di una pagina delle impostazioni non valido: «{}»", p.id));
+        }
+        if pages[..i].iter().any(|other| other.id == p.id) {
+            return Err(format!("la pagina «{}» è dichiarata due volte", p.id));
+        }
+        if !is_plain_text(&p.label, MAX_LABEL) {
+            return Err(format!("la pagina «{}» vuole un'etichetta di massimo {MAX_LABEL} caratteri", p.id));
+        }
+    }
+    for s in settings {
+        if let Some(page) = &s.page {
+            if !pages.iter().any(|p| &p.id == page) {
+                return Err(format!("impostazione «{}»: la pagina «{page}» non è dichiarata in `settingsPages`", s.id));
+            }
+        }
+    }
+    if let Some(empty) = pages.iter().find(|p| !settings.iter().any(|s| s.page.as_ref() == Some(&p.id))) {
+        return Err(format!("la pagina «{}» non ha nessuna impostazione", empty.id));
     }
     Ok(())
 }
@@ -1296,5 +1345,66 @@ mod tests {
         let left = misplaced(&settings, Some(&json!({ "swipe": false, "soglia": 9, "via": 1 })));
         assert_eq!(left.map(|d| d.map(Value::Object)), Some(Some(json!({ "swipe": false }))));
         assert_eq!(misplaced(&settings, Some(&json!({ "soglia": 9 }))), Some(None), "an empty device document goes");
+    }
+
+    fn pages_manifest(pages: Value, settings: Value) -> std::result::Result<Manifest, String> {
+        let mut raw = json!({ "id": "prova", "name": "Prova", "version": "1.0.0", "settings": settings });
+        if !pages.is_null() {
+            raw["settingsPages"] = pages;
+        }
+        let m: Manifest = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+        m.validate().map_err(|e| e.to_string())?;
+        Ok(m)
+    }
+
+    fn entry(id: &str, page: Option<&str>) -> Value {
+        let mut e = json!({ "id": id, "type": "boolean", "label": id, "default": false });
+        if let Some(page) = page {
+            e["page"] = json!(page);
+        }
+        e
+    }
+
+    // Pages with their entries are a valid declaration, written back as they came; a manifest
+    // without pages is written back without the two fields.
+    #[test]
+    fn pages_declaration() {
+        let m = pages_manifest(
+            json!([{ "id": "negozi", "label": "Negozi" }, { "id": "altro", "label": "Altro", "futuro": 1 }]),
+            json!([entry("aa", None), entry("bb", Some("negozi")), entry("cc", Some("altro"))]),
+        )
+        .unwrap();
+        let saved = serde_json::to_value(&m).unwrap();
+        assert_eq!(saved["settingsPages"], json!([{ "id": "negozi", "label": "Negozi" }, { "id": "altro", "label": "Altro" }]));
+        assert_eq!(saved["settings"][1]["page"], "negozi");
+        assert!(saved["settings"][0].get("page").is_none());
+        let plain = serde_json::to_value(pages_manifest(Value::Null, json!([entry("aa", None)])).unwrap()).unwrap();
+        assert!(plain.get("settingsPages").is_none());
+        // Six pages are allowed.
+        let six: Vec<Value> = (0..6).map(|i| json!({ "id": format!("p{i}"), "label": "Pagina" })).collect();
+        let entries: Vec<Value> = (0..6).map(|i| entry(&format!("e{i}"), Some(&format!("p{i}")))).collect();
+        pages_manifest(json!(six), json!(entries)).unwrap();
+    }
+
+    // Each wrong declaration of pages is refused, with its reason.
+    #[test]
+    fn pages_refused() {
+        let seven: Vec<Value> = (0..7).map(|i| json!({ "id": format!("p{i}"), "label": "Pagina" })).collect();
+        let entries: Vec<Value> = (0..7).map(|i| entry(&format!("e{i}"), Some(&format!("p{i}")))).collect();
+        let page = |id: &str, label: &str| json!([{ "id": id, "label": label }]);
+        for (pages, settings, why) in [
+            (json!(seven), json!(entries), "troppe pagine delle impostazioni (max 6)"),
+            (json!([]), json!([entry("aa", None)]), "`settingsPages` deve avere da 1 a 6 pagine"),
+            (page("N", "Negozi"), json!([entry("aa", Some("N"))]), "id di una pagina delle impostazioni non valido: «N»"),
+            (json!([{ "id": "negozi", "label": "A" }, { "id": "negozi", "label": "B" }]), json!([entry("aa", Some("negozi"))]), "la pagina «negozi» è dichiarata due volte"),
+            (page("negozi", ""), json!([entry("aa", Some("negozi"))]), "la pagina «negozi» vuole un'etichetta di massimo 60 caratteri"),
+            (page("negozi", &"x".repeat(61)), json!([entry("aa", Some("negozi"))]), "la pagina «negozi» vuole un'etichetta di massimo 60 caratteri"),
+            (page("negozi", "Negozi"), json!([entry("aa", Some("negozi")), entry("bb", Some("altro"))]), "impostazione «bb»: la pagina «altro» non è dichiarata in `settingsPages`"),
+            (Value::Null, json!([entry("aa", Some("negozi"))]), "impostazione «aa»: la pagina «negozi» non è dichiarata in `settingsPages`"),
+            (json!([{ "id": "negozi", "label": "Negozi" }, { "id": "vuota", "label": "Vuota" }]), json!([entry("aa", Some("negozi"))]), "la pagina «vuota» non ha nessuna impostazione"),
+        ] {
+            let error = pages_manifest(pages, settings).expect_err(why);
+            assert!(error.contains(why), "{error} / {why}");
+        }
     }
 }

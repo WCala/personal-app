@@ -72,6 +72,10 @@ pub struct Manifest {
     /// Le impostazioni che l'app mostra e custodisce per la skill (vedi `settings.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    /// Pages inside the skill's settings (`settings::check_pages`); only for the app's
+    /// interface. Since 0.1.6; an older app ignores them and shows every entry on one page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_pages: Option<Vec<settings::SettingsPage>>,
     /// The oldest app that can run this version of the skill ("0.1.4"): an older app does not
     /// install it and does not update to it (`update::needs_newer_app`). Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +327,9 @@ impl Manifest {
             }
         }
         if let Err(e) = settings::check_declarations(&self.settings) {
+            return bad(e);
+        }
+        if let Err(e) = settings::check_pages(self.settings_pages.as_deref(), &self.settings) {
             return bad(e);
         }
         use crate::update::{is_newer, version_numbers};
