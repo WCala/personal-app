@@ -1976,6 +1976,18 @@ mod tests {
         ]);
     }
 
+    // No method of the bridge reaches the mark of an automatic update: only the app's page
+    // takes it (`skill_update_notice`), and only an automatic update writes it.
+    #[test]
+    fn update_mark_not_in_bridge() {
+        let body = source().split("pub async fn skill_call(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        for word in ["updatedByItself", "\"installed\"", "take_update_notice", "record_install"] {
+            assert!(!body.contains(word), "{word}");
+        }
+        let bridge = include_str!("../../src/lib/bridge.ts");
+        assert!(!bridge.contains("skillUpdateNotice") && !bridge.contains("updatedByItself"));
+    }
+
     // The parameters a skill sends today read the same as text: Tauri read them from the body
     // of the request, now `read_params` reads the text that the page writes with
     // `JSON.stringify` (here `serde_json::to_string`, the same text for these values).
