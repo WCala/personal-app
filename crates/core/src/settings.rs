@@ -172,7 +172,12 @@ impl Setting {
     /// Whether the entry keeps its value on the device on `platform` (`None` where device
     /// entries do not hold).
     pub fn on_device(&self, platform: Option<&str>) -> bool {
-        platform.is_some() && self.scope.as_deref() == Some(DEVICE_SCOPE)
+        platform.is_some() && self.is_device()
+    }
+
+    /// Whether the entry is declared `"scope": "device"`, wherever device entries hold.
+    fn is_device(&self) -> bool {
+        self.scope.as_deref() == Some(DEVICE_SCOPE)
     }
 
     /// The default on `platform`: the platform's own for a device entry that has one.
@@ -542,8 +547,11 @@ pub fn with_value_on(
         .ok_or_else(|| Error::Invalid(format!("La skill non ha dichiarato l'impostazione «{id}»")))?;
     setting.check_value(&value, &options(setting, lists)).map_err(|e| Error::Invalid(format!("Impostazione «{id}»: {e}")))?;
     let on_device = setting.on_device(platform);
-    let mut main = kept_in(settings, stored, false, platform);
-    main.extend(kept_in(settings, stored, true, platform));
+    // Every declared entry still valid, the keys device entries left in `main` included.
+    let mut main: Map<String, Value> = match stored.and_then(Value::as_object) {
+        Some(saved) => settings.iter().filter_map(|s| Some((s.id.clone(), kept_value(s, saved.get(&s.id)?)?))).collect(),
+        None => Map::new(),
+    };
     let mut mine = kept_in(settings, device, true, platform);
     if on_device { &mut mine } else { &mut main }.insert(setting.id.clone(), value);
     if !fits_documents(&main, &mine) {
@@ -559,7 +567,7 @@ pub fn with_value_on(
 /// here (that document travels), is ignored when reading, and counts again if a later version
 /// makes the entry a normal one.
 pub fn misplaced(settings: &[Setting], device: Option<&Value>) -> Option<Option<Map<String, Value>>> {
-    let is_device = |id: &str| settings.iter().any(|s| s.id == id && s.scope.as_deref() == Some(DEVICE_SCOPE));
+    let is_device = |id: &str| settings.iter().any(|s| s.id == id && s.is_device());
     device.and_then(Value::as_object).filter(|doc| doc.keys().any(|k| !is_device(k))).map(|doc| {
         let kept: Map<_, _> = doc.iter().filter(|(k, _)| is_device(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         (!kept.is_empty()).then_some(kept)

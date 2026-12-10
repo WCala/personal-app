@@ -1207,7 +1207,7 @@ fn storage_delete(store: &Store, ns: &str, p: &StorageParams) -> Result<bool> {
 fn skill_settings_read(store: &Store, manifest: &Manifest, ns: &str) -> Result<Value> {
     let doc = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?;
     let lists = store.get(ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC)?;
-    let device = device_settings(store, manifest)?;
+    let device = device_values(store, manifest)?;
     Ok(Value::Object(settings::values_on(&manifest.settings, doc.as_ref().map(|d| &d.data), device.as_ref(), lists.as_ref().map(|d| &d.data), settings_platform())))
 }
 
@@ -1229,33 +1229,38 @@ fn device_settings(store: &Store, manifest: &Manifest) -> Result<Option<Value>> 
     Ok(store.get(NS_LOCAL, DEVICE_SETTINGS, &manifest.id)?.map(|d| d.data))
 }
 
-/// Whether writing the entry `id` writes the device document rather than `main`.
-fn writes_on_device(manifest: &Manifest, id: &str) -> bool {
-    manifest.settings.iter().any(|s| s.id == id && s.on_device(settings_platform()))
+/// The device settings the values are read with: not read at all when no entry of the skill
+/// keeps its value on this device (most skills, and every one on Windows).
+fn device_values(store: &Store, manifest: &Manifest) -> Result<Option<Value>> {
+    if !manifest.settings.iter().any(|s| s.on_device(settings_platform())) {
+        return Ok(None);
+    }
+    device_settings(store, manifest)
 }
 
 /// Scrive una voce, se il manifest approvato la dichiara e il valore supera i controlli, e
-/// restituisce tutti i valori. Nell'archivio vanno solo le voci scelte, non i predefiniti.
+/// restituisce tutti i valori, and whether the value went in the device document rather than
+/// `main`. Nell'archivio vanno solo le voci scelte, non i predefiniti.
 /// Chi chiama tiene `settings_lock`: tra la lettura e la scrittura non deve entrare nessuno.
-fn skill_settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value: Value) -> Result<Value> {
+fn skill_settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, value: Value) -> Result<(Value, bool)> {
     let saved = store.get(ns, SETTINGS_COLLECTION, SETTINGS_DOC)?.map(|d| d.data);
     let lists = store.get(ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC)?;
     let lists = lists.as_ref().map(|d| &d.data);
-    let device = device_settings(store, manifest)?;
+    let device = device_values(store, manifest)?;
     let platform = settings_platform();
-    let (saved, device) = match settings::with_value_on(&manifest.settings, saved.as_ref(), device.as_ref(), lists, platform, id, value)? {
+    let (saved, device, on_device) = match settings::with_value_on(&manifest.settings, saved.as_ref(), device.as_ref(), lists, platform, id, value)? {
         settings::Written::Main(doc) => {
             let doc = Value::Object(doc);
             store.put(ns, SETTINGS_COLLECTION, SETTINGS_DOC, &doc)?;
-            (Some(doc), device)
+            (Some(doc), device, false)
         }
         settings::Written::Device(doc) => {
             let doc = Value::Object(doc);
             store.put(NS_LOCAL, DEVICE_SETTINGS, &manifest.id, &doc)?;
-            (saved, Some(doc))
+            (saved, Some(doc), true)
         }
     };
-    Ok(Value::Object(settings::values_on(&manifest.settings, saved.as_ref(), device.as_ref(), lists, platform)))
+    Ok((Value::Object(settings::values_on(&manifest.settings, saved.as_ref(), device.as_ref(), lists, platform)), on_device))
 }
 
 /// After an install or an update, what a change of `scope` left in the device document goes
@@ -1288,7 +1293,7 @@ fn skill_options_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, l
         store.put(ns, SETTINGS_COLLECTION, SETTINGS_OPTIONS_DOC, doc)?;
     }
     let changed = new.is_some();
-    let device = device_settings(store, manifest)?;
+    let device = device_values(store, manifest)?;
     Ok((Value::Object(settings::values_on(&manifest.settings, saved, device.as_ref(), new.or(lists).as_ref(), settings_platform())), changed))
 }
 
@@ -1433,14 +1438,14 @@ pub async fn skill_call(
         "settings.get" => skill_settings_read(&state.store, &manifest, &ns),
         "settings.set" => {
             let p: SettingParams = serde_json::from_value(params)?;
-            let all = {
+            let (all, on_device) = {
                 // Il mutex non custodisce dati: se un panico lo avesse «avvelenato» si può riprendere.
                 let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
                 skill_settings_write(&state.store, &manifest, &ns, &p.id, p.value)?
             };
             // The skill hears of the change as of any of its settings; a device entry does not
             // wake the synchronization, which has nothing to send for it.
-            if writes_on_device(&manifest, &p.id) {
+            if on_device {
                 app.state::<crate::notices::Notices>().changed_on_device(&ns, SETTINGS_COLLECTION, Some(SETTINGS_DOC));
             } else {
                 notify(&app, &ns, SETTINGS_COLLECTION, SETTINGS_DOC);
@@ -1565,7 +1570,7 @@ mod tests {
         let ns = skill_ns("prova");
         assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), json!({ "siti-evitati": [], "soglia": 5.99 }));
 
-        let dopo = skill_settings_write(&store, &m, &ns, "siti-evitati", json!(["NEGOZIOUNO"])).unwrap();
+        let (dopo, _) = skill_settings_write(&store, &m, &ns, "siti-evitati", json!(["NEGOZIOUNO"])).unwrap();
         assert_eq!(dopo, json!({ "siti-evitati": ["NEGOZIOUNO"], "soglia": 5.99 }));
         assert_eq!(skill_settings_read(&store, &m, &ns).unwrap(), dopo);
         // Nell'archivio va solo la voce scritta: la soglia mai toccata resta al predefinito del manifest.
@@ -2481,13 +2486,13 @@ mod tests {
         let store = archivio();
         let ns = skill_ns("prova");
         let m = with_device(Some("device"));
-        skill_settings_write(&store, &m, &ns, "soglia", json!(8)).unwrap();
+        assert!(!skill_settings_write(&store, &m, &ns, "soglia", json!(8)).unwrap().1);
         let main_before = store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap();
-        let all = skill_settings_write(&store, &m, &ns, "swipe", json!(true)).unwrap();
+        let (all, on_device) = skill_settings_write(&store, &m, &ns, "swipe", json!(true)).unwrap();
+        assert!(on_device);
         assert_eq!(all, json!({ "swipe": true, "soglia": 8 }));
         assert_eq!(store.get(NS_LOCAL, DEVICE_SETTINGS, "prova").unwrap().unwrap().data, json!({ "swipe": true }));
         assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap(), main_before);
-        assert!(writes_on_device(&m, "swipe") && !writes_on_device(&m, "soglia"));
         // Read again, as after a restart.
         assert_eq!(skill_settings_read(&store, &m, &ns).unwrap()["swipe"], json!(true));
         // A key with the same id in `main` (from another device, from a file) does not count.

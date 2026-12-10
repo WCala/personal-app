@@ -423,42 +423,38 @@ export default function SkillSettings({ skill, backend, deviceSettings, pages, o
     </div>
   );
 
-  if (pages) {
-    const page = open?.kind === "page" ? (skill.manifest.settingsPages ?? []).find((p) => p.id === open.id) : undefined;
-    const rows = pagesWith(skill.manifest.settingsPages, specs);
-    const heading = open === null ? skill.name : open.kind === "news" ? "Novità" : (page?.label ?? "");
-    return (
-      <section className="page settings" aria-busy={values === null && !loadError}>
-        <header className="settings-head">
-          {open === null ? (
-            <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
-              <Icon name="back" />
-            </button>
-          ) : (
-            <button type="button" className="icon-btn" onClick={close} aria-label={`Torna a ${skill.name}`}>
-              <Icon name="back" />
-            </button>
-          )}
-          <SkillIcon src={skill.icon} name={skill.name} size={44} />
-          <h1 ref={title} tabIndex={-1} id={open?.kind === "news" ? NEWS_TITLE : undefined}>
-            {heading}
-          </h1>
-        </header>
+  // Without pages (Windows) everything is on the main page, as before 0.1.6, and `open` stays null.
+  const rows = pages ? pagesWith(skill.manifest.settingsPages, specs) : [];
+  const page = open?.kind === "page" ? rows.find((p) => p.id === open.id) : undefined;
+  const heading = open === null ? skill.name : open.kind === "news" ? "Novità" : (page?.label ?? "");
+  return (
+    <section className="page settings" aria-busy={values === null && !loadError}>
+      <header className="settings-head">
+        <button type="button" className="icon-btn" onClick={open ? close : onBack} aria-label={open ? `Torna a ${skill.name}` : "Torna alle Impostazioni"}>
+          <Icon name="back" />
+        </button>
+        <SkillIcon src={skill.icon} name={skill.name} size={44} />
+        <h1 ref={title} tabIndex={-1} id={open?.kind === "news" ? NEWS_TITLE : undefined}>
+          {heading}
+        </h1>
+      </header>
 
-        {open === null && (
-          <>
-            {specs.length > 0 && (
-              <p className="help settings-origin">
-                Queste voci le ha definite la skill, non l'app. Ciò che scrivi qui lo legge la skill: non metterci password.
-                {skill.source?.label ? ` La skill arriva da ${skill.source.label}.` : ""}
-              </p>
-            )}
-            {loadError && (
-              <p className="notice is-error" role="alert">
-                Le impostazioni non si leggono. {loadError}
-              </p>
-            )}
-            {values && entriesOn(specs, null).map(entry)}
+      {open === null && (
+        <>
+          {/* Le voci qui sotto le ha scritte la skill: l'app dice di chi sono, con parole sue. */}
+          {specs.length > 0 && (
+            <p className="help settings-origin">
+              Queste voci le ha definite la skill, non l'app. Ciò che scrivi qui lo legge la skill: non metterci password.
+              {skill.source?.label ? ` La skill arriva da ${skill.source.label}.` : ""}
+            </p>
+          )}
+          {loadError && (
+            <p className="notice is-error" role="alert">
+              Le impostazioni non si leggono. {loadError}
+            </p>
+          )}
+          {values && (pages ? entriesOn(specs, null) : specs).map(entry)}
+          {pages ? (
             <ul className="settings-pages">
               {rows.map((p) => (
                 <li key={p.id}>
@@ -475,41 +471,13 @@ export default function SkillSettings({ skill, backend, deviceSettings, pages, o
                 </button>
               </li>
             </ul>
-          </>
-        )}
-        {open?.kind === "page" && values && entriesOn(specs, open.id).map(entry)}
-        {open?.kind === "news" && <UpdateLog skillId={skill.id} backend={backend} inPage />}
-      </section>
-    );
-  }
-
-  return (
-    <section className="page settings" aria-busy={values === null && !loadError}>
-      <header className="settings-head">
-        <button type="button" className="icon-btn" onClick={onBack} aria-label="Torna alle Impostazioni">
-          <Icon name="back" />
-        </button>
-        <SkillIcon src={skill.icon} name={skill.name} size={44} />
-        <h1 ref={title} tabIndex={-1}>
-          {skill.name}
-        </h1>
-      </header>
-
-      {/* Le voci qui sotto le ha scritte la skill: l'app dice di chi sono, con parole sue. */}
-      <p className="help settings-origin">
-        Queste voci le ha definite la skill, non l'app. Ciò che scrivi qui lo legge la skill: non metterci password.
-        {skill.source?.label ? ` La skill arriva da ${skill.source.label}.` : ""}
-      </p>
-
-      {loadError && (
-        <p className="notice is-error" role="alert">
-          Le impostazioni non si leggono. {loadError}
-        </p>
+          ) : (
+            <UpdateLog skillId={skill.id} backend={backend} inPage={false} />
+          )}
+        </>
       )}
-
-      {values && specs.map(entry)}
-
-      <UpdateLog skillId={skill.id} backend={backend} inPage={false} />
+      {open?.kind === "page" && values && entriesOn(specs, open.id).map(entry)}
+      {open?.kind === "news" && <UpdateLog skillId={skill.id} backend={backend} inPage />}
     </section>
   );
 }

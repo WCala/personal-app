@@ -243,6 +243,11 @@ fn once_done(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
+/// How many documents of namespace `ns` are alive.
+fn live_in(conn: &Connection, ns: &str) -> rusqlite::Result<usize> {
+    conn.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get::<_, i64>(0)).map(|n| n as usize)
+}
+
 /// Da chiamare prima di cancellare righe: mette da parte l'ultimo numero d'ordine.
 pub(crate) fn keep_seq(conn: &Connection) -> rusqlite::Result<()> {
     let last = last_seq(conn)?;
@@ -526,11 +531,10 @@ impl Store {
     pub fn drop_namespace(&self, ns: &str) -> Result<usize> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let live: i64 = tx.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [ns], |r| r.get(0))?;
-        keep_seq(&tx)?;
-        tx.execute("DELETE FROM docs WHERE ns=?1", [ns])?;
+        let live = live_in(&tx, ns)?;
+        drop_ns(&tx, ns)?;
         tx.commit()?;
-        Ok(live as usize)
+        Ok(live)
     }
 
     /// The data of skill `id` and its device settings, physically and in one transaction, as
@@ -541,12 +545,11 @@ impl Store {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let ns = skill_ns(id);
-        let live: i64 = tx.query_row("SELECT COUNT(*) FROM docs WHERE ns=?1 AND deleted=0", [&ns], |r| r.get(0))?;
-        keep_seq(&tx)?;
-        tx.execute("DELETE FROM docs WHERE ns=?1", [&ns])?;
+        let live = live_in(&tx, &ns)?;
+        drop_ns(&tx, &ns)?;
         tx.execute("DELETE FROM docs WHERE ns=?1 AND collection=?2 AND id=?3", [NS_LOCAL, DEVICE_SETTINGS, id])?;
         tx.commit()?;
-        Ok(live as usize)
+        Ok(live)
     }
 
     /// Le skill installate sono di ogni dispositivo: le prime versioni le tenevano in

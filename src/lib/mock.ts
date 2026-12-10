@@ -334,7 +334,7 @@ export const backend: Backend = {
       return Object.fromEntries(
         specs.map((s) => {
           // The preview's platform is "browser": no `platformDefault` names it, so `default` applies.
-          const fallback = s.type === "marks" ? {} : s.scope === "device" ? ((s.platformDefault as Record<string, unknown> | undefined)?.browser ?? s.default) : s.default;
+          const fallback = s.type === "marks" ? {} : s.default;
           const stored = s.scope === "device" ? device : main;
           return [s.id, Object.hasOwn(stored, s.id) ? stored[s.id] : fallback];
         }),

@@ -42,19 +42,24 @@ impl Notices {
     pub fn changed(&self, ns: &str, collection: &str, id: Option<&str>) {
         #[cfg(all(target_os = "linux", debug_assertions))]
         crate::sync::local_change(ns);
-        let _ = self.0.send((ns.to_string(), collection.to_string(), id.map(str::to_string)));
+        self.send(ns, collection, id);
     }
 
     /// A change of a skill's device settings (`local/deviceSettings`), announced as a change
     /// of its settings: only the notice, without waking the synchronization (it has nothing
     /// to send, and it would tell the other device when the setting changed).
     pub fn changed_on_device(&self, ns: &str, collection: &str, id: Option<&str>) {
-        let _ = self.0.send((ns.to_string(), collection.to_string(), id.map(str::to_string)));
+        self.send(ns, collection, id);
     }
 
     /// Un cambiamento arrivato da un altro dispositivo: solo l'avviso, senza id.
     #[cfg_attr(not(all(target_os = "linux", debug_assertions)), allow(dead_code))]
     pub fn changed_by_sync(&self, ns: &str, collection: &str) {
-        let _ = self.0.send((ns.to_string(), collection.to_string(), None));
+        self.send(ns, collection, None);
+    }
+
+    /// Only the notice to the page, whoever made the change.
+    fn send(&self, ns: &str, collection: &str, id: Option<&str>) {
+        let _ = self.0.send((ns.to_string(), collection.to_string(), id.map(str::to_string)));
     }
 }
