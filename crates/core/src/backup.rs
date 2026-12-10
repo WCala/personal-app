@@ -355,6 +355,9 @@ impl Backup {
             if compact_exceeds(doc.data.get(), MAX_DOC_BYTES) {
                 return Err(bad_doc(i, TOO_BIG));
             }
+            // Since serde_json 1.0.157 the library already refuses the whole file when this key is
+            // the first key of an object in a document kept as text (`RawBackup`); anywhere else
+            // only this check and `safe_json` refuse it.
             if doc.data.get().contains(RAW_VALUE_KEY) {
                 return Err(bad_doc(i, "contiene una chiave riservata a chi legge il JSON"));
             }
@@ -741,13 +744,18 @@ mod tests {
         assert!(err.contains("(il numero 2)") && !err.contains("troppo grande"), "{err}");
     }
 
-    // The reserved key is rejected even when written with escapes.
+    // The reserved key, written with escapes as the first key of an object, makes the whole
+    // file refused; the same file with an innocuous escaped key in the same place is read (see
+    // `serde_json_internal_key`).
     #[test]
     fn escaped_reserved_key() {
-        let text = serde_json::to_string(&file()).unwrap().replace(r#"{"testo":"ciao"}"#, r#"{"x":{"\u0024serde_json::private::RawValue":"[1,2]"}}"#);
-        assert!(!text.contains("$serde_json"));
-        let err = refused_bytes(text.as_bytes());
-        assert!(err.contains("(il numero 2)"), "{err}");
+        let with = |doc: &str| serde_json::to_string(&file()).unwrap().replace(r#"{"testo":"ciao"}"#, doc);
+        let text = with(r#"{"x":{"\u0024serde_json::private::RawValue":"[1,2]"}}"#);
+        assert!(!text.contains(r#"{"testo":"ciao"}"#) && !text.contains("$serde_json"));
+        refused_bytes(text.as_bytes());
+        let innocuous = with(r#"{"x":{"\u0024innocua":"[1,2]"}}"#);
+        assert!(!innocuous.contains(r#"{"testo":"ciao"}"#));
+        assert_eq!(docs(&Backup::parse(innocuous.as_bytes(), "note", MAX).unwrap()).len(), 2);
     }
 
     // A document's size is counted without indentation whitespace.
@@ -850,15 +858,36 @@ mod tests {
         assert_eq!(err, format!("Il backup contiene troppe raccolte: al massimo {MAX_COLLECTIONS}"));
     }
 
-    // A document with serde_json's internal key is rejected.
+    // A document with serde_json's internal key as the first key of an object makes the whole
+    // file refused: since serde_json 1.0.157 the library refuses it while it keeps the document
+    // as text, before the app's own checks. The same file with an innocuous key in the same
+    // place is read.
     #[test]
     fn serde_json_internal_key() {
         // Con `raw_value`, un oggetto con questa sola chiave verrebbe sostituito dal JSON
         // scritto nel suo valore: un secondo documento nascosto nel primo.
-        let mut v = file();
-        v["documenti"][1]["data"] = json!({ "dentro": { "$serde_json::private::RawValue": "[1, 2]" } });
-        let err = refused(&v);
+        let with_key = |key: &str| {
+            let mut v = file();
+            v["documenti"][1]["data"] = json!({ "dentro": serde_json::Map::from_iter([(key.to_string(), json!("[1, 2]"))]) });
+            serde_json::to_vec(&v).unwrap()
+        };
+        refused_bytes(&with_key(RAW_VALUE_KEY));
+        assert_eq!(docs(&Backup::parse(&with_key("innocua"), "note", MAX).unwrap()).len(), 2);
+    }
+
+    // The library checks only the first key of an object: after another key, the reserved key
+    // reaches the app's checks, which refuse the document by its number (plain: the search in
+    // the text; with escapes: `safe_json`).
+    #[test]
+    fn reserved_key_not_first() {
+        let with = |doc: &str| serde_json::to_string(&file()).unwrap().replace(r#"{"testo":"ciao"}"#, doc);
+        let plain = with(r#"{"x":{"a":1,"$serde_json::private::RawValue":"[1,2]"}}"#);
+        let escaped = with(r#"{"x":{"a":1,"\u0024serde_json::private::RawValue":"[1,2]"}}"#);
+        assert!(!plain.contains(r#"{"testo":"ciao"}"#) && !escaped.contains("$serde_json"));
+        let err = refused_bytes(plain.as_bytes());
         assert!(err.contains("(il numero 2)") && err.contains("riservata"), "{err}");
+        let err = refused_bytes(escaped.as_bytes());
+        assert!(err.contains("(il numero 2)"), "{err}");
     }
 
     #[test]
