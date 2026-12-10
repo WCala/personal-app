@@ -737,16 +737,24 @@ pub fn skill_update_log(state: State<'_, AppState>, token: String, id: String) -
 }
 
 /// The version a skill was updated to by itself, once: the first opening after the update
-/// shows it, then it is gone.
+/// shows it, then it is gone. Until then Home marks the skill's icon (`updatedByItself` in
+/// the record): the change is announced, so the mark goes without a restart.
 #[tauri::command]
-pub fn skill_update_notice(state: State<'_, AppState>, token: String, id: String) -> Result<Option<String>> {
+pub fn skill_update_notice(app: AppHandle, state: State<'_, AppState>, token: String, id: String) -> Result<Option<String>> {
     state.session.check(&token)?;
-    let Some(mut doc) = state.store.get(NS_LOCAL, "installed", &id)? else { return Ok(None) };
+    let Some(version) = take_update_notice(&state.store, &id)? else { return Ok(None) };
+    notify(&app, NS_LOCAL, "installed", &id);
+    Ok(Some(version))
+}
+
+/// Takes the mark of an automatic update away from the record of `id`, and gives the version.
+fn take_update_notice(store: &Store, id: &str) -> Result<Option<String>> {
+    let Some(mut doc) = store.get(NS_LOCAL, "installed", id)? else { return Ok(None) };
     let Some(record) = doc.data.as_object_mut() else { return Ok(None) };
     if record.remove("updatedByItself").is_none() {
         return Ok(None);
     }
-    state.store.put(NS_LOCAL, "installed", &id, &doc.data)?;
+    store.put(NS_LOCAL, "installed", id, &doc.data)?;
     Ok(doc.data["version"].as_str().map(String::from))
 }
 
@@ -2507,6 +2515,17 @@ mod tests {
         assert_eq!(settings_moved_out(&store, &normal).unwrap(), (false, true));
         assert!(store.get(NS_LOCAL, DEVICE_SETTINGS, "prova").unwrap().is_none());
         assert_eq!(skill_settings_read(&store, &normal, &ns).unwrap()["swipe"], json!(false));
+    }
+
+    // The mark of an automatic update is taken once; the record stays, without it.
+    #[test]
+    fn update_notice_once() {
+        let store = archivio();
+        store.put(NS_LOCAL, "installed", "prova", &json!({ "id": "prova", "version": "1.2.0", "updatedByItself": true })).unwrap();
+        assert_eq!(take_update_notice(&store, "prova").unwrap().as_deref(), Some("1.2.0"));
+        assert_eq!(take_update_notice(&store, "prova").unwrap(), None);
+        assert_eq!(store.get(NS_LOCAL, "installed", "prova").unwrap().unwrap().data, json!({ "id": "prova", "version": "1.2.0" }));
+        assert_eq!(take_update_notice(&store, "altra").unwrap(), None);
     }
 
     // Device settings hold on Linux and Android, read for the platform the app runs on.
