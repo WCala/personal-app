@@ -305,8 +305,10 @@ impl Index {
             name: Option<String>,
             #[serde(default)]
             maintainer: Option<String>,
-            // Each entry as text: read as a `Value` here, `serde_json` would already expand its
-            // reserved key; `safe_json` reads it below, one entry at a time.
+            // Each entry as text, read below one at a time with `safe_json`: read as a `Value`
+            // here, `serde_json` would expand its reserved key. Since serde_json 1.0.157 an
+            // entry with that key already fails here, and with it the whole index; `safe_json`
+            // stays as the second defense.
             #[serde(default)]
             skills: Vec<Box<serde_json::value::RawValue>>,
         }
@@ -329,7 +331,7 @@ impl Index {
             ..Default::default()
         };
         let mut ids = std::collections::HashSet::new();
-        // Una voce sbagliata non deve nascondere tutte le altre.
+        // A wrong entry does not hide the others; one with the reserved key does, see `skills`.
         for text in raw.skills {
             let value = match crate::safe_json::from_str(text.get()) {
                 Ok(value) => value,
@@ -875,27 +877,34 @@ mod tests {
         ]);
     }
 
-    // The reserved key of `serde_json` in an entry is refused, not expanded: the entry is
-    // skipped and the others stay, wherever the key is and however it is written.
+    // An entry with the reserved key of `serde_json`, wherever the key is and however it is
+    // written, makes the whole index unreadable: since serde_json 1.0.157 the library refuses
+    // it while it keeps the entry as text, before `safe_json` (which stays as a second
+    // defense). The same index with an innocuous key in its place is read, with «buona».
     #[test]
     fn reserved_key_entry() {
-        let key = crate::safe_json::RAW_VALUE_KEY;
         let sha = "a".repeat(64);
         let good = serde_json::json!({"id": "buona", "name": "Buona", "version": "1.0.0",
             "files": [{"path": "index.html", "sha256": sha, "size": 10}]});
         let hidden = serde_json::json!({"id": "nascosta", "name": "Nascosta", "version": "1.0.0",
             "files": [{"path": "index.html", "sha256": sha, "size": 10}]}).to_string();
         let file = serde_json::json!({"path": "index.html", "sha256": sha, "size": 10}).to_string();
-        let entries = [
+        // The four forms: the whole entry, inside `files`, deep in a list, written with escapes.
+        let entries = |key: &str, escaped: &str| [
             format!(r#"{{"{key}":{}}}"#, serde_json::to_string(&hidden).unwrap()),
             format!(r#"{{"id":"x","name":"X","version":"1.0.0","files":[{{"{key}":{}}}]}}"#, serde_json::to_string(&file).unwrap()),
             format!(r#"{{"id":"x","name":"X","version":"1.0.0","provides":[{}{{"{key}":"1"}}{}],"files":[]}}"#, "[".repeat(60), "]".repeat(60)),
-            r#"{"id":"x","name":"X","version":"1.0.0","files":[],"x":{"\u0024serde_json::private::RawValue":"[1]"}}"#.to_string(),
+            format!(r#"{{"id":"x","name":"X","version":"1.0.0","files":[],"x":{{"{escaped}":"[1]"}}}}"#),
         ];
-        let text = format!(r#"{{"schema":1,"skills":[{},{}]}}"#, good, entries.join(","));
-        let index = Index::parse(text.as_bytes()).unwrap();
-        assert_eq!(index.skills.iter().map(|s| s.manifest.id.as_str()).collect::<Vec<_>>(), ["buona"]);
-        assert_eq!(index.skipped, vec!["?: Dati non validi: chiave riservata"; 4]);
+        let reserved = entries(crate::safe_json::RAW_VALUE_KEY, r"\u0024serde_json::private::RawValue");
+        let innocuous = entries("innocua", r"\u0024innocua");
+        assert!(reserved[3].contains(r"\u0024serde_json") && !reserved[3].contains("$serde_json"));
+        let index = |entry: &str| format!(r#"{{"schema":1,"skills":[{good},{entry}]}}"#);
+        for (bad, fine) in reserved.iter().zip(&innocuous) {
+            assert!(Index::parse(index(bad).as_bytes()).is_err(), "{bad}");
+            let read = Index::parse(index(fine).as_bytes()).unwrap();
+            assert!(read.skills.iter().any(|s| s.manifest.id == "buona"), "{fine}");
+        }
     }
 
     #[test]
