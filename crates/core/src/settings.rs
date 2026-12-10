@@ -501,28 +501,18 @@ pub fn with_value_on(
     Ok(if on_device { Written::Device(mine) } else { Written::Main(main) })
 }
 
-/// What a change of `scope` left in the other place, to take away when a version is
-/// installed. `main`: the document without the keys of entries that are now device entries;
-/// `device`: the device document without the keys that are not device entries now, or
-/// `Some(None)` when nothing is left in it. `None` where nothing was left: nothing to write.
-/// Undeclared keys in `main` stay until the next write, as before 0.1.6.
-#[derive(Debug, Default, PartialEq)]
-pub struct Misplaced {
-    pub main: Option<Map<String, Value>>,
-    pub device: Option<Option<Map<String, Value>>>,
-}
-
-/// Only where device entries hold: the scope is read as it is on those platforms.
-pub fn misplaced(settings: &[Setting], stored: Option<&Value>, device: Option<&Value>) -> Misplaced {
+/// What a change of `scope` left in the device document, to take away when a version is
+/// installed: the document without the keys that are not device entries now, `Some(None)`
+/// when nothing is left in it, `None` when there is nothing to take away. Only `local` is
+/// cleaned: a key left in `main` by an entry that moved to the device is never written from
+/// here (that document travels), is ignored when reading, and counts again if a later version
+/// makes the entry a normal one.
+pub fn misplaced(settings: &[Setting], device: Option<&Value>) -> Option<Option<Map<String, Value>>> {
     let is_device = |id: &str| settings.iter().any(|s| s.id == id && s.scope.as_deref() == Some(DEVICE_SCOPE));
-    let main = stored.and_then(Value::as_object).filter(|doc| doc.keys().any(|k| is_device(k))).map(|doc| {
-        doc.iter().filter(|(k, _)| !is_device(k)).map(|(k, v)| (k.clone(), v.clone())).collect::<Map<_, _>>()
-    });
-    let device = device.and_then(Value::as_object).filter(|doc| doc.keys().any(|k| !is_device(k))).map(|doc| {
+    device.and_then(Value::as_object).filter(|doc| doc.keys().any(|k| !is_device(k))).map(|doc| {
         let kept: Map<_, _> = doc.iter().filter(|(k, _)| is_device(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         (!kept.is_empty()).then_some(kept)
-    });
-    Misplaced { main, device }
+    })
 }
 
 /// The document of the lists to save after `list` becomes the list of the `marks` entry `id`;
@@ -1301,14 +1291,10 @@ mod tests {
     #[test]
     fn device_misplaced() {
         let settings = with_soglia();
-        let nothing = misplaced(&settings, Some(&json!({ "soglia": 7, "vecchia": 1 })), Some(&json!({ "swipe": true })));
-        assert_eq!(nothing, Misplaced::default(), "undeclared keys in main wait for the next write");
-        assert_eq!(misplaced(&settings, None, None), Misplaced::default());
-        let both = misplaced(&settings, Some(&json!({ "soglia": 7, "swipe": true })), Some(&json!({ "swipe": false, "soglia": 9, "via": 1 })));
-        assert_eq!(both.main.map(Value::Object), Some(json!({ "soglia": 7 })));
-        assert_eq!(both.device.map(|d| d.map(Value::Object)), Some(Some(json!({ "swipe": false }))));
-        let emptied = misplaced(&settings, None, Some(&json!({ "soglia": 9 })));
-        assert_eq!(emptied.device, Some(None), "an empty device document goes");
-        assert_eq!(emptied.main, None);
+        assert_eq!(misplaced(&settings, Some(&json!({ "swipe": true }))), None, "nothing to take away");
+        assert_eq!(misplaced(&settings, None), None);
+        let left = misplaced(&settings, Some(&json!({ "swipe": false, "soglia": 9, "via": 1 })));
+        assert_eq!(left.map(|d| d.map(Value::Object)), Some(Some(json!({ "swipe": false }))));
+        assert_eq!(misplaced(&settings, Some(&json!({ "soglia": 9 }))), Some(None), "an empty device document goes");
     }
 }

@@ -613,8 +613,9 @@ fn record_install(
         let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         settings_moved_out(&state.store, m)?
     };
-    if moved.0 {
-        notify(app, &skill_ns(&m.id), SETTINGS_COLLECTION, SETTINGS_DOC);
+    if moved {
+        // An open settings page reads the values again; nothing to send to other devices.
+        app.state::<crate::notices::Notices>().changed_on_device(&skill_ns(&m.id), SETTINGS_COLLECTION, Some(SETTINGS_DOC));
     }
     #[cfg(all(target_os = "linux", debug_assertions))]
     crate::sync::installed(&m.id);
@@ -1245,26 +1246,21 @@ fn skill_settings_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, 
     Ok(Value::Object(settings::values_on(&manifest.settings, saved.as_ref(), device.as_ref(), lists, platform)))
 }
 
-/// After an install or an update, what a change of `scope` left in the other place goes
-/// (`settings::misplaced`): written only when such a key is there. Returns whether `main` and
-/// whether the device document changed. Chi chiama tiene `settings_lock`.
-fn settings_moved_out(store: &Store, manifest: &Manifest) -> Result<(bool, bool)> {
+/// After an install or an update, what a change of `scope` left in the device document goes
+/// (`settings::misplaced`): written only when such a key is there, and only in `local`, never
+/// in a document that travels. Returns whether the device document changed. Chi chiama tiene
+/// `settings_lock`.
+fn settings_moved_out(store: &Store, manifest: &Manifest) -> Result<bool> {
     if settings_platform().is_none() {
-        return Ok((false, false));
+        return Ok(false);
     }
-    let ns = skill_ns(&manifest.id);
-    let saved = store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC)?.map(|d| d.data);
     let device = device_settings(store, manifest)?;
-    let gone = settings::misplaced(&manifest.settings, saved.as_ref(), device.as_ref());
-    if let Some(doc) = &gone.main {
-        store.put(&ns, SETTINGS_COLLECTION, SETTINGS_DOC, &Value::Object(doc.clone()))?;
-    }
-    match &gone.device {
-        Some(Some(doc)) => store.put(NS_LOCAL, DEVICE_SETTINGS, &manifest.id, &Value::Object(doc.clone())).map(|_| ())?,
+    match settings::misplaced(&manifest.settings, device.as_ref()) {
+        Some(Some(doc)) => store.put(NS_LOCAL, DEVICE_SETTINGS, &manifest.id, &Value::Object(doc)).map(|_| ())?,
         Some(None) => store.delete(NS_LOCAL, DEVICE_SETTINGS, &manifest.id).map(|_| ())?,
-        None => {}
+        None => return Ok(false),
     }
-    Ok((gone.main.is_some(), gone.device.is_some()))
+    Ok(true)
 }
 
 /// `settings.setOptions`: the list of elements of a `marks` entry, given by the skill. It goes
@@ -2496,37 +2492,42 @@ mod tests {
         skill_settings_write(&store, &m, &ns, "soglia", json!(8)).unwrap();
         skill_settings_write(&store, &m, &ns, "swipe", json!(true)).unwrap();
         let before = store.changes_since(0, 1000).unwrap().1;
-        assert_eq!(settings_moved_out(&store, &m).unwrap(), (false, false));
+        assert!(!settings_moved_out(&store, &m).unwrap());
         assert_eq!(store.changes_since(0, 1000).unwrap().1, before, "nothing written");
         // A skill without device entries, with its values saved.
         let plain = archivio();
         skill_settings_write(&plain, &con_impostazioni(), &ns, "soglia", json!(8)).unwrap();
         let before = plain.changes_since(0, 1000).unwrap().1;
-        assert_eq!(settings_moved_out(&plain, &con_impostazioni()).unwrap(), (false, false));
+        assert!(!settings_moved_out(&plain, &con_impostazioni()).unwrap());
         assert_eq!(plain.changes_since(0, 1000).unwrap().1, before, "nothing written");
         // Nothing saved yet: nothing written either.
         let empty = archivio();
-        assert_eq!(settings_moved_out(&empty, &m).unwrap(), (false, false));
+        assert!(!settings_moved_out(&empty, &m).unwrap());
         assert_eq!(empty.changes_since(0, 1000).unwrap().0.len(), 0);
     }
 
-    // A version that moves an entry to the device takes its old key out of `main`; one that
-    // moves it back takes the device value away. Both start again from the default.
+    // A change of `scope` writes no document that travels, in either direction: moving an
+    // entry to the device leaves its old key in `main`, ignored; moving it back takes the
+    // device value away, and the key left in `main` counts again.
     #[test]
-    fn scope_change_cleans() {
+    fn scope_change_local_only() {
         let store = archivio();
         let ns = skill_ns("prova");
         let normal = with_device(None);
         skill_settings_write(&store, &normal, &ns, "swipe", json!(true)).unwrap();
         skill_settings_write(&store, &normal, &ns, "soglia", json!(8)).unwrap();
+        let travelling = || store.changes_since(0, 1000).unwrap().1;
+        let before = travelling();
         let device = with_device(Some("device"));
-        assert_eq!(settings_moved_out(&store, &device).unwrap(), (true, false));
-        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap().data, json!({ "soglia": 8 }));
-        assert_eq!(skill_settings_read(&store, &device, &ns).unwrap()["swipe"], json!(false));
-        skill_settings_write(&store, &device, &ns, "swipe", json!(true)).unwrap();
-        assert_eq!(settings_moved_out(&store, &normal).unwrap(), (false, true));
+        assert!(!settings_moved_out(&store, &device).unwrap());
+        assert_eq!(travelling(), before, "nothing that travels was written");
+        assert_eq!(store.get(&ns, SETTINGS_COLLECTION, SETTINGS_DOC).unwrap().unwrap().data, json!({ "swipe": true, "soglia": 8 }));
+        assert_eq!(skill_settings_read(&store, &device, &ns).unwrap()["swipe"], json!(false), "the key in main is ignored");
+        skill_settings_write(&store, &device, &ns, "swipe", json!(false)).unwrap();
+        assert!(settings_moved_out(&store, &normal).unwrap());
+        assert_eq!(travelling(), before, "nothing that travels was written");
         assert!(store.get(NS_LOCAL, DEVICE_SETTINGS, "prova").unwrap().is_none());
-        assert_eq!(skill_settings_read(&store, &normal, &ns).unwrap()["swipe"], json!(false));
+        assert_eq!(skill_settings_read(&store, &normal, &ns).unwrap()["swipe"], json!(true), "the old key counts again");
     }
 
     // The mark of an automatic update is taken once; the record stays, without it.
