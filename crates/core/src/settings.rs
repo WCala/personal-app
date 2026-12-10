@@ -524,8 +524,9 @@ pub fn with_value(settings: &[Setting], stored: Option<&Value>, lists: Option<&V
 
 /// As `with_value`, on `platform`: a device entry gives its document in `local` (the device
 /// entries already chosen, plus this one) and leaves `main` alone; a normal entry gives
-/// `main`, without the keys of device entries. The values of both places together must fit
-/// one document.
+/// `main`, where a key left by a device entry stays as it was (that document travels: on
+/// Windows, or after a later version, the entry may be a normal one again). The values of both
+/// places together must fit one document, that key counted too.
 pub fn with_value_on(
     settings: &[Setting],
     stored: Option<&Value>,
@@ -542,6 +543,7 @@ pub fn with_value_on(
     setting.check_value(&value, &options(setting, lists)).map_err(|e| Error::Invalid(format!("Impostazione «{id}»: {e}")))?;
     let on_device = setting.on_device(platform);
     let mut main = kept_in(settings, stored, false, platform);
+    main.extend(kept_in(settings, stored, true, platform));
     let mut mine = kept_in(settings, device, true, platform);
     if on_device { &mut mine } else { &mut main }.insert(setting.id.clone(), value);
     if !fits_documents(&main, &mine) {
@@ -1283,7 +1285,7 @@ mod tests {
     }
 
     // Writing a device entry gives the device document alone; a normal entry gives `main`,
-    // without the keys of device entries.
+    // with the keys device entries left there untouched.
     #[test]
     fn device_written_one_place() {
         let settings = with_soglia();
@@ -1296,7 +1298,9 @@ mod tests {
         let Written::Main(doc) = with_value_on(&settings, Some(&main), Some(&device), None, Some("linux"), "soglia", json!(8)).unwrap() else {
             panic!("a normal entry writes main")
         };
-        assert_eq!(Value::Object(doc), json!({ "soglia": 8 }));
+        // The key a device entry left in `main` stays as it was: that document travels, and the
+        // key is ignored here but counts where the entry is a normal one (Windows, a later version).
+        assert_eq!(Value::Object(doc), json!({ "swipe": true, "soglia": 8 }));
         // The same checks as any entry.
         assert!(with_value_on(&settings, None, None, None, Some("linux"), "swipe", json!(1)).is_err());
         assert!(with_value_on(&settings, None, None, None, Some("linux"), "altra", json!(true)).is_err());
