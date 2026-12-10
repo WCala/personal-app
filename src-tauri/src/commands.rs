@@ -612,9 +612,15 @@ fn record_install(
     state.store.delete(NS_LOCAL, update::KEPT_DATA, &m.id)?;
     state.store.put(NS_APP, "origins", &m.id, &json!({ "source": registry.source().label() }))?;
     notify(app, NS_LOCAL, "installed", &m.id);
+    // The skill is already in place: a key left in `local` is ignored when reading, so a
+    // cleaning that fails does not make the install fail.
     let moved = {
         let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
-        settings_moved_out(&state.store, m)?
+        settings_moved_out(&state.store, m).unwrap_or_else(|_e| {
+            #[cfg(debug_assertions)]
+            eprintln!("[settings] {}: device settings not cleaned: {_e}", m.id);
+            false
+        })
     };
     if moved {
         // An open settings page reads the values again; nothing to send to other devices.
