@@ -11,7 +11,7 @@ import { backendError } from "./backend-error";
 import { BLOCK_SHORT, changedNotice } from "./catalog-signing";
 
 const REGISTRY = "/demo-registry";
-const APP_VERSION = "0.1.5";
+const APP_VERSION = "0.1.6";
 /** Whether version `a` is below `b`, compared as numbers, as the backend does (`update.rs`). */
 function below(a: string, b: string): boolean {
   const [x, y] = [a, b].map((v) => v.split(".").map(Number));
