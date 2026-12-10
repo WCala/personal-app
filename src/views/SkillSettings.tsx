@@ -146,7 +146,12 @@ export default function SkillSettings({ skill, backend, deviceSettings, pages, o
   const [pending, setPending] = useState(0);
   const title = useRef<HTMLHeadingElement>(null);
   const [open, setOpen] = useState<Open | null>(null);
-  const close = () => setOpen(null);
+  const close = () => {
+    // A field saves when it loses the focus (`Draft`). Android's Back key removes it with the
+    // page, and a removed field does not always lose it: leave it first, as a tap would.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    setOpen(null);
+  };
   // «Indietro» of Android closes the page first (`useBack` is a stack), then leaves the skill.
   useBack(open !== null, close);
   // Opening a page moves the focus to its title; closing it, back to the row it was opened from.
