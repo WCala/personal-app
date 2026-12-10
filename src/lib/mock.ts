@@ -282,8 +282,13 @@ export const backend: Backend = {
       .map((d) => d.data as LoggedUpdate)
       .sort((a, b) => b.data - a.data);
   },
-  async skillUpdateNotice() {
-    return null;
+  async skillUpdateNotice(id) {
+    // Like the backend: take `updatedByItself` away (the write notifies listeners) and return the version.
+    const doc = read<Installed>("local", "installed", id);
+    if (!doc || doc.updatedByItself !== true) return null;
+    const { updatedByItself: _, ...rest } = doc;
+    write("local", "installed", id, rest);
+    return doc.version;
   },
   async skillSettingOptions(id) {
     return read<Record<string, MarkOption[]>>(`skill:${id}`, SKILL_SETTINGS_COLLECTION, "opzioni") ?? {};

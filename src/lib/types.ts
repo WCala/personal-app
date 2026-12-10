@@ -129,6 +129,8 @@ export type Installed = {
   droppedHosts?: string[];
   /** The local names of `net.allow` that an older version accepted and that no longer count (ADR 0014). */
   droppedLocal?: string[];
+  /** Updated by itself and not opened since (`skill_update_notice` takes it away): Home marks the icon. */
+  updatedByItself?: boolean;
 };
 
 export type AppInfo = {

@@ -2,6 +2,7 @@ import { lazy, Suspense, useMemo, useState } from "react";
 import AvatarFallback from "../components/AvatarFallback";
 import SetupRing from "../components/SetupRing";
 import SkillIcon from "../components/SkillIcon";
+import { dockMark } from "../lib/dock";
 import { renderNotes } from "../lib/markdown";
 import type { AppUpdate, AvatarConfig, Installed } from "../lib/types";
 
@@ -45,19 +46,22 @@ export default function Home({ avatar, accent, installed, updates, appUpdate, on
 
       {!first && (
         <nav className="dock" aria-label="Le tue skill">
-          {installed.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              className="dock-item"
-              onClick={() => onOpenSkill(s.id)}
-              aria-label={updates[s.id] ? `${s.name}, aggiornamento disponibile` : undefined}
-            >
-              <SkillIcon src={s.icon} name={s.name} size={56} filled />
-              {updates[s.id] && <span className="dock-dot" aria-hidden="true" />}
-              <span>{s.name}</span>
-            </button>
-          ))}
+          {installed.map((s) => {
+            const mark = dockMark(s, updates[s.id]);
+            return (
+              <button
+                key={s.id}
+                type="button"
+                className="dock-item"
+                onClick={() => onOpenSkill(s.id)}
+                aria-label={mark.label}
+              >
+                <SkillIcon src={s.icon} name={s.name} size={56} filled />
+                {mark.dot && <span className="dock-dot" aria-hidden="true" />}
+                <span>{s.name}</span>
+              </button>
+            );
+          })}
         </nav>
       )}
     </section>
