@@ -174,6 +174,7 @@ export const backend: Backend = {
     openSkillOnly: true,
     fileCheck: true,
     deviceSettings: true,
+    settingsPages: true,
     appUpdates: true,
     trial: true,
   }),
