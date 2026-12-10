@@ -426,6 +426,11 @@ export default function SkillSettings({ skill, backend, deviceSettings, pages, o
   // Without pages (Windows) everything is on the main page, as before 0.1.6, and `open` stays null.
   const rows = pages ? pagesWith(skill.manifest.settingsPages, specs) : [];
   const page = open?.kind === "page" ? rows.find((p) => p.id === open.id) : undefined;
+  const readError = loadError && (
+    <p className="notice is-error" role="alert">
+      Le impostazioni non si leggono. {loadError}
+    </p>
+  );
   const heading = open === null ? skill.name : open.kind === "news" ? "Novità" : (page?.label ?? "");
   return (
     <section className="page settings" aria-busy={values === null && !loadError}>
@@ -448,11 +453,7 @@ export default function SkillSettings({ skill, backend, deviceSettings, pages, o
               {skill.source?.label ? ` La skill arriva da ${skill.source.label}.` : ""}
             </p>
           )}
-          {loadError && (
-            <p className="notice is-error" role="alert">
-              Le impostazioni non si leggono. {loadError}
-            </p>
-          )}
+          {readError}
           {values && (pages ? entriesOn(specs, null) : specs).map(entry)}
           {pages ? (
             <ul className="settings-pages">
@@ -476,6 +477,8 @@ export default function SkillSettings({ skill, backend, deviceSettings, pages, o
           )}
         </>
       )}
+      {/* A page's entries come from the same reading: without it the page would open empty. */}
+      {open?.kind === "page" && readError}
       {open?.kind === "page" && values && entriesOn(specs, open.id).map(entry)}
       {open?.kind === "news" && <UpdateLog skillId={skill.id} backend={backend} inPage />}
     </section>
