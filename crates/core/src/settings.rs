@@ -6,7 +6,7 @@
 //! sincronizzato), passa dagli stessi controlli, fatti qui sul manifest approvato.
 
 use crate::error::{Error, Result};
-use crate::manifest::{has_visible_text, is_shown_as_written, is_valid_id};
+use crate::manifest::{has_visible_text, is_shown_as_written, is_valid_id, KNOWN_PLATFORMS};
 use crate::store::MAX_DOC_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -91,7 +91,19 @@ pub struct Setting {
     /// Only for `marks`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
+    /// `"device"`: the value stays on the device (`local/deviceSettings`), where device
+    /// entries hold (Linux and Android); elsewhere the entry is a normal one. Since 0.1.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Only with `scope`: platform → default, in place of `default` on that platform.
+    #[serde(default, rename = "platformDefault", skip_serializing_if = "Option::is_none")]
+    pub platform_default: Option<Value>,
 }
+
+/// The value of `scope` that keeps an entry on the device.
+pub const DEVICE_SCOPE: &str = "device";
+/// The first app version that knows `scope`: a manifest that uses it asks for this one.
+pub const DEVICE_SCOPE_SINCE: &str = "0.1.6";
 
 /// Characters that cannot be seen and that `is_shown_as_written` lets through: they are
 /// refused only in the labels a skill gives while it runs, which may come from a web page
@@ -142,6 +154,47 @@ fn is_plain_text(s: &str, max: usize) -> bool {
 }
 
 impl Setting {
+    /// Whether the entry keeps its value on the device on `platform` (`None` where device
+    /// entries do not hold).
+    pub fn on_device(&self, platform: Option<&str>) -> bool {
+        platform.is_some() && self.scope.as_deref() == Some(DEVICE_SCOPE)
+    }
+
+    /// The default on `platform`: the platform's own for a device entry that has one.
+    fn default_on(&self, platform: Option<&str>) -> &Value {
+        let own = || self.platform_default.as_ref()?.get(platform?);
+        if self.on_device(platform) { own().unwrap_or(&self.default) } else { &self.default }
+    }
+
+    /// Why `scope` and `platformDefault` cannot stand as they are.
+    fn check_scope(&self) -> std::result::Result<(), String> {
+        match self.scope.as_deref() {
+            None => {
+                return match self.platform_default {
+                    Some(_) => Err("`platformDefault` vale solo con \"scope\": \"device\"".into()),
+                    None => Ok(()),
+                }
+            }
+            Some(DEVICE_SCOPE) => {}
+            Some(_) => return Err("`scope` può essere solo \"device\"".into()),
+        }
+        if self.kind == SettingType::Marks {
+            return Err("`scope` non vale per il tipo `marks`".into());
+        }
+        let Some(by_platform) = &self.platform_default else { return Ok(()) };
+        let by_platform = by_platform
+            .as_object()
+            .filter(|m| !m.is_empty())
+            .ok_or("`platformDefault` deve essere un oggetto da piattaforma a valore, con almeno una piattaforma")?;
+        for (platform, value) in by_platform {
+            if !KNOWN_PLATFORMS.contains(&platform.as_str()) {
+                return Err(format!("`platformDefault` ha una piattaforma sconosciuta «{platform}» (valgono {})", KNOWN_PLATFORMS.join(", ")));
+            }
+            self.check_value(value, &[]).map_err(|e| format!("`platformDefault` di «{platform}» {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Why `option` cannot be an element of this `marks` entry.
     fn check_option(&self, option: &MarkOption) -> std::result::Result<(), String> {
         if !is_mark_id(&option.id) {
@@ -238,6 +291,7 @@ impl Setting {
         if !is_plain_text(&self.label, MAX_LABEL) {
             return Err(format!("serve un'etichetta di massimo {MAX_LABEL} caratteri"));
         }
+        self.check_scope()?;
         if self.kind != SettingType::Number && (self.min.is_some() || self.max.is_some()) {
             return Err("`min` e `max` valgono solo per il tipo `number`".into());
         }
@@ -308,7 +362,12 @@ pub fn check_declarations(settings: &[Setting]) -> std::result::Result<(), Strin
         }
         s.check_declaration().map_err(|e| format!("impostazione «{}»: {e}", s.id))?;
     }
-    let defaults = serde_json::to_vec(&values(settings, None, None)).map(|bytes| bytes.len()).unwrap_or(usize::MAX);
+    // Measured on every platform, each with its own defaults.
+    let platforms = std::iter::once(None).chain(KNOWN_PLATFORMS.iter().map(|p| Some(*p)));
+    let defaults = platforms
+        .map(|p| serde_json::to_vec(&values_on(settings, None, None, None, p)).map(|bytes| bytes.len()).unwrap_or(usize::MAX))
+        .max()
+        .unwrap_or(0);
     if defaults > MAX_DEFAULTS_BYTES {
         return Err(format!("i valori predefiniti delle impostazioni occupano troppo spazio (max {} KB in tutto)", MAX_DEFAULTS_BYTES / 1024));
     }
@@ -332,9 +391,9 @@ pub fn options(setting: &Setting, stored: Option<&Value>) -> Vec<MarkOption> {
 /// The value of one entry as it is read: the saved one if it passes the checks, otherwise the
 /// default. For `marks`, the saved marks that still hold; none if they leave a group under
 /// its minimum.
-fn read_value(setting: &Setting, saved: Option<&Value>, lists: Option<&Value>) -> Value {
+fn read_value(setting: &Setting, saved: Option<&Value>, lists: Option<&Value>, platform: Option<&str>) -> Value {
     if setting.kind != SettingType::Marks {
-        return saved.filter(|v| setting.check_value(v, &[]).is_ok()).unwrap_or(&setting.default).clone();
+        return saved.filter(|v| setting.check_value(v, &[]).is_ok()).unwrap_or(setting.default_on(platform)).clone();
     }
     Value::Object(setting.marks_read(saved, &options(setting, lists)))
 }
@@ -342,7 +401,13 @@ fn read_value(setting: &Setting, saved: Option<&Value>, lists: Option<&Value>) -
 /// What does not fit one document of the store is refused here, with the entry's name, and
 /// not by the store with a message that says nothing of the settings.
 fn fits_document(doc: &Map<String, Value>) -> bool {
-    serde_json::to_vec(doc).is_ok_and(|bytes| bytes.len() <= MAX_DOC_BYTES)
+    fits_documents(doc, &Map::new())
+}
+
+/// The same, for the two documents of the values (`main` and the device's) counted together.
+fn fits_documents(main: &Map<String, Value>, device: &Map<String, Value>) -> bool {
+    let size = |doc: &Map<String, Value>| if doc.is_empty() { Ok(0) } else { serde_json::to_vec(doc).map(|b| b.len()) };
+    matches!((size(main), size(device)), (Ok(a), Ok(b)) if a + b <= MAX_DOC_BYTES)
 }
 
 /// The saved value of an entry as it stays in the document when another entry is written:
@@ -363,8 +428,39 @@ fn kept_value(setting: &Setting, saved: &Value) -> Option<Value> {
 /// il predefinito. Ciò che è salvato ma non è dichiarato non esce. `lists`: the document of
 /// the lists of the `marks` entries.
 pub fn values(settings: &[Setting], stored: Option<&Value>, lists: Option<&Value>) -> Map<String, Value> {
-    let stored = stored.and_then(Value::as_object);
-    settings.iter().map(|s| (s.id.clone(), read_value(s, stored.and_then(|doc| doc.get(&s.id)), lists))).collect()
+    values_on(settings, stored, None, lists, None)
+}
+
+/// The values of all the entries on `platform` (`None` where device entries do not hold, as
+/// `values`): a device entry is read only from `device` (its document in `local`), every other
+/// entry only from `stored` (`_impostazioni/main`). What the other place holds does not count.
+pub fn values_on(settings: &[Setting], stored: Option<&Value>, device: Option<&Value>, lists: Option<&Value>, platform: Option<&str>) -> Map<String, Value> {
+    let (stored, device) = (stored.and_then(Value::as_object), device.and_then(Value::as_object));
+    settings
+        .iter()
+        .map(|s| {
+            let place = if s.on_device(platform) { device } else { stored };
+            (s.id.clone(), read_value(s, place.and_then(|doc| doc.get(&s.id)), lists, platform))
+        })
+        .collect()
+}
+
+/// The document a write changes: `main`, or the device's.
+#[derive(Debug, PartialEq)]
+pub enum Written {
+    Main(Map<String, Value>),
+    Device(Map<String, Value>),
+}
+
+/// The entries of one place as they stay when another entry is written: declared there, and
+/// still valid.
+fn kept_in(settings: &[Setting], stored: Option<&Value>, device_place: bool, platform: Option<&str>) -> Map<String, Value> {
+    let Some(saved) = stored.and_then(Value::as_object) else { return Map::new() };
+    settings
+        .iter()
+        .filter(|s| s.on_device(platform) == device_place)
+        .filter_map(|s| Some((s.id.clone(), kept_value(s, saved.get(&s.id)?)?)))
+        .collect()
 }
 
 /// Il documento da salvare dopo aver scritto `value` nella voce `id`: le voci già scelte
@@ -372,20 +468,61 @@ pub fn values(settings: &[Setting], stored: Option<&Value>, lists: Option<&Value
 /// continua a valere il predefinito del manifest, anche se una versione nuova lo cambia.
 /// Rifiuta una voce non dichiarata e un valore che non supera i controlli.
 pub fn with_value(settings: &[Setting], stored: Option<&Value>, lists: Option<&Value>, id: &str, value: Value) -> Result<Map<String, Value>> {
+    match with_value_on(settings, stored, None, lists, None, id, value)? {
+        Written::Main(doc) | Written::Device(doc) => Ok(doc),
+    }
+}
+
+/// As `with_value`, on `platform`: a device entry gives its document in `local` (the device
+/// entries already chosen, plus this one) and leaves `main` alone; a normal entry gives
+/// `main`, without the keys of device entries. The values of both places together must fit
+/// one document.
+pub fn with_value_on(
+    settings: &[Setting],
+    stored: Option<&Value>,
+    device: Option<&Value>,
+    lists: Option<&Value>,
+    platform: Option<&str>,
+    id: &str,
+    value: Value,
+) -> Result<Written> {
     let setting = settings
         .iter()
         .find(|s| s.id == id)
         .ok_or_else(|| Error::Invalid(format!("La skill non ha dichiarato l'impostazione «{id}»")))?;
     setting.check_value(&value, &options(setting, lists)).map_err(|e| Error::Invalid(format!("Impostazione «{id}»: {e}")))?;
-    let mut doc: Map<String, Value> = match stored.and_then(Value::as_object) {
-        Some(saved) => settings.iter().filter_map(|s| Some((s.id.clone(), kept_value(s, saved.get(&s.id)?)?))).collect(),
-        None => Map::new(),
-    };
-    doc.insert(setting.id.clone(), value);
-    if !fits_document(&doc) {
+    let on_device = setting.on_device(platform);
+    let mut main = kept_in(settings, stored, false, platform);
+    let mut mine = kept_in(settings, device, true, platform);
+    if on_device { &mut mine } else { &mut main }.insert(setting.id.clone(), value);
+    if !fits_documents(&main, &mine) {
         return Err(Error::Invalid(format!("Impostazione «{id}»: i valori di questa skill occupano troppo spazio in tutto (max {} KB)", MAX_DOC_BYTES / 1024)));
     }
-    Ok(doc)
+    Ok(if on_device { Written::Device(mine) } else { Written::Main(main) })
+}
+
+/// What a change of `scope` left in the other place, to take away when a version is
+/// installed. `main`: the document without the keys of entries that are now device entries;
+/// `device`: the device document without the keys that are not device entries now, or
+/// `Some(None)` when nothing is left in it. `None` where nothing was left: nothing to write.
+/// Undeclared keys in `main` stay until the next write, as before 0.1.6.
+#[derive(Debug, Default, PartialEq)]
+pub struct Misplaced {
+    pub main: Option<Map<String, Value>>,
+    pub device: Option<Option<Map<String, Value>>>,
+}
+
+/// Only where device entries hold: the scope is read as it is on those platforms.
+pub fn misplaced(settings: &[Setting], stored: Option<&Value>, device: Option<&Value>) -> Misplaced {
+    let is_device = |id: &str| settings.iter().any(|s| s.id == id && s.scope.as_deref() == Some(DEVICE_SCOPE));
+    let main = stored.and_then(Value::as_object).filter(|doc| doc.keys().any(|k| is_device(k))).map(|doc| {
+        doc.iter().filter(|(k, _)| !is_device(k)).map(|(k, v)| (k.clone(), v.clone())).collect::<Map<_, _>>()
+    });
+    let device = device.and_then(Value::as_object).filter(|doc| doc.keys().any(|k| !is_device(k))).map(|doc| {
+        let kept: Map<_, _> = doc.iter().filter(|(k, _)| is_device(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        (!kept.is_empty()).then_some(kept)
+    });
+    Misplaced { main, device }
 }
 
 /// The document of the lists to save after `list` becomes the list of the `marks` entry `id`;
@@ -991,5 +1128,187 @@ mod tests {
         });
         let error = refused.expect("twenty entries of 500 marks do not fit one document");
         assert!(error.contains("in tutto"), "{error}");
+    }
+
+    /// A manifest that may use `scope`: it declares the app version that knows it.
+    fn device_manifest(settings: Value) -> std::result::Result<Manifest, String> {
+        let m: Manifest = serde_json::from_value(json!({
+            "id": "prova", "name": "Prova", "version": "1.0.0", "minAppVersion": "0.1.6", "settings": settings
+        }))
+        .map_err(|e| e.to_string())?;
+        m.validate().map_err(|e| e.to_string())?;
+        Ok(m)
+    }
+
+    fn swipe() -> Value {
+        json!({ "id": "swipe", "type": "boolean", "label": "Swipe", "default": false, "scope": "device", "platformDefault": { "android": true } })
+    }
+
+    fn with_soglia() -> Vec<Setting> {
+        device_manifest(json!([swipe(), { "id": "soglia", "type": "number", "label": "Soglia", "default": 5, "min": 0, "max": 50 }])).unwrap().settings
+    }
+
+    // A device entry with a default per platform is a valid declaration.
+    #[test]
+    fn device_declaration() {
+        let m = device_manifest(json!([swipe()])).unwrap();
+        assert_eq!(m.settings[0].scope.as_deref(), Some("device"));
+        // Written back as it came: the manifest saved at install keeps both fields.
+        let saved = serde_json::to_value(&m.settings[0]).unwrap();
+        assert_eq!(saved["scope"], "device");
+        assert_eq!(saved["platformDefault"], json!({ "android": true }));
+        // And an entry without them gains nothing.
+        let plain = serde_json::to_value(&manifest(una_per_tipo()).unwrap().settings[0]).unwrap();
+        assert!(plain.get("scope").is_none() && plain.get("platformDefault").is_none());
+    }
+
+    // Each wrong use of `scope` and `platformDefault` is refused, saying what to fix.
+    #[test]
+    fn device_declarations_refused() {
+        let entry = |extra: Value| {
+            let mut e = json!({ "id": "voce", "type": "boolean", "label": "Voce", "default": false });
+            e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            device_manifest(json!([e])).unwrap_err()
+        };
+        let cases = [
+            (json!({ "scope": "boh" }), "`scope` può essere solo \"device\""),
+            (json!({ "scope": "Device" }), "`scope` può essere solo \"device\""),
+            (json!({ "platformDefault": { "android": true } }), "`platformDefault` vale solo con \"scope\": \"device\""),
+            (json!({ "scope": "device", "platformDefault": { "ios": true } }), "piattaforma sconosciuta «ios»"),
+            (json!({ "scope": "device", "platformDefault": { "Android": true } }), "piattaforma sconosciuta «Android»"),
+            (json!({ "scope": "device", "platformDefault": {} }), "almeno una piattaforma"),
+            (json!({ "scope": "device", "platformDefault": [true] }), "almeno una piattaforma"),
+            (json!({ "scope": "device", "platformDefault": { "android": "sì" } }), "`platformDefault` di «android» deve essere vero o falso"),
+        ];
+        for (extra, expected) in cases {
+            let error = entry(extra.clone());
+            assert!(error.contains(expected), "{extra}: {error}");
+            assert!(error.contains("impostazione «voce»"), "{error}");
+        }
+        let marks = json!({ "id": "negozi", "type": "marks", "label": "Negozi", "scope": "device", "groups": [{ "id": "g", "label": "G" }] });
+        let error = device_manifest(json!([marks])).unwrap_err();
+        assert!(error.contains("`scope` non vale per il tipo `marks`"), "{error}");
+    }
+
+    // `scope` asks for an app that knows it: older apps would make the entry travel.
+    #[test]
+    fn device_needs_app_version() {
+        let with = |min: Option<&str>, extra: Value| {
+            let mut m = json!({ "id": "prova", "name": "Prova", "version": "1.0.0", "settings": [extra] });
+            if let Some(min) = min {
+                m["minAppVersion"] = json!(min);
+            }
+            serde_json::from_value::<Manifest>(m).unwrap().validate().map_err(|e| e.to_string())
+        };
+        for min in [None, Some("0.1.5"), Some("0.1")] {
+            let error = with(min, swipe()).unwrap_err();
+            assert!(error.contains("`scope` vuole \"minAppVersion\" almeno \"0.1.6\""), "{min:?}: {error}");
+        }
+        for min in ["0.1.6", "0.2", "1.0.0"] {
+            with(Some(min), swipe()).unwrap();
+        }
+        // `platformDefault` alone is refused for the scope, before the version.
+        let alone = json!({ "id": "vv", "type": "boolean", "label": "V", "default": false, "platformDefault": { "linux": true } });
+        assert!(with(None, alone).unwrap_err().contains("`platformDefault`"));
+    }
+
+    // The default of a device entry is the platform's when the manifest gives one.
+    #[test]
+    fn device_default_per_platform() {
+        let settings = with_soglia();
+        assert_eq!(values_on(&settings, None, None, None, Some("android"))["swipe"], json!(true));
+        assert_eq!(values_on(&settings, None, None, None, Some("linux"))["swipe"], json!(false));
+        // Where device entries do not hold (Windows) only `default` counts.
+        assert_eq!(values_on(&settings, None, None, None, None)["swipe"], json!(false));
+        assert_eq!(values(&settings, None, None)["swipe"], json!(false));
+    }
+
+    // A device entry is read only from the device document, a normal one only from `main`:
+    // what the other place holds, from another device or an older version, does not count.
+    #[test]
+    fn device_read_one_place() {
+        let settings = with_soglia();
+        let main = json!({ "swipe": true, "soglia": 7 });
+        let device = json!({ "swipe": false, "soglia": 9 });
+        let read = values_on(&settings, Some(&main), Some(&device), None, Some("android"));
+        assert_eq!(read["swipe"], json!(false));
+        assert_eq!(read["soglia"], json!(7));
+        let without = values_on(&settings, Some(&main), None, None, Some("android"));
+        assert_eq!(without["swipe"], json!(true), "the platform default, not main's value");
+        // Not valid: the platform default.
+        let bad = json!({ "swipe": "sì" });
+        assert_eq!(values_on(&settings, None, Some(&bad), None, Some("android"))["swipe"], json!(true));
+        // Where device entries do not hold, the entry is normal and lives in `main`.
+        let windows = values_on(&settings, Some(&main), Some(&device), None, None);
+        assert_eq!((windows["swipe"].clone(), windows["soglia"].clone()), (json!(true), json!(7)));
+    }
+
+    // Writing a device entry gives the device document alone; a normal entry gives `main`,
+    // without the keys of device entries.
+    #[test]
+    fn device_written_one_place() {
+        let settings = with_soglia();
+        let main = json!({ "swipe": true, "soglia": 7, "vecchia": 1 });
+        let device = json!({ "swipe": true, "soglia": 9 });
+        let Written::Device(doc) = with_value_on(&settings, Some(&main), Some(&device), None, Some("linux"), "swipe", json!(false)).unwrap() else {
+            panic!("a device entry writes the device document")
+        };
+        assert_eq!(Value::Object(doc), json!({ "swipe": false }));
+        let Written::Main(doc) = with_value_on(&settings, Some(&main), Some(&device), None, Some("linux"), "soglia", json!(8)).unwrap() else {
+            panic!("a normal entry writes main")
+        };
+        assert_eq!(Value::Object(doc), json!({ "soglia": 8 }));
+        // The same checks as any entry.
+        assert!(with_value_on(&settings, None, None, None, Some("linux"), "swipe", json!(1)).is_err());
+        assert!(with_value_on(&settings, None, None, None, Some("linux"), "altra", json!(true)).is_err());
+        // Where device entries do not hold: `main`, as today.
+        let Written::Main(doc) = with_value_on(&settings, Some(&main), None, None, None, "swipe", json!(false)).unwrap() else {
+            panic!("main on Windows")
+        };
+        assert_eq!(Value::Object(doc), json!({ "swipe": false, "soglia": 7 }));
+    }
+
+    // The values of a skill fit one document counting both places together.
+    #[test]
+    fn device_size_both_places() {
+        let long = |n: usize| (0..MAX_ITEMS).map(|i| json!(format!("{n}-{i}-{}", "è".repeat(190)))).collect::<Vec<_>>();
+        let lista = |id: &str, device: bool| {
+            let mut e = json!({ "id": id, "type": "list", "label": id, "default": [] });
+            if device {
+                e["scope"] = json!("device");
+            }
+            e
+        };
+        let settings = device_manifest(json!([lista("aa", false), lista("bb", false), lista("cc", true), lista("dd", true)])).unwrap().settings;
+        let main = json!({ "aa": long(1), "bb": long(2) });
+        let device = json!({ "cc": long(3) });
+        let refused = with_value_on(&settings, Some(&main), Some(&device), None, Some("linux"), "dd", json!(long(4)));
+        let error = refused.expect_err("four long lists do not fit one document").to_string();
+        assert!(error.contains("in tutto"), "{error}");
+    }
+
+    // The defaults are measured on every platform, each with its own.
+    #[test]
+    fn device_defaults_size() {
+        let big: Vec<Value> = (0..MAX_ITEMS).map(|i| json!(format!("{i}{}", "x".repeat(150)))).collect();
+        let entry = json!({ "id": "ll", "type": "list", "label": "L", "default": [], "scope": "device", "platformDefault": { "android": big } });
+        let error = device_manifest(json!([entry])).unwrap_err();
+        assert!(error.contains("occupano troppo spazio"), "{error}");
+    }
+
+    // What a change of `scope` left in the other place goes; nothing is written when nothing
+    // was left.
+    #[test]
+    fn device_misplaced() {
+        let settings = with_soglia();
+        let nothing = misplaced(&settings, Some(&json!({ "soglia": 7, "vecchia": 1 })), Some(&json!({ "swipe": true })));
+        assert_eq!(nothing, Misplaced::default(), "undeclared keys in main wait for the next write");
+        assert_eq!(misplaced(&settings, None, None), Misplaced::default());
+        let both = misplaced(&settings, Some(&json!({ "soglia": 7, "swipe": true })), Some(&json!({ "swipe": false, "soglia": 9, "via": 1 })));
+        assert_eq!(both.main.map(Value::Object), Some(json!({ "soglia": 7 })));
+        assert_eq!(both.device.map(|d| d.map(Value::Object)), Some(Some(json!({ "swipe": false }))));
+        let emptied = misplaced(&settings, None, Some(&json!({ "soglia": 9 })));
+        assert_eq!(emptied.device, Some(None), "an empty device document goes");
+        assert_eq!(emptied.main, None);
     }
 }

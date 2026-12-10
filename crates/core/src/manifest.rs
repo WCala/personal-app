@@ -329,6 +329,16 @@ impl Manifest {
         if self.min_app_version.as_deref().is_some_and(|v| version_numbers(v).is_none()) {
             return bad("`minAppVersion` deve essere una versione fatta di numeri (per esempio 0.1.4)".into());
         }
+        // An app up to 0.1.5 drops `scope` and makes the entry travel: it must not install it.
+        if let Some(s) = self.settings.iter().find(|s| s.scope.is_some()) {
+            if self.min_app_version.as_deref().is_none_or(|min| is_newer(settings::DEVICE_SCOPE_SINCE, min) == Some(true)) {
+                return bad(format!(
+                    "impostazione «{}»: `scope` vuole \"minAppVersion\" almeno \"{}\"",
+                    s.id,
+                    settings::DEVICE_SCOPE_SINCE
+                ));
+            }
+        }
         if let Some(below) = &self.reset_data_below {
             // Without numbers on both sides nobody could say when the reset applies.
             if version_numbers(below).is_none() || version_numbers(&self.version).is_none() {

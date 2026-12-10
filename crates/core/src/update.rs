@@ -5,7 +5,7 @@
 //! read, an unknown origin) the user is asked.
 use crate::error::Result;
 use crate::manifest::Manifest;
-use crate::store::{skill_ns, Store, NS_LOCAL};
+use crate::store::{Store, NS_LOCAL};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -114,7 +114,7 @@ pub fn finish_reset(store: &Store, id: &str, installed: Option<&str>) -> Result<
     let Some(mark) = store.get(NS_LOCAL, PENDING_RESET, id)? else { return Ok(false) };
     let wipe = installed.is_some() && mark.data["version"].as_str() == installed;
     if wipe {
-        store.drop_namespace(&skill_ns(id))?;
+        store.drop_skill_data(id)?;
     }
     store.delete(NS_LOCAL, PENDING_RESET, id)?;
     Ok(wipe)
@@ -488,9 +488,12 @@ mod tests {
         with_data(&store);
         assert!(!finish_reset(&store, "prova", Some("1.2.0")).unwrap(), "no mark, nothing wiped");
         assert_eq!(left(&store, "skill:prova"), 2);
+        store.put(NS_LOCAL, crate::store::DEVICE_SETTINGS, "prova", &serde_json::json!({ "swipe": true })).unwrap();
         mark_reset(&store, "prova", "1.2.0").unwrap();
         assert!(finish_reset(&store, "prova", Some("1.2.0")).unwrap());
         assert_eq!((left(&store, "skill:prova"), left(&store, "skill:altra")), (0, 1));
+        // The device settings go with the data, in the same step.
+        assert!(store.get(NS_LOCAL, crate::store::DEVICE_SETTINGS, "prova").unwrap().is_none());
         // Data written after the reset stay: the mark is gone.
         store.put("skill:prova", "note", "b", &serde_json::json!("nuova")).unwrap();
         assert!(!finish_reset(&store, "prova", Some("1.2.0")).unwrap());
