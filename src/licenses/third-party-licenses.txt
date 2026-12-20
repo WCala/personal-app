@@ -295,7 +295,7 @@ Apache License 2.0 (Apache-2.0): 263 components
 - org.jspecify:jspecify 1.0.0
 - pin-project-lite 0.2.19
 - proc-macro2 1.0.107
-- psl 2.1.281
+- psl 2.1.282
 - quote 1.0.47
 - raw-window-handle 0.6.2
 - Rust standard library 1.100.1
