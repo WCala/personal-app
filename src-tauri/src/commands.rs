@@ -61,7 +61,7 @@ pub fn session_claim(state: State<'_, AppState>) -> Result<String> {
 }
 
 #[tauri::command]
-pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
+pub async fn app_info(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<Value> {
     state.session.check(&token)?;
     let skill_base = if cfg!(any(windows, target_os = "android")) {
         "http://skill.localhost/"
@@ -84,7 +84,7 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         // every skill (Linux and Android); elsewhere everything on one page, as before 0.1.6.
         "settingsPages": SETTINGS_PAGES_HOLD,
         // Whether a skill can open a site inside the app here (`site.rs`).
-        "site": crate::site::available(),
+        "site": crate::site::available(&app).await,
         // Whether the app looks for its own updates here, and whether this version is a trial
         // one (`0.y.z`), which may be told about pre-releases too (`app_update.rs`).
         "appUpdates": APP_UPDATES,

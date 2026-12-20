@@ -13,6 +13,8 @@ mod protocol;
 mod session;
 mod settings;
 mod site;
+#[cfg(target_os = "android")]
+mod site_android;
 #[cfg(target_os = "linux")]
 mod site_linux;
 mod state;
@@ -77,6 +79,9 @@ pub fn run() {
     // Android only: no WebRTC in any page or frame (`no_webrtc.rs`).
     #[cfg(target_os = "android")]
     let builder = builder.plugin(no_webrtc::plugin());
+    // Android only: the page of a site a skill opens (`site_android.rs`).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(site_android::plugin());
     // Linux only: where the webview may navigate, frames included (`navigation.rs`).
     #[cfg(target_os = "linux")]
     let builder = builder.plugin(navigation::plugin());

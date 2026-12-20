@@ -13,13 +13,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::AppHandle;
 
+#[cfg(target_os = "android")]
+use crate::site_android as platform;
 #[cfg(target_os = "linux")]
 use crate::site_linux as platform;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod platform {
     use super::*;
-    pub fn available() -> bool {
+    pub async fn available(_: &AppHandle) -> bool {
         false
     }
     pub async fn open(_: &AppHandle, _: Opening) -> End {
@@ -89,7 +91,7 @@ impl SiteView {
 /// skill's network rules with the paces in use (`paced_net`).
 pub async fn pick(app: &AppHandle, state: &AppState, manifest: &Manifest, net: &NetPolicy, raw: &str) -> Result<Value> {
     let (url, rules) = check_opening(raw, manifest)?;
-    if !available() {
+    if !available(app).await {
         return Err(Error::invalid("Su questo dispositivo Personal non può aprire un sito nell'app").coded(NetCode::Unavailable));
     }
     let Some(_turn) = state.site.take() else {
