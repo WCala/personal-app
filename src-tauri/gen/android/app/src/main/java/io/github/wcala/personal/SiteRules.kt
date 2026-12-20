@@ -15,7 +15,8 @@ class SiteRules(private val domain: String, private val exact: Boolean, private 
   /** `address`: the one to give back for PICK, the one to open instead for UPGRADE. */
   data class Decision(val verdict: Verdict, val address: String = "")
 
-  fun decide(address: String): Decision {
+  /** `touched`: the user has touched the view. Before, where the site goes by itself just shows. */
+  fun decide(address: String, touched: Boolean): Decision {
     val url = try {
       URL(address)
     } catch (e: MalformedURLException) {
@@ -26,7 +27,7 @@ class SiteRules(private val domain: String, private val exact: Boolean, private 
     val host = url.host.lowercase(Locale.ROOT)
     if (host != domain && (exact || !host.endsWith(".$domain"))) return Decision(Verdict.LEFT)
     val path = url.path.ifEmpty { "/" }
-    if ((url.port == -1 || url.port == url.defaultPort) && picks.any { matches(it, "https://$host", path) }) {
+    if (touched && (url.port == -1 || url.port == url.defaultPort) && picks.any { matches(it, "https://$host", path) }) {
       return Decision(Verdict.PICK, "https://$host$path")
     }
     if (plain) return Decision(Verdict.UPGRADE, "https" + address.substring(address.indexOf(':')))

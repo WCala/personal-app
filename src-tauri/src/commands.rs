@@ -1299,9 +1299,6 @@ fn skill_options_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, l
     Ok((Value::Object(settings::values_on(&manifest.settings, saved, device.as_ref(), new.or(lists).as_ref(), settings_platform())), changed))
 }
 
-/// The lists of elements of a skill's `marks` settings, as saved and checked again:
-/// `{ <setting id>: [elements] }`. For the app's settings page only: it is not a method of
-/// `skill_call`, so the bridge never forwards it and a skill cannot ask for it.
 /// Clears cookies, storage and cache of the sites opened inside the app, for every skill. Only
 /// the app's page asks for it.
 #[tauri::command]
@@ -1310,6 +1307,17 @@ pub async fn site_data_clear(app: AppHandle, state: State<'_, AppState>, token: 
     crate::site::clear_data(&app, &state).await
 }
 
+/// The last press of the app's window by the user, `None` before the first. Only the app's page
+/// asks for it, to tell a touch in a skill's frame (`src/lib/gesture.ts`).
+#[tauri::command]
+pub async fn last_press(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<Option<crate::site::Press>> {
+    state.session.check(&token)?;
+    Ok(crate::site::last_press(&app).await)
+}
+
+/// The lists of elements of a skill's `marks` settings, as saved and checked again:
+/// `{ <setting id>: [elements] }`. For the app's settings page only: it is not a method of
+/// `skill_call`, so the bridge never forwards it and a skill cannot ask for it.
 #[tauri::command]
 pub fn skill_setting_options(state: State<'_, AppState>, token: String, id: String) -> Result<Value> {
     state.session.check(&token)?;

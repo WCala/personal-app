@@ -85,6 +85,7 @@ export const backend: Backend = {
   skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,
   openExternal: (url) => call("open_external", { url }),
   clearSiteData: () => call("site_data_clear"),
+  lastPress: () => call("last_press"),
 
   syncCall: (cmd, args) => call(cmd, args ?? {}),
   onSyncEvent(cb) {

@@ -6,7 +6,7 @@
 //! (`is_main_frame_main_resource`): a request to another site may therefore leave, but its page
 //! never shows. The main page is never guessed from the order of the events.
 
-use crate::site::{End, Opening};
+use crate::site::{End, Opening, Press};
 use crate::state::AppState;
 use gtk::glib::{self, clone, Propagation};
 use gtk::prelude::*;
@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 use webkit2gtk::{
-    AuthenticationRequestExt, CookieManagerExt, CookiePersistentStorage, DownloadExt, FileChooserRequestExt, LoadEvent, NavigationPolicyDecision,
+    AuthenticationRequestExt, BackForwardListExt, CookieManagerExt, CookiePersistentStorage, DownloadExt, FileChooserRequestExt, LoadEvent, NavigationPolicyDecision,
     NavigationPolicyDecisionExt, NavigationType, NetworkError, PermissionRequestExt, PolicyDecision, PolicyDecisionExt, PolicyDecisionType, PolicyError,
     ResponsePolicyDecision, ResponsePolicyDecisionExt, ScriptDialogType, SettingsExt, URIRequestExt, WebContext, WebContextExt, WebView, WebViewExt,
     WebsiteDataManager, WebsiteDataManagerExt,
@@ -49,6 +49,10 @@ pub async fn available(_: &AppHandle) -> bool {
             && runs("/usr/bin/bwrap", &["--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--unshare-all", "/usr/bin/true"])
             && runs("/usr/bin/xdg-dbus-proxy", &["--version"])
     })
+}
+
+pub async fn last_press(_: &AppHandle) -> Option<Press> {
+    crate::press::last()
 }
 
 pub async fn open(app: &AppHandle, opening: Opening) -> End {
@@ -167,20 +171,14 @@ impl View {
 
     /// An address of the main page, before it shows or as it changes: whether it may stay.
     fn admit(&self, address: &str) -> bool {
-        match decide(address, &self.rules) {
+        match decide(address, &self.rules, self.touched.get()) {
             Verdict::Stay => true,
             Verdict::Left => {
                 self.end(End::Left);
                 false
             }
-            Verdict::Pick(_) if self.touched.get() => {
-                self.end(End::Picked(address.into()));
-                false
-            }
-            // Where the site sends the page by itself is not a choice of the user: it shows.
-            Verdict::Pick(_) if address.starts_with("https:") => true,
             Verdict::Pick(_) => {
-                self.upgrade(address.replacen("http:", "https:", 1));
+                self.end(End::Picked(address.into()));
                 false
             }
             Verdict::Upgrade(https) => {
@@ -204,7 +202,12 @@ impl View {
     /// A window the site wants to open: in this view when the user asked for it and it is of the
     /// same site, otherwise not at all.
     fn new_window(&self, address: &str, gesture: bool) {
-        if gesture && decide(address, &self.rules) != Verdict::Left && self.admit(address) {
+        if !gesture {
+            return;
+        }
+        // Also without a touch of the view: a screen reader.
+        self.touched.set(true);
+        if decide(address, &self.rules, true) != Verdict::Left && self.admit(address) {
             self.web.load_uri(address);
         }
     }
@@ -212,11 +215,32 @@ impl View {
     fn show_problem(&self, address: &str) {
         self.failed.replace(address.into());
         self.pages.set_visible_child_name("problem");
+        self.show_back();
+    }
+
+    /// The page the user comes from is still there under the problem of one that did not load.
+    fn page_under_problem(&self) -> bool {
+        self.pages.visible_child_name().as_deref() == Some("problem") && self.web.back_forward_list().is_some_and(|l| l.current_item().is_some())
+    }
+
+    fn show_back(&self) {
+        self.back.set_sensitive(self.web.can_go_back() || self.page_under_problem());
+    }
+
+    /// «Pagina precedente».
+    fn go_back(&self) {
+        if self.page_under_problem() {
+            self.pages.set_visible_child_name("page");
+            self.show_back();
+            self.web.grab_focus();
+        } else if self.web.can_go_back() {
+            self.web.go_back();
+        }
     }
 
     fn connect_window(self: &Rc<Self>, close: &gtk::Button, retry: &gtk::Button) {
         close.connect_clicked(clone!(@weak self as v => move |_| v.end(End::Button)));
-        self.back.connect_clicked(clone!(@weak self as v => move |_| v.web.go_back()));
+        self.back.connect_clicked(clone!(@weak self as v => move |_| v.go_back()));
         retry.connect_clicked(clone!(@weak self as v => move |_| {
             v.upgrades.set(0);
             v.pages.set_visible_child_name("page");
@@ -237,9 +261,7 @@ impl View {
                 return Propagation::Stop;
             }
             if pressed == gdk::ModifierType::MOD1_MASK && key.keyval() == gdk::keys::constants::Left {
-                if v.web.can_go_back() {
-                    v.web.go_back();
-                }
+                v.go_back();
                 return Propagation::Stop;
             }
             Propagation::Proceed
@@ -264,13 +286,13 @@ impl View {
         }));
         // `history.pushState` and the like change the address without a request.
         web.connect_uri_notify(clone!(@weak self as v => move |web| {
-            v.back.set_sensitive(web.can_go_back());
+            v.show_back();
             if let Some(address) = web.uri() {
                 v.admit(&address);
             }
         }));
-        web.connect_load_changed(clone!(@weak self as v => move |web, event| {
-            v.back.set_sensitive(web.can_go_back());
+        web.connect_load_changed(clone!(@weak self as v => move |_, event| {
+            v.show_back();
             match event {
                 LoadEvent::Started => v.pages.set_visible_child_name("page"),
                 LoadEvent::Committed => v.upgrades.set(0),
@@ -343,7 +365,7 @@ impl View {
         if clicked {
             self.touched.set(true);
         }
-        match decide(&address, &self.rules) {
+        match decide(&address, &self.rules, self.touched.get()) {
             // Frames need these (captchas, cookie notices); other apps' schemes go nowhere.
             Verdict::Ignore => if ["about:", "blob:", "data:"].iter().any(|s| address.starts_with(s)) { false } else { refuse() },
             // A link the user touched: the pick goes back before any request, and nothing of an

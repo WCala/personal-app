@@ -12,6 +12,8 @@ mod open_skill;
 mod protocol;
 mod session;
 mod settings;
+#[cfg(target_os = "linux")]
+mod press;
 mod site;
 #[cfg(target_os = "android")]
 mod site_android;
@@ -135,7 +137,11 @@ pub fn run() {
                 let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), window)?;
                 #[cfg(target_os = "linux")]
                 let builder = builder.data_directory(webview_dir(app)?);
-                builder.build()?;
+                let window = builder.build()?;
+                #[cfg(target_os = "linux")]
+                press::watch(&window)?;
+                #[cfg(not(target_os = "linux"))]
+                drop(window);
             }
             Ok(())
         })
@@ -177,6 +183,7 @@ pub fn run() {
             commands::settings_read,
             commands::settings_write,
             commands::site_data_clear,
+            commands::last_press,
             #[cfg(all(target_os = "linux", debug_assertions))]
             sync::sync_status,
             #[cfg(all(debug_assertions, not(target_os = "linux")))]

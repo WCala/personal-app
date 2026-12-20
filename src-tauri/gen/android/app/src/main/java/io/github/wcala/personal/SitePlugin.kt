@@ -7,6 +7,8 @@ import android.content.Intent
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
+import android.os.Parcel
 import android.os.Process
 import android.os.SystemClock
 import androidx.activity.result.ActivityResult
@@ -21,7 +23,13 @@ import java.io.File
 import kotlin.concurrent.thread
 
 @InvokeArg
+class SiteCloseArgs {
+  var turn: Int = 0
+}
+
+@InvokeArg
 class SiteOpenArgs {
+  var turn: Int = 0
   lateinit var url: String
   lateinit var domain: String
   var exact: Boolean = true
@@ -33,17 +41,40 @@ class SiteOpenArgs {
 /** Called only by src-tauri/src/site_android.rs: no page has a permission for it. */
 @TauriPlugin
 class SitePlugin(private val activity: Activity) : Plugin(activity) {
-  // Dies with this process: the view, in its own, closes when it does.
-  private val alive = Binder()
+  /** The last opening, and the last one that was closed from here (`TURN` in site_android.rs). */
+  @Volatile private var opened = 0
+  @Volatile private var closed = 0
+
+  // Dies with this process: the view, in its own, closes when it does. And the view asks it, as
+  // it starts, whether it is still wanted: before, it hears no broadcast.
+  private val alive = object : Binder() {
+    override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+      if (code != WANTED) return super.onTransact(code, data, reply, flags)
+      reply?.writeInt(if (opened > closed) 1 else 0)
+      return true
+    }
+  }
 
   @Command
   fun available(invoke: Invoke) {
     invoke.resolve(JSObject().put("available", Build.VERSION.SDK_INT >= Build.VERSION_CODES.P))
   }
 
+  /** The last press of the app's window (src/lib/gesture.ts). */
+  @Command
+  fun lastPress(invoke: Invoke) {
+    val answer = JSObject()
+    MainActivity.lastPress?.let { press ->
+      answer.put("press", JSObject().put("ago", SystemClock.uptimeMillis() - press.at).put("x", press.x).put("y", press.y))
+    }
+    invoke.resolve(answer)
+  }
+
   @Command
   fun open(invoke: Invoke) {
     val args = invoke.parseArgs(SiteOpenArgs::class.java)
+    opened = args.turn
+    if (opened <= closed) return invoke.resolve(JSObject().put("end", "failed"))
     val intent = Intent(activity, SiteActivity::class.java)
       .putExtra(SiteActivity.URL, args.url)
       .putExtra(SiteActivity.DOMAIN, args.domain)
@@ -68,6 +99,7 @@ class SitePlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun close(invoke: Invoke) {
+    closed = maxOf(closed, invoke.parseArgs(SiteCloseArgs::class.java).turn)
     activity.sendBroadcast(Intent(SiteActivity.CLOSE).setPackage(activity.packageName))
     invoke.resolve(JSObject())
   }
@@ -97,5 +129,8 @@ class SitePlugin(private val activity: Activity) : Plugin(activity) {
   companion object {
     /** The suffix of the WebView's folders in the process of the sites. */
     const val FOLDER = "sites"
+
+    /** Asked to the binder of the app: 1 while the view is wanted. */
+    const val WANTED = IBinder.FIRST_CALL_TRANSACTION
   }
 }

@@ -2,14 +2,20 @@
 //! its own, opened by `SitePlugin.kt`. The plugin has no permission in the capabilities: only
 //! this module calls it, never a page.
 
-use crate::site::{End, Opening};
+use crate::site::{End, Opening, Press};
+use crate::state::AppState;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Wry};
 
 struct Plugin(PluginHandle<Wry>);
+
+/// The number of the last opening. A close carries it: it counts also for a view that is still
+/// starting, or whose `open` reaches the plugin after the close.
+static TURN: AtomicU32 = AtomicU32::new(0);
 
 pub fn plugin() -> TauriPlugin<Wry> {
     Builder::new("site")
@@ -34,34 +40,41 @@ pub async fn available(app: &AppHandle) -> bool {
     run::<Answer>(app, "available", json!({})).await.is_ok_and(|a| a.available)
 }
 
-pub async fn open(app: &AppHandle, o: Opening) -> End {
+/// Of the app's own window: the touches in the view of a site are in another process.
+pub async fn last_press(app: &AppHandle) -> Option<Press> {
     #[derive(Deserialize)]
     struct Answer {
-        end: String,
-        url: Option<String>,
+        press: Option<Press>,
+    }
+    run::<Answer>(app, "lastPress", json!({})).await.ok()?.press
+}
+
+pub async fn open(app: &AppHandle, o: Opening) -> End {
+    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
+    // After the number is taken: a skill closed from here on closes this view too.
+    if !app.state::<AppState>().open_skill.is_open(&o.skill_id) {
+        return End::Failed;
     }
     let args = json!({
+        "turn": turn,
         "url": o.url, "domain": o.rules.domain, "exact": o.rules.exact, "picks": o.rules.picks,
         "skillName": o.skill_name, "accent": o.accent,
     });
-    match run::<Answer>(app, "open", args).await {
-        Ok(Answer { end, url: Some(url) }) if end == "picked" => End::Picked(url),
-        Ok(a) if a.end == "button" => End::Button,
-        Ok(a) if a.end == "back" => End::Back,
-        Ok(a) if a.end == "left" => End::Left,
-        Ok(_) => End::Failed,
-        Err(e) => {
-            eprintln!("[site] view not opened: {e}");
-            End::Failed
-        }
-    }
+    run(app, "open", args).await.unwrap_or_else(|e| {
+        eprintln!("[site] view not opened: {e}");
+        End::Failed
+    })
 }
 
 /// Closes the view, if one is open: the skill is gone, or the app's page is reloading.
 pub fn close(app: &AppHandle) {
     let app = app.clone();
+    let turn = TURN.load(Ordering::SeqCst);
+    if turn == 0 {
+        return;
+    }
     tauri::async_runtime::spawn(async move {
-        let _ = run::<Value>(&app, "close", json!({})).await;
+        let _ = run::<Value>(&app, "close", json!({ "turn": turn })).await;
     });
 }
 

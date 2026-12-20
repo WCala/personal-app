@@ -16,7 +16,9 @@ import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
+import android.os.IBinder
 import android.os.Message
+import android.os.Parcel
 import android.os.RemoteException
 import android.text.TextUtils
 import android.util.TypedValue
@@ -26,6 +28,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
@@ -69,6 +72,12 @@ class SiteActivity : ComponentActivity() {
   /** The window a site is opening: a WebView that only reads where it goes. */
   private var newWindow: WebView? = null
 
+  /** The app's process, kept: Android tells of its end only while somebody holds it. */
+  private lateinit var app: IBinder
+
+  /** The app is gone: nobody waits for this page. */
+  private val appGone = IBinder.DeathRecipient { runOnUiThread { end("failed") } }
+
   /** The user has touched or typed in the page: only from then on a pick counts. */
   @Volatile private var touched = false
   private var ended = false
@@ -94,8 +103,10 @@ class SiteActivity : ComponentActivity() {
     rules = SiteRules(domain, intent.getBooleanExtra(EXACT, true), intent.getStringArrayExtra(PICKS)!!.toList())
     ContextCompat.registerReceiver(this, closing, IntentFilter(CLOSE), ContextCompat.RECEIVER_NOT_EXPORTED)
     try {
-      // The app is gone: nobody waits for this page.
-      intent.getBundleExtra(APP)!!.getBinder(APP)!!.linkToDeath({ runOnUiThread { end("failed") } }, 0)
+      app = intent.getBundleExtra(APP)!!.getBinder(APP)!!
+      app.linkToDeath(appGone, 0)
+      // The skill was closed while this process was starting.
+      if (!wanted()) return finish()
     } catch (e: RemoteException) {
       return finish()
     }
@@ -111,9 +122,36 @@ class SiteActivity : ComponentActivity() {
     SiteDev.prepare(this) { load(intent.getStringExtra(URL)!!) }
   }
 
+  private fun wanted(): Boolean {
+    val data = Parcel.obtain()
+    val reply = Parcel.obtain()
+    try {
+      return app.transact(SitePlugin.WANTED, data, reply, 0) && reply.readInt() == 1
+    } finally {
+      data.recycle()
+      reply.recycle()
+    }
+  }
+
+  // Behind another app the page stops: no sound, no work. And its cookies are written now, before
+  // the skill knows how it ended: this process may go at any moment, the WebView writes when it likes.
+  override fun onPause() {
+    super.onPause()
+    if (!::web.isInitialized) return
+    web.onPause()
+    CookieManager.getInstance().flush()
+  }
+
+  override fun onResume() {
+    super.onResume()
+    if (::web.isInitialized) web.onResume()
+  }
+
   override fun onDestroy() {
     super.onDestroy()
     runCatching { unregisterReceiver(closing) }
+    // The app's binder outlives this page, and would keep it.
+    runCatching { app.unlinkToDeath(appGone, 0) }
     newWindow?.destroy()
     if (::web.isInitialized) web.destroy()
   }
@@ -134,16 +172,11 @@ class SiteActivity : ComponentActivity() {
   /** An address of the main page, before it loads, as it starts or as it changes: whether it may stay. */
   private fun admit(address: String): Boolean {
     if (ended) return false
-    val decision = rules.decide(address)
+    val decision = rules.decide(address, touched)
     when (decision.verdict) {
       Verdict.STAY -> return true
       Verdict.LEFT -> end("left")
-      // Where the site sends the page by itself is not a choice of the user: it shows.
-      Verdict.PICK -> when {
-        touched -> end("picked", decision.address)
-        address.startsWith("https:") -> return true
-        else -> upgrade("https" + address.substring(address.indexOf(':')))
-      }
+      Verdict.PICK -> end("picked", decision.address)
       Verdict.UPGRADE -> upgrade(decision.address)
       Verdict.IGNORE -> {}
     }
@@ -167,7 +200,7 @@ class SiteActivity : ComponentActivity() {
       val address = request.url.toString()
       if (!request.isForMainFrame) {
         // Frames need these (captchas, cookie notices); other apps' schemes go nowhere.
-        return rules.decide(address).verdict == Verdict.IGNORE && request.url.scheme !in FRAME_SCHEMES
+        return rules.decide(address, touched).verdict == Verdict.IGNORE && request.url.scheme !in FRAME_SCHEMES
       }
       // A screen reader clicks a link without touching the view. Where the site sends the page
       // by itself is never a touch.
@@ -181,15 +214,14 @@ class SiteActivity : ComponentActivity() {
     // `shouldOverrideUrlLoading` does not see: those end the view when their page starts.
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
       if (!request.isForMainFrame) return null
-      return when (rules.decide(request.url.toString()).verdict) {
+      return when (rules.decide(request.url.toString(), touched).verdict) {
         Verdict.STAY, Verdict.IGNORE -> null
-        Verdict.PICK -> if (touched || request.url.scheme != "https") nothing() else null
-        Verdict.LEFT, Verdict.UPGRADE -> nothing()
+        Verdict.PICK, Verdict.LEFT, Verdict.UPGRADE -> nothing()
       }
     }
 
     override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-      if (rules.decide(url).verdict == Verdict.IGNORE) return
+      if (rules.decide(url, touched).verdict == Verdict.IGNORE) return
       if (admit(url)) {
         target = url
         problem.visibility = View.GONE
@@ -241,7 +273,7 @@ class SiteActivity : ComponentActivity() {
           web.post {
             if (newWindow === reader) newWindow = null
             reader.destroy()
-            if (!ended && rules.decide(address).verdict != Verdict.LEFT && admit(address)) load(address)
+            if (!ended && rules.decide(address, touched).verdict != Verdict.LEFT && admit(address)) load(address)
           }
           return true
         }

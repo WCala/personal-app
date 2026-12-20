@@ -430,6 +430,7 @@ export const backend: Backend = {
   skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,
   openExternal: async (url) => void window.open(url, "_blank", "noopener,noreferrer"),
   clearSiteData: async () => {},
+  lastPress: async () => (navigator.userActivation?.isActive ? { ago: 0, x: null, y: null } : null),
 
   // Nel browser non c'è rete tra dispositivi.
   syncCall: async <T,>(cmd: string) => {

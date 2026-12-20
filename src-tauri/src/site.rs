@@ -3,14 +3,15 @@
 //! the system's, never a webview of Tauri, which would carry the app's scripts and IPC:
 //! `site_linux.rs`, and on Android the activity of `SitePlugin.kt`. Not on Windows, untested.
 
+use crate::settings::is_color;
 use crate::state::AppState;
 use personal_core::error::{Error, NetCode, Result};
 use personal_core::manifest::{Manifest, NetPolicy};
 use personal_core::site::{check_opening, check_picked, Rules};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tauri::async_runtime::Mutex;
 use tauri::AppHandle;
 
 #[cfg(target_os = "android")]
@@ -28,12 +29,24 @@ mod platform {
         End::Failed
     }
     pub fn close(_: &AppHandle) {}
+    pub async fn last_press(_: &AppHandle) -> Option<Press> {
+        None
+    }
     pub async fn clear(_: &AppHandle, _: &std::path::Path) -> std::io::Result<()> {
         Ok(())
     }
 }
 
-pub use platform::{available, close};
+pub use platform::{available, close, last_press};
+
+/// A press of the app's window: how many milliseconds ago, and where in the page (a key has no
+/// place).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Press {
+    pub ago: u64,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
 
 /// The app's colour when the user has not chosen one (`DEFAULT_ACCENT` in `src/lib`).
 const DEFAULT_ACCENT: &str = "#1597a8";
@@ -52,7 +65,8 @@ pub struct Opening {
 }
 
 /// How a view ended. `Picked` carries the address as the view saw it: still to be checked.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(tag = "end", content = "url", rename_all = "lowercase")]
 pub enum End {
     Picked(String),
     Button,
@@ -66,24 +80,12 @@ pub enum End {
 /// One view at a time, and no clearing of the data while one is open.
 pub struct SiteView {
     dir: PathBuf,
-    busy: AtomicBool,
-}
-
-struct Turn<'a>(&'a AtomicBool);
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
+    turn: Mutex<()>,
 }
 
 impl SiteView {
     pub fn new(data_dir: &std::path::Path) -> Self {
-        Self { dir: data_dir.join("sites"), busy: AtomicBool::new(false) }
-    }
-
-    fn take(&self) -> Option<Turn<'_>> {
-        self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| Turn(&self.busy))
+        Self { dir: data_dir.join("sites"), turn: Mutex::new(()) }
     }
 }
 
@@ -94,7 +96,7 @@ pub async fn pick(app: &AppHandle, state: &AppState, manifest: &Manifest, net: &
     if !available(app).await {
         return Err(Error::invalid("Su questo dispositivo Personal non può aprire un sito nell'app").coded(NetCode::Unavailable));
     }
-    let Some(_turn) = state.site.take() else {
+    let Ok(_turn) = state.site.turn.try_lock() else {
         return Err(Error::invalid("C'è già un sito aperto: chiudilo prima di aprirne un altro").coded(NetCode::Busy));
     };
     // The user browses without the pace, as in a browser; the opening still counts as a request
@@ -130,7 +132,7 @@ fn outcome(end: End, rules: &Rules) -> Value {
 
 /// «Cancella i dati dei siti»: cookies, storage and cache of every site opened in a view.
 pub async fn clear_data(app: &AppHandle, state: &AppState) -> Result<()> {
-    let Some(_turn) = state.site.take() else {
+    let Ok(_turn) = state.site.turn.try_lock() else {
         return Err(Error::invalid("Chiudi prima il sito aperto, poi riprova."));
     };
     platform::clear(app, &state.site.dir).await.map_err(|e| {
@@ -142,12 +144,8 @@ pub async fn clear_data(app: &AppHandle, state: &AppState) -> Result<()> {
 /// The user's colour for the bar; the app's own when none is saved or it is not a colour.
 fn accent(state: &AppState) -> String {
     let saved = crate::settings::read(&state.store).ok().and_then(|s| s.accent);
+    // It goes into a style sheet of the view.
     saved.filter(|c| is_color(c)).unwrap_or_else(|| DEFAULT_ACCENT.into())
-}
-
-/// `#rrggbb`: the value goes into a style sheet of the view.
-fn is_color(c: &str) -> bool {
-    c.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -176,10 +174,10 @@ mod tests {
     #[test]
     fn one_at_a_time() {
         let view = SiteView::new(std::path::Path::new("/tmp/x"));
-        let turn = view.take();
-        assert!(turn.is_some() && view.take().is_none());
+        let turn = view.turn.try_lock();
+        assert!(turn.is_ok() && view.turn.try_lock().is_err());
         drop(turn);
-        assert!(view.take().is_some());
+        assert!(view.turn.try_lock().is_ok());
     }
 
     #[test]

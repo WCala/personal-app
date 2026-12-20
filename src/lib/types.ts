@@ -1,3 +1,5 @@
+import type { Press } from "./gesture";
+
 /** A page of a skill's settings: its entries name it with `page`. */
 export type SettingsPage = { id: string; label: string };
 
@@ -304,6 +306,8 @@ export interface Backend {
   openExternal(url: string): Promise<void>;
   /** Cookies, storage and cache of the sites opened inside the app, for every skill. */
   clearSiteData(): Promise<void>;
+  /** The last press of the app's window, as the system tells it (`gesture.ts`). */
+  lastPress(): Promise<Press | null>;
   onStoreChanged(cb: (change: StoreChange) => void): () => void;
   /** Un comando della sincronizzazione (`sync_*`, vedi lib/sync.ts). */
   syncCall<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;

@@ -341,9 +341,10 @@ impl Manifest {
         if self.min_app_version.as_deref().is_some_and(|v| version_numbers(v).is_none()) {
             return bad("`minAppVersion` deve essere una versione fatta di numeri (per esempio 0.1.4)".into());
         }
+        let needs = |since: &str| self.min_app_version.as_deref().is_none_or(|min| is_newer(since, min) == Some(true));
         // An app up to 0.1.5 drops `scope` and makes the entry travel: it must not install it.
         if let Some(s) = self.settings.iter().find(|s| s.scope.is_some()) {
-            if self.min_app_version.as_deref().is_none_or(|min| is_newer(settings::DEVICE_SCOPE_SINCE, min) == Some(true)) {
+            if needs(settings::DEVICE_SCOPE_SINCE) {
                 return bad(format!(
                     "impostazione «{}»: `scope` vuole \"minAppVersion\" almeno \"{}\"",
                     s.id,
@@ -356,7 +357,7 @@ impl Manifest {
                 return bad(e);
             }
             // An older app ignores the section: the skill would find the method missing.
-            if self.min_app_version.as_deref().is_none_or(|min| is_newer(site::SITE_SINCE, min) == Some(true)) {
+            if needs(site::SITE_SINCE) {
                 return bad(format!("`site` vuole \"minAppVersion\" almeno \"{}\"", site::SITE_SINCE));
             }
         }

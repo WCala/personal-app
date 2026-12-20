@@ -25,8 +25,10 @@ export function describePermissions(m: Manifest): string[] {
 /** `https://a.example/x-*` as the user reads it: `a.example/x-…`. */
 const pages = (picks: string[]) => picks.map((p) => p.replace(/^https:\/\//, "").replaceAll("*", "…")).join(", ");
 
+const sites = (hosts: string[]) => `${hosts.length === 1 ? "il sito" : "i siti"} ${hosts.join(", ")}`;
+
 const describeSite = ({ hosts, picks }: NonNullable<Manifest["site"]>) =>
-  `Aprire nell'app ${hosts.length === 1 ? "il sito" : "i siti"} ${hosts.join(", ")}: navighi tu, e la skill riceve solo ` +
+  `Aprire nell'app ${sites(hosts)}: navighi tu, e la skill riceve solo ` +
   `l'indirizzo della prima pagina che apri tra queste: ${pages(picks)}`;
 
 /**
@@ -52,13 +54,14 @@ export function describeChanges(installed: Manifest, next: Manifest): string[] {
   if (next.permissions.includes("notifications") && !installed.permissions.includes("notifications")) {
     out.push(READ_NOTIFICATIONS);
   }
-  if (next.site && !installed.site) out.push(describeSite(next.site));
   if (next.site && installed.site) {
     const { hosts, picks } = installed.site;
     const newHosts = next.site.hosts.filter((h) => !hosts.includes(h));
     const newPicks = next.site.picks.filter((p) => !picks.includes(p));
-    if (newHosts.length) out.push(`Aprire nell'app anche ${newHosts.length === 1 ? "il sito" : "i siti"} ${newHosts.join(", ")}`);
+    if (newHosts.length) out.push(`Aprire nell'app anche ${sites(newHosts)}`);
     if (newPicks.length) out.push(`Ricevere anche l'indirizzo di queste pagine, quando le apri: ${pages(newPicks)}`);
+  } else if (next.site) {
+    out.push(describeSite(next.site));
   }
   return out;
 }

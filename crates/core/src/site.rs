@@ -6,7 +6,7 @@
 
 use crate::error::{Error, NetCode, Result};
 use crate::manifest::{is_valid_host_pattern, Manifest};
-use crate::net::{check_form, host_allowed};
+use crate::net::{check_form, check_url};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -105,14 +105,14 @@ pub fn check_opening(raw: &str, manifest: &Manifest) -> Result<(Url, Rules)> {
     if raw.len() > MAX_ADDRESS {
         return Err(address("indirizzo troppo lungo"));
     }
-    let url = check_form(raw)?;
+    let url = check_url(raw, &manifest.net.allow)?;
     let host = url.host_str().unwrap_or_default();
-    if !site.hosts.iter().any(|h| h == host) || !host_allowed(host, &manifest.net.allow) {
+    if !site.hosts.iter().any(|h| h == host) {
         return Err(Error::Permission(format!("l'host «{host}» non è tra i siti dichiarati dalla skill")).coded(NetCode::Permission));
     }
     let rules = Rules::new(host, site.picks.clone());
     // Opening a page that goes back at once would show nothing and tell the skill nothing new.
-    if decide(url.as_str(), &rules) != Verdict::Stay {
+    if decide(url.as_str(), &rules, true) != Verdict::Stay {
         return Err(address("l'indirizzo è già una delle pagine che tornano alla skill"));
     }
     Ok((url, rules))
@@ -129,8 +129,9 @@ impl Rules {
     }
 }
 
-/// The rule of the view, for an address the main page goes to (or went to).
-pub fn decide(address: &str, rules: &Rules) -> Verdict {
+/// The rule of the view, for an address the main page goes to (or went to). `touched`: the user
+/// has touched the view. Before, where the site goes by itself is not a choice: it just shows.
+pub fn decide(address: &str, rules: &Rules, touched: bool) -> Verdict {
     let Ok(mut url) = Url::parse(address) else { return Verdict::Ignore };
     let plain = url.scheme() == "http";
     if !plain && url.scheme() != "https" {
@@ -142,7 +143,7 @@ pub fn decide(address: &str, rules: &Rules) -> Verdict {
     if plain && url.set_scheme("https").is_err() {
         return Verdict::Ignore;
     }
-    if let Some(picked) = picked(&url, &rules.picks) {
+    if let Some(picked) = picked(&url, &rules.picks).filter(|_| touched) {
         return Verdict::Pick(picked);
     }
     if plain {
@@ -153,7 +154,7 @@ pub fn decide(address: &str, rules: &Rules) -> Verdict {
 
 /// The address a view gave back, checked again before the skill gets it.
 pub fn check_picked(raw: &str, rules: &Rules) -> Option<String> {
-    match decide(raw, rules) {
+    match decide(raw, rules, true) {
         Verdict::Pick(url) if url.len() <= MAX_ADDRESS => Some(url),
         _ => None,
     }
@@ -173,16 +174,11 @@ fn picked(url: &Url, picks: &[String]) -> Option<String> {
 
 /// The whole path, segment by segment; one `/` at the end, on either side, does not count.
 fn path_matches(pattern: &str, path: &str) -> bool {
-    let trim = |p: &str| p.strip_suffix('/').unwrap_or(p).to_string();
-    let (pattern, path) = (trim(pattern), trim(path));
-    let (mut a, mut b) = (pattern.split('/'), path.split('/'));
-    loop {
-        match (a.next(), b.next()) {
-            (None, None) => return true,
-            (Some(p), Some(s)) if segment_matches(p, s) => {}
-            _ => return false,
-        }
+    fn segments(p: &str) -> Vec<&str> {
+        p.strip_suffix('/').unwrap_or(p).split('/').collect()
     }
+    let (pattern, path) = (segments(pattern), segments(path));
+    pattern.len() == path.len() && pattern.iter().zip(&path).all(|(p, s)| segment_matches(p, s))
 }
 
 /// `*` is one or more characters. Each piece between two stars is taken at its first place:
@@ -225,7 +221,7 @@ mod tests {
     fn shared_cases() {
         let mut seen = 0;
         for line in include_str!("site_cases.txt").lines().filter(|l| !l.starts_with('#')) {
-            let [domain, exact, picks, address, verdict, result] = line.split('|').collect::<Vec<_>>()[..] else { panic!("{line}") };
+            let [domain, exact, touched, picks, address, verdict, result] = line.split('|').collect::<Vec<_>>()[..] else { panic!("{line}") };
             let rules = Rules { domain: domain.into(), exact: exact == "yes", picks: picks.split(',').map(String::from).collect() };
             let expected = match verdict {
                 "stay" => Verdict::Stay,
@@ -235,7 +231,7 @@ mod tests {
                 "ignore" => Verdict::Ignore,
                 other => panic!("{other}"),
             };
-            assert_eq!(decide(address, &rules), expected, "{line}");
+            assert_eq!(decide(address, &rules, touched == "yes"), expected, "{line}");
             seen += 1;
         }
         assert!(seen > 40, "{seen}");

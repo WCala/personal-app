@@ -64,13 +64,18 @@ fn fake_site(text: &str) -> Option<FakeSite> {
     Some(FakeSite { proxy: local_address(proxy)?, hosts: hosts.split(',').map(String::from).collect(), certificate: certificate.into() })
 }
 
-/// With the skills' network blocked (`PERSONAL_E2E_RETE=nessuna`) a view reaches the fake site
+/// `PERSONAL_E2E_RETE=nessuna`: nothing of the skills leaves the machine.
+pub fn network_blocked() -> bool {
+    std::env::var("PERSONAL_E2E_RETE").as_deref() == Ok("nessuna")
+}
+
+/// With the skills' network blocked a view reaches the fake site
 /// or, without one, nothing: the proxy is then a port where nobody answers.
 #[cfg(target_os = "linux")]
 pub fn fake_site_linux(context: &webkit2gtk::WebContext, data: &webkit2gtk::WebsiteDataManager) {
     use webkit2gtk::{NetworkProxyMode, NetworkProxySettings, WebContextExt, WebsiteDataManagerExt};
     let fake = std::env::var("PERSONAL_E2E_SITO").ok().and_then(|t| fake_site(&t));
-    if fake.is_none() && std::env::var("PERSONAL_E2E_RETE").as_deref() != Ok("nessuna") {
+    if fake.is_none() && !network_blocked() {
         return;
     }
     let proxy = fake.as_ref().map_or("http://127.0.0.1:9/", |f| f.proxy.as_str());

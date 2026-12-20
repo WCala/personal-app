@@ -1,9 +1,9 @@
 import { createBackAsk } from "./backAsk";
 import { inkOn } from "./color";
-import { gestures } from "./gesture";
+import { gestures, onFrame } from "./gesture";
 import { createInflight, loadToken, MAX_IN_FLIGHT } from "./inflight";
 import { allowedUrl } from "./permissions";
-import type { NetCode } from "./backend-error";
+import { backendError } from "./backend-error";
 import type { AppInfo, Backend, Installed } from "./types";
 
 const PROTOCOL = 1;
@@ -66,11 +66,10 @@ export function attachBridge(
   // A site opens over the whole screen: only when the user has just touched the skill, and one
   // touch opens one site. The rest (the manifest, one view at a time) is checked by the backend.
   let closed = false;
-  const refuse = (code: NetCode, message: string) => Object.assign(new Error(message), { code });
   const pickSite = async (raw: unknown) => {
-    if (!info.site) throw refuse("unavailable", "Su questo dispositivo Personal non può aprire un sito nell'app");
-    if (!(await gestures.touchedInSkill()) || closed) {
-      throw refuse("gesture", "Un sito si apre solo in risposta a un tocco dell'utente nella skill");
+    if (!info.site) throw backendError({ code: "unavailable", message: "Su questo dispositivo Personal non può aprire un sito nell'app" });
+    if (!(await gestures.touchedInSkill(backend.lastPress, (press) => onFrame(iframe, press), info.platform === "android")) || closed) {
+      throw backendError({ code: "gesture", message: "Un sito si apre solo in risposta a un tocco dell'utente nella skill" });
     }
     gestures.mark();
     return backend.skillCall(skill.id, "site.pick", { url: String(raw) });
