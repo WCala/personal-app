@@ -88,6 +88,7 @@ versione più nuova, e lo dice in Home. Non scarica e non installa mai nulla da 
 - Controllo dei file delle skill installate, su Linux e Android: dalle Impostazioni l'app ricontrolla i file sul dispositivo contro l'elenco fatto all'installazione, dice quali sono cambiati, in più o mancanti, e reinstalla la skill. Trova file rovinati o cambiati dopo l'installazione; non protegge da un programma che può già scrivere nei dati dell'app.
 - Avviso degli aggiornamenti dell'app, su Linux e Android: all'avvio, al massimo una volta al giorno, l'app chiede a GitHub l'elenco delle sue versioni e, se ce n'è una più nuova, lo dice in Home. GitHub riceve l'indirizzo IP del dispositivo e la versione dell'app; si spegne nelle Impostazioni. «Scarica» apre il browser: l'app non scarica e non installa nulla da sé.
 - Skill eseguite in un riquadro isolato, con archivio privato e rete limitata agli host dichiarati.
+- Un sito dentro l'app, su Linux e su Android 9 o successivi: una skill può aprire una pagina di un sito che ha dichiarato, navighi tu, e la skill riceve solo l'indirizzo della prima pagina che apri tra quelle dichiarate. La vista ha la barra dell'app, con il dominio del sito e una X; i cookie del sito restano separati, e «Cancella i dati dei siti» nelle Impostazioni li cancella.
 - Profilo (mascotte modificabile) e Impostazioni (colore, paese, repository).
 - Paese dell'utente, ricavato dalla lingua del dispositivo o scelto nelle Impostazioni: le skill lo leggono senza chiedere permessi.
 - Impostazioni delle skill: ogni skill dichiara le sue nel manifest, e l'app le mostra e le custodisce. Per un elenco di cose da segnare una per una (sì, no, o niente) gli elementi li fornisce la skill mentre gira.
@@ -123,6 +124,10 @@ Che cosa l'app protegge, e che cosa non ancora:
 - **Una skill aperta può disturbare l'app**, per esempio rallentarla, far fallire il
   caricamento di una pagina dell'app o farla chiudere. Non ottiene i dati dell'app né
   quelli di un'altra skill.
+- **Un sito aperto da una skill è una pagina web come le altre.** Può chiedere una password o
+  fingersi un altro sito: guarda il dominio nella barra dell'app. L'indirizzo che si apre lo
+  sceglie la skill, e il sito ti vede con i cookie che ha lasciato lì prima, anche da
+  un'altra skill.
 - **I backup sono testo in chiaro.** Il file esportato da una skill contiene i suoi dati
   senza cifratura: tienilo dove terresti i dati stessi.
 - **Non ancora provati**: il `.deb` su Debian o Ubuntu; altre distribuzioni Linux; telefoni
@@ -294,6 +299,12 @@ Le skill sono codice scaricato, quindi l'app non si fida:
    menu: una skill non può avviarlo, e il file lo scegli tu nella finestra del sistema. Il
    file esportato è in chiaro; quello importato viene controllato per intero prima di
    scrivere qualcosa, ed entra solo nei dati di quella skill.
+
+8. **I siti in una vista a parte.** La pagina di un sito aperto da una skill non sta nel
+   riquadro della skill né nella pagina dell'app: è una finestra separata (Linux) o una
+   schermata in un processo suo (Android), con i suoi cookie e nulla dell'app dentro. Si apre
+   solo dopo che hai toccato la skill, resta sul dominio del sito, e dà alla skill un solo
+   indirizzo, senza i suoi parametri.
 
 Chi tiene la chiave di un catalogo controlla comunque quali skill arrivano e con quali
 permessi, e, con gli aggiornamenti automatici accesi, quando gira una versione nuova di una
