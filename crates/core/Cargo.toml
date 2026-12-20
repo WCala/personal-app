@@ -44,6 +44,11 @@ time = { version = "0.3.55", default-features = false, features = ["parsing"] }
 # `forbid(unsafe_code)` is only in `src/base64.rs`), its own BLAKE2b and Ed25519. Pinned.
 minisign-verify = "=0.3.0"
 
+# The Public Suffix List, compiled in: the registrable domain that decides when the view of a
+# site closes (`site.rs`), never a permission (ADR 0014). MIT or Apache-2.0, `forbid(unsafe_code)`.
+# Updated before every release.
+psl = "2.1.281"
+
 # La rete della sincronizzazione (fase 3) c'è solo su Linux: interfacce e socket.
 [target.'cfg(target_os = "linux")'.dependencies]
 if-addrs = "0.13"

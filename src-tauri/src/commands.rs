@@ -61,7 +61,7 @@ pub fn session_claim(state: State<'_, AppState>) -> Result<String> {
 }
 
 #[tauri::command]
-pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
+pub async fn app_info(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<Value> {
     state.session.check(&token)?;
     let skill_base = if cfg!(any(windows, target_os = "android")) {
         "http://skill.localhost/"
@@ -83,6 +83,8 @@ pub fn app_info(state: State<'_, AppState>, token: String) -> Result<Value> {
         // Whether the settings page of a skill shows its `settingsPages` and «Novità», for
         // every skill (Linux and Android); elsewhere everything on one page, as before 0.1.6.
         "settingsPages": SETTINGS_PAGES_HOLD,
+        // Whether a skill can open a site inside the app here (`site.rs`).
+        "site": crate::site::available(&app).await,
         // Whether the app looks for its own updates here, and whether this version is a trial
         // one (`0.y.z`), which may be told about pre-releases too (`app_update.rs`).
         "appUpdates": APP_UPDATES,
@@ -1297,6 +1299,22 @@ fn skill_options_write(store: &Store, manifest: &Manifest, ns: &str, id: &str, l
     Ok((Value::Object(settings::values_on(&manifest.settings, saved, device.as_ref(), new.or(lists).as_ref(), settings_platform())), changed))
 }
 
+/// Clears cookies, storage and cache of the sites opened inside the app, for every skill. Only
+/// the app's page asks for it.
+#[tauri::command]
+pub async fn site_data_clear(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<()> {
+    state.session.check(&token)?;
+    crate::site::clear_data(&app, &state).await
+}
+
+/// The last press of the app's window by the user, `None` before the first. Only the app's page
+/// asks for it, to tell a touch in a skill's frame (`src/lib/gesture.ts`).
+#[tauri::command]
+pub async fn last_press(app: AppHandle, state: State<'_, AppState>, token: String) -> Result<Option<crate::site::Press>> {
+    state.session.check(&token)?;
+    Ok(crate::site::last_press(&app).await)
+}
+
 /// The lists of elements of a skill's `marks` settings, as saved and checked again:
 /// `{ <setting id>: [elements] }`. For the app's settings page only: it is not a method of
 /// `skill_call`, so the bridge never forwards it and a skill cannot ask for it.
@@ -1322,7 +1340,7 @@ fn approved_manifest(state: &AppState, skill_id: &str) -> Result<Manifest> {
 /// It stays synchronous: it then runs on the main thread, one call after the other, and the
 /// order of the openings is what makes the tickets work.
 #[tauri::command]
-pub fn skill_open(state: State<'_, AppState>, token: String, id: Option<String>, ticket: Option<u32>) -> Result<Option<u32>> {
+pub fn skill_open(app: AppHandle, state: State<'_, AppState>, token: String, id: Option<String>, ticket: Option<u32>) -> Result<Option<u32>> {
     state.session.check(&token)?;
     match (id, ticket) {
         (Some(id), None) if is_valid_id(&id) => {
@@ -1332,6 +1350,7 @@ pub fn skill_open(state: State<'_, AppState>, token: String, id: Option<String>,
         }
         (None, Some(ticket)) => {
             state.open_skill.close(ticket);
+            crate::site::close(&app);
             Ok(None)
         }
         _ => Err(Error::invalid("Richiesta non valida")),
@@ -1432,6 +1451,12 @@ pub async fn skill_call(
                 .open_url(url.as_str(), None::<&str>)
                 .map_err(|_| Error::invalid("Impossibile aprire il link nel browser"))?;
             Ok(Value::Null)
+        }
+        // The page of a site inside the app; the skill gets how it ended (`site.rs`). That the
+        // user touched the skill is checked by the bridge, which alone can see it.
+        "site.pick" => {
+            let p: OpenParams = serde_json::from_value(params)?;
+            crate::site::pick(&app, &state, &manifest, &paced_net(&state, &manifest), &p.url).await
         }
         // Nessun permesso: il riquadro vede già la lingua del sistema.
         "app.paese" => Ok(json!(country_in_use(&state.store, state.device_country.as_deref())?)),
@@ -1985,7 +2010,7 @@ mod tests {
         let methods: Vec<&str> = body.lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(method, _)| method)).collect();
         assert_eq!(methods, [
             "storage.get", "storage.put", "storage.delete", "storage.list", "net.fetch", "net.image", "net.sinceLastFetch",
-            "app.openExternal", "app.paese", "settings.get", "settings.set", "settings.setOptions",
+            "app.openExternal", "site.pick", "app.paese", "settings.get", "settings.set", "settings.setOptions",
         ]);
     }
 

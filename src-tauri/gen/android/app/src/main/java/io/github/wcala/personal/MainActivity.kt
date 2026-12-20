@@ -1,6 +1,9 @@
 package io.github.wcala.personal
 
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -52,5 +55,34 @@ class MainActivity : TauriActivity() {
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
     if (hasFocus) onTop()
+  }
+
+  // When and where the user last pressed the window, for the touch that opening a site needs
+  // (src/lib/gesture.ts): here no page and no script can make one up.
+  override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+      val corner = IntArray(2)
+      webView?.getLocationInWindow(corner)
+      val density = resources.displayMetrics.density
+      lastPress = Press(SystemClock.uptimeMillis(), (event.x - corner[0]) / density, (event.y - corner[1]) / density)
+    }
+    return super.dispatchTouchEvent(event)
+  }
+
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (event.action == KeyEvent.ACTION_DOWN && event.keyCode in PRESS_KEYS) lastPress = Press(SystemClock.uptimeMillis(), null, null)
+    return super.dispatchKeyEvent(event)
+  }
+
+  /** `x` and `y` in the page's pixels; a key has none. */
+  class Press(val at: Long, val x: Float?, val y: Float?)
+
+  companion object {
+    private val PRESS_KEYS =
+      setOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DPAD_CENTER)
+
+    @Volatile
+    var lastPress: Press? = null
+      private set
   }
 }

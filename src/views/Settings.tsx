@@ -1,6 +1,7 @@
 import { Component, Fragment, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Confirm from "../components/Confirm";
 import FileCheck from "../components/FileCheck";
+import SiteData from "../components/SiteData";
 import SkillIcon from "../components/SkillIcon";
 import { ACCENTS } from "../lib/color";
 import { describeSource, trustBox } from "../lib/catalog-signing";
@@ -357,6 +358,7 @@ export default function Settings({ settings, info, backend, installed, onChange,
       )}
 
       {info.fileCheck && <FileCheck backend={backend} installed={installed} onOpenCatalog={onOpenCatalog} />}
+      {info.site && <SiteData backend={backend} />}
 
       <div className="field">
         <h2>Sincronizzazione tra dispositivi</h2>

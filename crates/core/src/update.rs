@@ -1,7 +1,7 @@
 //! Whether a newer version of an installed skill may be installed by itself, or the user
 //! must be asked. By itself only when nothing about what the skill may do changes: same id,
 //! same repository, the same permissions, `net.allow` the same or narrower, `net.pace` the same
-//! or stricter, nothing new in `requires` and `provides`. In doubt (a version that cannot be
+//! or stricter, no more sites or pages in `site`, nothing new in `requires` and `provides`. In doubt (a version that cannot be
 //! read, an unknown origin) the user is asked.
 use crate::error::Result;
 use crate::manifest::Manifest;
@@ -43,6 +43,8 @@ pub fn same_or_fewer_permissions(old: &Manifest, new: &Manifest) -> bool {
         && set(&new.net.allow).is_subset(&set(&old.net.allow))
         // The pace the same or stricter: every paced domain kept, with as many seconds or more.
         && old.net.pace.iter().all(|(domain, seconds)| new.net.pace.get(domain).is_some_and(|s| s >= seconds))
+        // The same sites and pages or fewer (`site`).
+        && new.site.as_ref().is_none_or(|s| old.site.as_ref().is_some_and(|o| s.within(o)))
         && set(&new.requires).is_subset(&set(&old.requires))
         && new.provides.iter().all(|p| old.provides.iter().any(|o| o.id == p.id))
         && new.kind == old.kind
@@ -286,6 +288,7 @@ mod tests {
             provides: vec![Export { id: "desideri".into(), description: String::new() }],
             settings: vec![],
             settings_pages: None,
+            site: None,
             min_app_version: None,
             reset_data_below: None,
         }
@@ -355,6 +358,30 @@ mod tests {
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &narrower, REPO), UpdatePlan::Auto);
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &wider, REPO), UpdatePlan::Ask);
         assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &changed, REPO), UpdatePlan::Ask);
+    }
+
+    // `site` the same or narrower: by itself. The section, a host or a pattern added, or a pattern
+    // changed even only in its capitals: ask.
+    #[test]
+    fn site_section() {
+        let site = |version: &str, hosts: &[&str], picks: &[&str]| {
+            let site = crate::site::SitePolicy { hosts: hosts.iter().map(|h| h.to_string()).collect(), picks: picks.iter().map(|p| p.to_string()).collect() };
+            with(version, move |m| m.site = Some(site))
+        };
+        let (www, cdn) = ("www.example.com", "cdn.example.com");
+        let (a, b) = ("https://www.example.com/a-*", "https://www.example.com/b-*");
+        let old = site("1.1.4", &[www], &[a, b]);
+        for (candidate, expected) in [
+            (site("1.1.5", &[www], &[a, b]), UpdatePlan::Auto),
+            (site("1.1.5", &[www], &[b]), UpdatePlan::Auto),
+            (manifest("1.1.5"), UpdatePlan::Auto),
+            (site("1.1.5", &[www, cdn], &[a, b]), UpdatePlan::Ask),
+            (site("1.1.5", &[www], &[a, b, "https://www.example.com/c"]), UpdatePlan::Ask),
+            (site("1.1.5", &[www], &["https://www.example.com/A-*"]), UpdatePlan::Ask),
+        ] {
+            assert_eq!(plan(&old, Some(REPO), &candidate, REPO), expected, "{:?}", candidate.site);
+        }
+        assert_eq!(plan(&manifest("1.1.4"), Some(REPO), &site("1.1.5", &[www], &[a]), REPO), UpdatePlan::Ask);
     }
 
     // `net.pace` the same or stricter (the same domains or more, the same seconds or more):

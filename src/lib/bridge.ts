@@ -1,7 +1,9 @@
 import { createBackAsk } from "./backAsk";
 import { inkOn } from "./color";
+import { gestures, onFrame } from "./gesture";
 import { createInflight, loadToken, MAX_IN_FLIGHT } from "./inflight";
 import { allowedUrl } from "./permissions";
+import { backendError } from "./backend-error";
 import type { AppInfo, Backend, Installed } from "./types";
 
 const PROTOCOL = 1;
@@ -61,6 +63,18 @@ export function attachBridge(
     return backend.skillCall(skill.id, "app.openExternal", { url: url.href });
   };
 
+  // A site opens over the whole screen: only when the user has just touched the skill, and one
+  // touch opens one site. The rest (the manifest, one view at a time) is checked by the backend.
+  let closed = false;
+  const pickSite = async (raw: unknown) => {
+    if (!info.site) throw backendError({ code: "unavailable", message: "Su questo dispositivo Personal non può aprire un sito nell'app" });
+    if (!(await gestures.touchedInSkill(backend.lastPress, (press) => onFrame(iframe, press), info.platform === "android")) || closed) {
+      throw backendError({ code: "gesture", message: "Un sito si apre solo in risposta a un tocco dell'utente nella skill" });
+    }
+    gestures.mark();
+    return backend.skillCall(skill.id, "site.pick", { url: String(raw) });
+  };
+
   // Le chiamate in corso di questo riquadro, con il tetto (`inflight.ts`). `msg.doc` dice
   // solo quale caricamento della pagina ha chiesto: la skill resta quella del riquadro.
   const inflight = createInflight(MAX_IN_FLIGHT);
@@ -91,18 +105,20 @@ export function attachBridge(
         locale: navigator.language,
         // L'SDK rispetta il tetto da sé, senza mandare le richieste in più.
         maxInFlight: MAX_IN_FLIGHT,
+        // What `personal.supports` answers yes to.
+        supports: info.site ? ["site"] : [],
       };
       send({ id: msg.id, doc, ok: true, result });
       return;
     }
-    const outcome = await inflight.run(doc, () =>
-      msg.method === "app.openExternal"
-        ? openExternal(msg.params?.url)
-        : backend.skillCall(skill.id, msg.method, msg.params ?? {}),
-    );
+    const outcome = await inflight.run(doc, () => {
+      if (msg.method === "app.openExternal") return openExternal(msg.params?.url);
+      if (msg.method === "site.pick") return pickSite(msg.params?.url);
+      return backend.skillCall(skill.id, msg.method, msg.params ?? {});
+    });
     if (!outcome.current) return;
     const reply = { id: msg.id, doc };
-    // A refusal of `net.*` carries its code and wait with the message (`inflight.ts`, `refusal`).
+    // A refusal of `net.*` or `site.pick` carries its code and wait with the message (`inflight.ts`, `refusal`).
     const { current: _current, ...answer } = outcome;
     send({ ...reply, ...answer });
   };
@@ -123,6 +139,7 @@ export function attachBridge(
     },
     askBack: () => back.ask(),
     dispose() {
+      closed = true;
       back.close();
       inflight.close();
       window.removeEventListener("message", onMessage);

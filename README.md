@@ -87,6 +87,7 @@ published here, and says so on the Home. It never downloads or installs anything
 - A check of the installed skills' files, on Linux and Android: from Settings the app checks the files on the device against the list made at installation, says which are changed, extra or missing, and reinstalls the skill. It finds files damaged or changed after installation; it does not protect against a program that can already write to the app's data.
 - A notice of the app's own updates, on Linux and Android: at start, at most once a day, the app asks GitHub for the list of its versions and, if there is a newer one, says so on the Home. GitHub receives the device's IP address and the app's version; it can be turned off in Settings. «Scarica» opens the browser: the app downloads and installs nothing by itself.
 - Skills run in an isolated frame, with private storage and network limited to the declared hosts.
+- A site inside the app, on Linux and Android 9 or later: a skill can open a page of a site it declared, you browse it, and the skill receives only the address of the first page you open among those it declared. The view has the app's own bar, with the site's domain and an X; the site's cookies stay apart, and «Cancella i dati dei siti» in Settings deletes them.
 - Profile (editable mascot) and Settings (color, country, repositories).
 - The user's country, derived from the device's language or chosen in Settings: skills read it without asking for permissions.
 - Skill settings: each skill declares its own in the manifest, and the app shows and keeps them. For a list of things to mark one by one (yes, no, or nothing) the skill gives the elements while it runs.
@@ -120,6 +121,10 @@ What the app protects, and what it does not yet:
   skill's data on your device.
 - **An open skill can disturb the app**, for example make it slow, make a page of the app fail
   to load, or make it close. It does not get the app's data or another skill's.
+- **A site opened by a skill is a web page like any other.** It can ask for a password or
+  pretend to be another site: look at the domain in the app's bar. A skill chooses the address
+  it opens, and the site sees you with the cookies it left there before, also from another
+  skill.
 - **Backups are plain text.** A file exported from a skill contains its data unencrypted: keep
   it where you would keep the data itself.
 - **Not tried yet**: the `.deb` on Debian or Ubuntu; other Linux distributions;
@@ -292,6 +297,12 @@ Skills are downloaded code, so the app does not trust them:
    from its menu: a skill cannot start it, and you choose the file in the system's dialog.
    The exported file is in plain text; the imported one is checked in full before anything
    is written, and goes only into that skill's data.
+
+8. **Sites in a view of their own.** The page of a site a skill opens is not in the skill's
+   frame nor in the app's page: it is a separate window (Linux) or screen in its own process
+   (Android), with its own cookies and nothing of the app inside. It opens only after you
+   touch the skill, stays on the site's domain, and gives the skill one address, without its
+   parameters.
 
 Whoever holds a catalog's key still controls which skills arrive and with which permissions,
 and, with automatic updates on, when a new version of an installed skill runs (always within

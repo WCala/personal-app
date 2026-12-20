@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::settings::{self, Setting};
+use crate::site::{self, SitePolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -76,6 +77,10 @@ pub struct Manifest {
     /// interface. Since 0.1.6; an older app ignores them and shows every entry on one page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_pages: Option<Vec<settings::SettingsPage>>,
+    /// The sites the skill may open inside the app and the pages that go back to it (`site.rs`):
+    /// the section is the permission. Since 0.1.7, with `min_app_version`. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<SitePolicy>,
     /// The oldest app that can run this version of the skill ("0.1.4"): an older app does not
     /// install it and does not update to it (`update::needs_newer_app`). Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,14 +341,24 @@ impl Manifest {
         if self.min_app_version.as_deref().is_some_and(|v| version_numbers(v).is_none()) {
             return bad("`minAppVersion` deve essere una versione fatta di numeri (per esempio 0.1.4)".into());
         }
+        let needs = |since: &str| self.min_app_version.as_deref().is_none_or(|min| is_newer(since, min) == Some(true));
         // An app up to 0.1.5 drops `scope` and makes the entry travel: it must not install it.
         if let Some(s) = self.settings.iter().find(|s| s.scope.is_some()) {
-            if self.min_app_version.as_deref().is_none_or(|min| is_newer(settings::DEVICE_SCOPE_SINCE, min) == Some(true)) {
+            if needs(settings::DEVICE_SCOPE_SINCE) {
                 return bad(format!(
                     "impostazione «{}»: `scope` vuole \"minAppVersion\" almeno \"{}\"",
                     s.id,
                     settings::DEVICE_SCOPE_SINCE
                 ));
+            }
+        }
+        if let Some(site) = &self.site {
+            if let Err(e) = site.check(&self.net.allow) {
+                return bad(e);
+            }
+            // An older app ignores the section: the skill would find the method missing.
+            if needs(site::SITE_SINCE) {
+                return bad(format!("`site` vuole \"minAppVersion\" almeno \"{}\"", site::SITE_SINCE));
             }
         }
         if let Some(below) = &self.reset_data_below {

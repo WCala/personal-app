@@ -122,6 +122,8 @@ pub struct AppState {
     /// aprono (`webview.rs`, `protocol.rs`). Altrove non si usa.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub webview: WebviewCheck,
+    /// The view of a site a skill opens, and the folder of the sites' data (`site.rs`).
+    pub site: crate::site::SiteView,
     pub view: Mutex<Option<Arc<CatalogView>>>,
     registries: Mutex<HashMap<String, Arc<Registry>>>,
 }
@@ -165,6 +167,7 @@ impl AppState {
             dialog_lock: Mutex::new(()),
             imports: PendingImport::default(),
             webview: WebviewCheck::default(),
+            site: crate::site::SiteView::new(data_dir),
             view: Mutex::new(None),
             registries: Mutex::new(HashMap::new()),
         })
@@ -378,7 +381,7 @@ fn updates_url(data_dir: &Path) -> Option<String> {
 /// program that is distributed does not contain it (`app:rilascio` checks the name).
 fn skills_resolver() -> personal_core::public_ip::PublicOnly {
     #[cfg(debug_assertions)]
-    if std::env::var("PERSONAL_E2E_RETE").as_deref() == Ok("nessuna") {
+    if crate::dev::network_blocked() {
         return personal_core::public_ip::PublicOnly::with_lookup(|host: String| async move {
             Err(std::io::Error::other(format!("prova: nessuna rete per {host}")))
         });

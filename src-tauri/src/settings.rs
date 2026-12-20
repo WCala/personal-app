@@ -148,8 +148,13 @@ pub fn read(store: &Store) -> Result<Settings> {
     })
 }
 
+/// `#rrggbb`.
+pub fn is_color(c: &str) -> bool {
+    c.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn valid(p: &Patch) -> Result<()> {
-    let ok_accent = p.accent.as_ref().and_then(Option::as_ref).is_none_or(|a| a.len() == 7 && a.starts_with('#') && a[1..].bytes().all(|c| c.is_ascii_hexdigit()));
+    let ok_accent = p.accent.as_ref().and_then(Option::as_ref).is_none_or(|a| is_color(a));
     let ok_country = p.country.as_ref().and_then(Option::as_ref).is_none_or(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()));
     let ok_regs = p.registries.as_ref().and_then(Option::as_ref).is_none_or(|r| r.len() <= 20 && r.iter().all(|s| !s.is_empty() && s.len() <= 500));
     if ok_accent && ok_country && ok_regs {

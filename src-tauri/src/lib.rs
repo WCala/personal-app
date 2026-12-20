@@ -12,6 +12,13 @@ mod open_skill;
 mod protocol;
 mod session;
 mod settings;
+#[cfg(target_os = "linux")]
+mod press;
+mod site;
+#[cfg(target_os = "android")]
+mod site_android;
+#[cfg(target_os = "linux")]
+mod site_linux;
 mod state;
 // La sincronizzazione nell'app: fino alla fase 4 solo su Linux e solo nella build di sviluppo.
 #[cfg(all(target_os = "linux", debug_assertions))]
@@ -74,6 +81,9 @@ pub fn run() {
     // Android only: no WebRTC in any page or frame (`no_webrtc.rs`).
     #[cfg(target_os = "android")]
     let builder = builder.plugin(no_webrtc::plugin());
+    // Android only: the page of a site a skill opens (`site_android.rs`).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(site_android::plugin());
     // Linux only: where the webview may navigate, frames included (`navigation.rs`).
     #[cfg(target_os = "linux")]
     let builder = builder.plugin(navigation::plugin());
@@ -127,7 +137,11 @@ pub fn run() {
                 let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), window)?;
                 #[cfg(target_os = "linux")]
                 let builder = builder.data_directory(webview_dir(app)?);
-                builder.build()?;
+                let window = builder.build()?;
+                #[cfg(target_os = "linux")]
+                press::watch(&window)?;
+                #[cfg(not(target_os = "linux"))]
+                drop(window);
             }
             Ok(())
         })
@@ -138,6 +152,7 @@ pub fn run() {
             if payload.event() == PageLoadEvent::Started && is_app_page(payload.url(), dev_url) {
                 if let Some(state) = webview.try_state::<AppState>() {
                     state.page_reloaded();
+                    site::close(webview.app_handle());
                 }
             }
         })
@@ -167,6 +182,8 @@ pub fn run() {
             commands::open_external,
             commands::settings_read,
             commands::settings_write,
+            commands::site_data_clear,
+            commands::last_press,
             #[cfg(all(target_os = "linux", debug_assertions))]
             sync::sync_status,
             #[cfg(all(debug_assertions, not(target_os = "linux")))]

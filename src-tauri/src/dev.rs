@@ -50,6 +50,43 @@ fn local_address(address: &str) -> Option<String> {
     (here && url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
 }
 
+/// The fake site of the tests (`PERSONAL_E2E_SITO`): `<proxy> <host,host…> <certificate>`. The
+/// view of a site then goes only through that proxy on this machine, and trusts that certificate
+/// for those hosts.
+struct FakeSite {
+    proxy: String,
+    hosts: Vec<String>,
+    certificate: String,
+}
+
+fn fake_site(text: &str) -> Option<FakeSite> {
+    let [proxy, hosts, certificate] = text.split_whitespace().collect::<Vec<_>>()[..] else { return None };
+    Some(FakeSite { proxy: local_address(proxy)?, hosts: hosts.split(',').map(String::from).collect(), certificate: certificate.into() })
+}
+
+/// `PERSONAL_E2E_RETE=nessuna`: nothing of the skills leaves the machine.
+pub fn network_blocked() -> bool {
+    std::env::var("PERSONAL_E2E_RETE").as_deref() == Ok("nessuna")
+}
+
+/// With the skills' network blocked a view reaches the fake site
+/// or, without one, nothing: the proxy is then a port where nobody answers.
+#[cfg(target_os = "linux")]
+pub fn fake_site_linux(context: &webkit2gtk::WebContext, data: &webkit2gtk::WebsiteDataManager) {
+    use webkit2gtk::{NetworkProxyMode, NetworkProxySettings, WebContextExt, WebsiteDataManagerExt};
+    let fake = std::env::var("PERSONAL_E2E_SITO").ok().and_then(|t| fake_site(&t));
+    if fake.is_none() && !network_blocked() {
+        return;
+    }
+    let proxy = fake.as_ref().map_or("http://127.0.0.1:9/", |f| f.proxy.as_str());
+    data.set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut NetworkProxySettings::new(Some(proxy), &[])));
+    let Some(fake) = fake else { return };
+    match gtk::gio::TlsCertificate::from_file(&fake.certificate) {
+        Ok(certificate) => fake.hosts.iter().for_each(|h| context.allow_tls_certificate_for_host(&certificate, h)),
+        Err(e) => eprintln!("[site] certificate of the fake site: {e}"),
+    }
+}
+
 fn parse(args: impl Iterator<Item = String>) -> DevOptions {
     let mut o = DevOptions::default();
     for a in args {

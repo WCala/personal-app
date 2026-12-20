@@ -31,6 +31,10 @@ subtle = { version = "2.6", default-features = false }
 # disegna su un canvas. Senza feature predefinite: niente immagini né SVG.
 [target.'cfg(target_os = "linux")'.dependencies]
 qrcode = { version = "0.14", default-features = false }
+# Already in the tree (from tauri-runtime-wry, same features); the versions follow the lockfile:
+# the view of a site opened by a skill (`site_linux.rs`), outside Tauri.
+gtk = "0.18"
+webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
 
 # Su Android la finestra dei file dà un indirizzo `content://`, che solo questo plugin sa
 # aprire (`files.rs`). Si usa dall'API Rust: nessun permesso `fs:` all'interfaccia. Altrove
