@@ -514,6 +514,11 @@
        "kind": "crate"
       },
       {
+       "name": "psl",
+       "version": "2.1.281",
+       "kind": "crate"
+      },
+      {
        "name": "quote",
        "version": "1.0.47",
        "kind": "crate"
@@ -921,6 +926,11 @@
       {
        "name": "polling",
        "version": "3.11.0",
+       "kind": "crate"
+      },
+      {
+       "name": "psl-types",
+       "version": "2.0.11",
        "kind": "crate"
       },
       {
