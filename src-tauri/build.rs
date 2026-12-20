@@ -26,6 +26,7 @@ const COMMANDS: &[&str] = &[
     "open_external",
     "settings_read",
     "settings_write",
+    "site_data_clear",
 ];
 
 /// I comandi della sincronizzazione: solo nella build di sviluppo, fino alla fase 4

@@ -46,6 +46,8 @@ export type Manifest = {
   icon?: string | null;
   permissions: string[];
   net?: { allow: string[]; pace?: Record<string, number> };
+  /** The sites the skill opens inside the app, and the pages whose address comes back to it. */
+  site?: { hosts: string[]; picks: string[] };
   platforms: string[];
   requires?: string[];
   provides?: { id: string; description: string }[];
@@ -157,6 +159,8 @@ export type AppInfo = {
   deviceSettings?: boolean;
   /** A skill's settings can have pages, and every installed skill shows its «Novità» (Linux and Android). */
   settingsPages?: boolean;
+  /** A skill can open a site inside the app here (`personal.site.pick`): Linux and Android. */
+  site?: boolean;
   /** The app looks for its own updates here (`appUpdateCheck`): Linux and Android. */
   appUpdates?: boolean;
   /** The version in use is a trial one (`0.y.z`): it may be told about pre-releases too. */
@@ -298,6 +302,8 @@ export interface Backend {
   skillClose(ticket: number): Promise<void>;
   skillUrl(skill: Installed, info: AppInfo): string;
   openExternal(url: string): Promise<void>;
+  /** Cookies, storage and cache of the sites opened inside the app, for every skill. */
+  clearSiteData(): Promise<void>;
   onStoreChanged(cb: (change: StoreChange) => void): () => void;
   /** Un comando della sincronizzazione (`sync_*`, vedi lib/sync.ts). */
   syncCall<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;

@@ -54,7 +54,7 @@
     });
   }
 
-  // A refusal of the app: the message, and for `net.*` the code and the wait in ms.
+  // A refusal of the app: the message, and for `net.*` and `site.pick` the code and the wait in ms.
   function refusal(msg) {
     var error = new Error(msg.error || "Richiesta non riuscita");
     if (typeof msg.code === "string") error.code = msg.code;
@@ -138,6 +138,15 @@
 
     get context() { return context; },
 
+    /**
+     * Whether this app, on this device, has a capability: "site" for `personal.site`. After
+     * `ready()`; false for a name the app does not know. An app older than 0.1.7 has no
+     * `supports` at all.
+     */
+    supports: function (name) {
+      return Boolean(context && Array.isArray(context.supports) && context.supports.indexOf(name) >= 0);
+    },
+
     /** Archivio privato della skill. I documenti si sincronizzano tra i dispositivi dell'utente. */
     storage: {
       collection: function (name) {
@@ -198,6 +207,18 @@
       sinceLastFetch: function (url) { return call("net.sinceLastFetch", { url: String(url) }); },
       // An image from a host in `net.allow`, as `{ dataUrl, type, bytes }`; the app checks it.
       image: function (url) { return call("net.image", { url: String(url) }); },
+    },
+
+    site: {
+      /**
+       * Opens a site of `site.hosts` inside the app, in response to a touch in the skill, and
+       * waits: the user browses, the skill sees nothing of it. Resolves with
+       * `{ outcome: "picked", url }`, the first page the user opened among `site.picks`, or
+       * `{ outcome: "closed", reason }`: "button", "back", "left" (the site went elsewhere) or
+       * "failed". Rejects with `error.code`: "permission", "address", "gesture" (no touch),
+       * "busy" (a site is already open) or "unavailable". Check `url` as any outside input.
+       */
+      pick: function (url) { return call("site.pick", { url: String(url) }); },
     },
 
     app: {

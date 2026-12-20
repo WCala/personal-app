@@ -18,12 +18,21 @@ export function describePermissions(m: Manifest): string[] {
   if (m.permissions.includes("notifications")) {
     out.push(READ_NOTIFICATIONS);
   }
+  if (m.site) out.push(describeSite(m.site));
   return out;
 }
 
+/** `https://a.example/x-*` as the user reads it: `a.example/x-…`. */
+const pages = (picks: string[]) => picks.map((p) => p.replace(/^https:\/\//, "").replaceAll("*", "…")).join(", ");
+
+const describeSite = ({ hosts, picks }: NonNullable<Manifest["site"]>) =>
+  `Aprire nell'app ${hosts.length === 1 ? "il sito" : "i siti"} ${hosts.join(", ")}: navighi tu, e la skill riceve solo ` +
+  `l'indirizzo della prima pagina che apri tra queste: ${pages(picks)}`;
+
 /**
  * What an update would let the skill do that the installed version could not, in plain words:
- * new sites, new permissions, a pace (`net.pace`) that is looser. Only these: the other
+ * new sites, new permissions, a pace (`net.pace`) that is looser, more sites or pages opened
+ * inside the app (`site`). Only these: the other
  * changes that make `same_or_fewer_permissions` (`crates/core/src/update.rs`) ask (`kind`,
  * `requires`, `provides`) are not described, and the dialog shows only the full list.
  * Empty when nothing of these widens.
@@ -42,6 +51,14 @@ export function describeChanges(installed: Manifest, next: Manifest): string[] {
   }
   if (next.permissions.includes("notifications") && !installed.permissions.includes("notifications")) {
     out.push(READ_NOTIFICATIONS);
+  }
+  if (next.site && !installed.site) out.push(describeSite(next.site));
+  if (next.site && installed.site) {
+    const { hosts, picks } = installed.site;
+    const newHosts = next.site.hosts.filter((h) => !hosts.includes(h));
+    const newPicks = next.site.picks.filter((p) => !picks.includes(p));
+    if (newHosts.length) out.push(`Aprire nell'app anche ${newHosts.length === 1 ? "il sito" : "i siti"} ${newHosts.join(", ")}`);
+    if (newPicks.length) out.push(`Ricevere anche l'indirizzo di queste pagine, quando le apri: ${pages(newPicks)}`);
   }
   return out;
 }

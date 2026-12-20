@@ -175,6 +175,7 @@ export const backend: Backend = {
     fileCheck: true,
     deviceSettings: true,
     settingsPages: true,
+    site: true,
     appUpdates: true,
     trial: true,
   }),
@@ -418,6 +419,9 @@ export const backend: Backend = {
         const res = await fetch(url, { method: req.method, headers: req.headers, body: req.body });
         return { status: res.status, url: res.url, headers: {}, body: await res.text() };
       }
+      // No view in the browser: as if the user had closed it at once.
+      case "site.pick":
+        return { outcome: "closed", reason: "button" };
       default:
         throw new Error(`Funzione sconosciuta: ${method}`);
     }
@@ -425,6 +429,7 @@ export const backend: Backend = {
 
   skillUrl: (skill, info) => `${info.skillBase}${skill.id}/${skill.manifest.entry}`,
   openExternal: async (url) => void window.open(url, "_blank", "noopener,noreferrer"),
+  clearSiteData: async () => {},
 
   // Nel browser non c'è rete tra dispositivi.
   syncCall: async <T,>(cmd: string) => {

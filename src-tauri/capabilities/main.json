@@ -32,6 +32,7 @@
     "allow-skill-open",
     "allow-open-external",
     "allow-settings-read",
-    "allow-settings-write"
+    "allow-settings-write",
+    "allow-site-data-clear"
   ]
 }

@@ -122,6 +122,8 @@ pub struct AppState {
     /// aprono (`webview.rs`, `protocol.rs`). Altrove non si usa.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub webview: WebviewCheck,
+    /// The view of a site a skill opens, and the folder of the sites' data (`site.rs`).
+    pub site: crate::site::SiteView,
     pub view: Mutex<Option<Arc<CatalogView>>>,
     registries: Mutex<HashMap<String, Arc<Registry>>>,
 }
@@ -165,6 +167,7 @@ impl AppState {
             dialog_lock: Mutex::new(()),
             imports: PendingImport::default(),
             webview: WebviewCheck::default(),
+            site: crate::site::SiteView::new(data_dir),
             view: Mutex::new(None),
             registries: Mutex::new(HashMap::new()),
         })

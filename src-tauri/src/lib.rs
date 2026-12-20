@@ -12,6 +12,9 @@ mod open_skill;
 mod protocol;
 mod session;
 mod settings;
+mod site;
+#[cfg(target_os = "linux")]
+mod site_linux;
 mod state;
 // La sincronizzazione nell'app: fino alla fase 4 solo su Linux e solo nella build di sviluppo.
 #[cfg(all(target_os = "linux", debug_assertions))]
@@ -138,6 +141,7 @@ pub fn run() {
             if payload.event() == PageLoadEvent::Started && is_app_page(payload.url(), dev_url) {
                 if let Some(state) = webview.try_state::<AppState>() {
                     state.page_reloaded();
+                    site::close(webview.app_handle());
                 }
             }
         })
@@ -167,6 +171,7 @@ pub fn run() {
             commands::open_external,
             commands::settings_read,
             commands::settings_write,
+            commands::site_data_clear,
             #[cfg(all(target_os = "linux", debug_assertions))]
             sync::sync_status,
             #[cfg(all(debug_assertions, not(target_os = "linux")))]
