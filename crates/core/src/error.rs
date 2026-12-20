@@ -31,10 +31,10 @@ pub enum Error {
     CatalogChanged(String),
 }
 
-/// The codes of the refusals of `net.*`, as a skill reads them (`error.code`).
+/// The codes of the refusals of `net.*` and `site.*`, as a skill reads them (`error.code`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetCode {
-    /// No `net` permission, or a host the skill did not declare.
+    /// No permission, or a host the skill did not declare.
     Permission,
     /// Not https, a port, credentials, a non-public address, an invalid address.
     Address,
@@ -46,6 +46,10 @@ pub enum NetCode {
     Rate,
     /// `net.image`: the bytes are not of an accepted image format.
     NotImage,
+    /// `site.pick`: a view is already open.
+    Busy,
+    /// `site.pick`: this device cannot open the view.
+    Unavailable,
 }
 
 impl NetCode {
@@ -57,6 +61,8 @@ impl NetCode {
             NetCode::TooLarge => "too_large",
             NetCode::Rate => "rate",
             NetCode::NotImage => "not_image",
+            NetCode::Busy => "busy",
+            NetCode::Unavailable => "unavailable",
         }
     }
 }
@@ -165,7 +171,7 @@ mod tests {
 
     #[test]
     fn code_names() {
-        let all = [NetCode::Permission, NetCode::Address, NetCode::Network, NetCode::TooLarge, NetCode::Rate, NetCode::NotImage];
-        assert_eq!(all.map(NetCode::as_str), ["permission", "address", "network", "too_large", "rate", "not_image"]);
+        let all = [NetCode::Permission, NetCode::Address, NetCode::Network, NetCode::TooLarge, NetCode::Rate, NetCode::NotImage, NetCode::Busy, NetCode::Unavailable];
+        assert_eq!(all.map(NetCode::as_str), ["permission", "address", "network", "too_large", "rate", "not_image", "busy", "unavailable"]);
     }
 }
