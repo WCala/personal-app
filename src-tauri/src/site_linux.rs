@@ -37,7 +37,7 @@ thread_local! {
 /// Whether WebKitGTK can keep a site in its sandbox here. WebKitGTK does not say so: where it
 /// cannot (a container, Flatpak, Snap, the variable that turns the sandbox off) it starts
 /// without one, and without `bwrap` it ends the whole app. So this asks first, once.
-pub fn available() -> bool {
+pub async fn available(_: &AppHandle) -> bool {
     static SANDBOX: OnceLock<bool> = OnceLock::new();
     *SANDBOX.get_or_init(|| {
         let contained = ["/.flatpak-info", "/run/.containerenv", "/.dockerenv"].iter().any(|f| Path::new(f).exists())
@@ -289,7 +289,10 @@ impl View {
             true
         }));
         web.connect_web_process_terminated(clone!(@weak self as v => move |_, _| v.end(End::Failed)));
-        web.connect_estimated_load_progress_notify(clone!(@weak progress => move |web| progress.set_fraction(web.estimated_load_progress())));
+        web.connect_estimated_load_progress_notify(clone!(@weak progress => move |web| {
+            let done = web.estimated_load_progress();
+            progress.set_fraction(if done < 1.0 { done } else { 0.0 });
+        }));
 
         web.connect_permission_request(|_, request| {
             request.deny();
@@ -328,17 +331,24 @@ impl View {
             // What the view cannot show would become a download.
             return if admitted && response.is_mime_type_supported() { false } else { refuse() };
         }
-        let Some(action) = decision.downcast_ref::<NavigationPolicyDecision>().and_then(|d| d.navigation_action()) else { return refuse() };
+        let Some(mut action) = decision.downcast_ref::<NavigationPolicyDecision>().and_then(|d| d.navigation_action()) else { return refuse() };
         let address = action.request().and_then(|r| r.uri()).unwrap_or_default();
         if kind == PolicyDecisionType::NewWindowAction {
             self.new_window(&address, action.is_user_gesture());
             return refuse();
         }
+        // A screen reader clicks a link without touching the view. Where the site sends the page
+        // by itself is never a touch.
+        let clicked = action.is_user_gesture() && action.navigation_type() == NavigationType::LinkClicked && !action.is_redirect();
+        if clicked {
+            self.touched.set(true);
+        }
         match decide(&address, &self.rules) {
             // Frames need these (captchas, cookie notices); other apps' schemes go nowhere.
             Verdict::Ignore => if ["about:", "blob:", "data:"].iter().any(|s| address.starts_with(s)) { false } else { refuse() },
-            // A link the user touched: the pick goes back before any request.
-            Verdict::Pick(_) if action.is_user_gesture() && action.navigation_type() == NavigationType::LinkClicked => {
+            // A link the user touched: the pick goes back before any request, and nothing of an
+            // `http:` address goes out in clear.
+            Verdict::Pick(_) | Verdict::Upgrade(_) if clicked => {
                 self.admit(&address);
                 refuse()
             }
