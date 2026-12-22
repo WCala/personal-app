@@ -64,8 +64,8 @@ pub fn migrate(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Catalog addresses saved with a user or a password, before Personal refused them (known
-/// problem 5), rewritten without: in the list of this device, in the provenance of each skill
+/// Catalog addresses saved with a user or a password, before Personal refused them,
+/// rewritten without: in the list of this device, in the provenance of each skill
 /// (`app/origins`, which travels) and in its record (`local/installed`, whose label updates and
 /// «Reinstalla» compare with the catalog's). Without the last two, a skill would look bound to
 /// another repository. At every start; it writes only what still has them. Linux and Android.

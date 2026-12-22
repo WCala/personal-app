@@ -30,7 +30,7 @@ const SOURCE: SourceRef = { label: "anteprima", home: null };
 // Made-up keys for the preview: not the app's key and not a test key.
 const MOCK_KEY = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
 const MOCK_NEW_KEY = "RWSb2iJ0wXq8VnLd5c1T7pEaRgYhK3uZmN9oFsB4tC6vD2xQyW8eHj0k";
-// The signature cases for the preview (`SPEC-firma-cataloghi.md`, «Proposta grafica»):
+// The signature cases for the preview, to see every notice about a catalog's signature:
 // `?firma=non-firmato,chiave` … One or more values, separated by commas; an unknown one is
 // ignored; with no parameter everything is signed.
 //   non-firmato            the example catalog is unsigned

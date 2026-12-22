@@ -978,7 +978,7 @@ pub(crate) fn passo(conn: &Connection, env: &Ambiente, ns: &str, e: &Evento<'_>)
                         match a {
                             Azione::Registro(k) => identity::log(conn, env.ora, k, dispositivo.as_deref(), Some(id))?,
                             Azione::ButtaAppoggio => stato::butta_appoggio(conn, ns)?,
-                            // La cella 20 non ha altre azioni (lo controlla `c20_ricezione_terzo`).
+                            // Un backup non riuscito non ha altre azioni (lo controlla `c20_ricezione_terzo`).
                             _ => {}
                         }
                     }
@@ -1084,7 +1084,7 @@ pub(crate) fn per_tutte(env: &Ambiente, e: &Evento<'_>) -> Result<bool> {
     let mut cambiato = false;
     let installate = installed_skills(&tx)?;
     for r in stato::righe(&tx)? {
-        // La riga di una skill disinstallata resta ferma (cella 16).
+        // La riga di una skill disinstallata resta ferma (evento 16).
         if !skill_id_of(&r.ns).is_some_and(|id| installate.contains(id)) {
             continue;
         }

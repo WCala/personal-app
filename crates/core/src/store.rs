@@ -556,7 +556,7 @@ impl Store {
     /// `app/installed`, ora stanno in `local/installed`. Sposta quelle rimaste di là e
     /// restituisce quante erano. Niente lapidi: quei documenti non sono mai usciti da questo
     /// dispositivo. **Una volta sola** (segno in `meta`): un `app/installed` arrivato dopo da
-    /// un altro dispositivo non deve mai diventare una skill installata qui (S15).
+    /// un altro dispositivo non deve mai diventare una skill installata qui.
     pub fn migrate_installed(&self) -> Result<usize> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;

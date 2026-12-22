@@ -3,12 +3,12 @@
 //! request leaves. Allowed: the app's own page (its entry path only, on the dev server in
 //! development or on `tauri://` otherwise), `about:blank`, and the folder of the open skill.
 //! Everything else is refused: a skill cannot bring a website, a `data:` or `blob:` page
-//! into its frame, where that code would talk to the bridge as the skill (known issue 14),
+//! into its frame, where that code would talk to the bridge as the skill,
 //! nor send data to a site through the address of a navigation, which `net.allow` would
 //! not see.
 //!
 //! On Android the app page's own CSP (`frame-src` in `tauri.conf.json`) already stops a
-//! frame from navigating outside `http://skill.localhost` (see the threat model).
+//! frame from navigating outside `http://skill.localhost`.
 use crate::open_skill::OpenSkill;
 use crate::state::AppState;
 use tauri::plugin::{Builder, TauriPlugin};

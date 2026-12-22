@@ -1,6 +1,6 @@
 //! Il codice di abbinamento: `personal://pair?v=1&a=<IPv4>,…&p=<porta>&k=<chiave>&s=<segreto>&e=<scadenza>`.
 //!
-//! Lo mostra chi aspetta (nella fase 3 come QR), lo legge l'altro. Contiene il segreto:
+//! Lo mostra chi aspetta (nell'app come QR), lo legge l'altro. Contiene il segreto:
 //! non va mai in un evento né in un registro. La scadenza `e` la fa valere solo chi l'ha
 //! creato, con il suo orologio; chi lo legge non la usa per nient'altro.
 

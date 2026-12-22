@@ -27,7 +27,7 @@ sys-locale = "0.3.2"
 # lockfile: constant-time comparison of the session key (`session.rs`).
 subtle = { version = "2.6", default-features = false }
 
-# Il QR dell'abbinamento (fase 3, solo Linux): solo la matrice dei moduli, che l'interfaccia
+# Il QR dell'abbinamento (solo Linux): solo la matrice dei moduli, che l'interfaccia
 # disegna su un canvas. Senza feature predefinite: niente immagini né SVG.
 [target.'cfg(target_os = "linux")'.dependencies]
 qrcode = { version = "0.14", default-features = false }

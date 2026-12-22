@@ -2,8 +2,9 @@
 //!
 //! La coppia di chiavi X25519 nasce alla prima richiesta, in `sync_identity`, insieme a
 //! un'«epoca» casuale. La chiave privata resta in chiaro in `data.sqlite` (accettato per la
-//! V1, vedi il modello di minaccia) e non esce mai da questo file: nessun metodo pubblico
-//! la restituisce, e la struttura che la tiene non si stampa.
+//! prima versione: il portachiavi del sistema vorrebbe altre dipendenze, una per piattaforma) e
+//! non esce mai da questo file: nessun metodo pubblico la restituisce, e la struttura che la
+//! tiene non si stampa.
 
 use crate::error::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -26,7 +27,7 @@ CREATE TABLE IF NOT EXISTS sync_log (
   device TEXT, skill TEXT, count INTEGER NOT NULL DEFAULT 1, via TEXT);
 ";
 
-/// Le colonne aggiunte nella fase 3, per gli archivi creati prima.
+/// Le colonne aggiunte dopo la prima forma della tabella, per gli archivi creati prima.
 const PEER_COLUMNS_ADDED: &[(&str, &str)] = &[
     ("revoked", "INTEGER NOT NULL DEFAULT 0"),
     ("search_key", "BLOB"),
@@ -35,7 +36,7 @@ const PEER_COLUMNS_ADDED: &[(&str, &str)] = &[
     ("suspended_via", "TEXT"),
     ("stati", "TEXT NOT NULL DEFAULT '[]'"),
     // Il numero d'ordine da cui riprendere le pagine normali di questo abbinato dopo una
-    // ricezione completa finita (aggiunta 2): salvato con la fine, applicato dalla sessione.
+    // ricezione completa finita: salvato con la fine, applicato dalla sessione.
     ("riprendi", "INTEGER"),
 ];
 

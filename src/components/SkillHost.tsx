@@ -183,7 +183,7 @@ export default function SkillHost({ skill, info, backend, accent, onBack, onDown
   // unmount, effects are cleaned up in the order they are declared).
   useEffect(() => {
     // Only where skill:// serves just the open skill (Linux, Android; `app_info`). Elsewhere
-    // (Windows, untested) the frame appears at once, as before (known issue 14).
+    // (Windows, untested) the frame appears at once, as before.
     if (!info.openSkillOnly) return;
     let alive = true;
     let ticket: number | null = null;

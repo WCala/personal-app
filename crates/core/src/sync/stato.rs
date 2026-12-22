@@ -1,5 +1,4 @@
-//! Lo stato dei dati di una skill su questo dispositivo (ADR 0005; specifica, «Fase 3 —
-//! Stato del namespace, seconda proposta»).
+//! Lo stato dei dati di una skill su questo dispositivo (ADR 0005).
 //!
 //! Cinque fasi (completo, unione, ricezione, spento, sospesa) in una riga di `sync_ns`, e
 //! una sola funzione che decide che cosa succede a ogni evento: `next(riga, evento, fatti)`,
@@ -367,7 +366,7 @@ fn ricezione(r: &Riga, dati: Option<String>, verso: &str, f: &Fatti) -> Riga {
 fn unione(r: &Riga, g: &str, f: &Fatti) -> Riga {
     // Tutti gli abbinati attivi, anche quelli che all'ultimo hello avevano un'altra versione o
     // un altro repository: la skill può essere cambiata anche da loro (una reinstallazione sui
-    // due lati). Chi al suo hello non ha la stessa skill esce da `da` (cella U×13).
+    // due lati). Chi al suo hello non ha la stessa skill esce da `da` (evento 13).
     let da: BTreeMap<String, Attesa> = f.abbinati.iter().filter(|a| a.attivo()).map(|a| (a.chiave.clone(), Attesa::default())).collect();
     let fase = if da.is_empty() { Fase::Completo } else { Fase::Unione };
     Riga { dati: Some(g.to_string()), fase, sospesa: false, verso: None, da, dal_seq: None, appoggio_dal: None, nota: None, errore: None, ..r.clone() }
@@ -398,8 +397,9 @@ fn in_vigore(r: &Riga, f: &Fatti, buttare: bool) -> Esito {
     let mut azioni = if buttare { vec![Azione::ButtaAppoggio] } else { vec![] };
     let superati = superati(r.dati.as_deref(), n);
     let mut riga = if !n.attiva {
-        // Spenta: ognuno tiene la sua copia, e nessuno manda (S×21). Dati superati restano
-        // segnati (`dati` = NULL): alla riaccensione con «Unisci» si riceve da capo (S×17).
+        // Spenta: ognuno tiene la sua copia, e nessuno manda (evento 21). Dati superati
+        // restano segnati (`dati` = NULL), come dopo una reinstallazione da spenta (evento 17):
+        // alla riaccensione con «Unisci» si riceve da capo.
         Riga { dati: if superati { None } else { Some(target.to_string()) }, ..r.con(Fase::Spento) }
     } else if superati {
         if r.fase != Fase::Ricezione {
@@ -443,7 +443,7 @@ fn scelta(r: &Riga, s: Scelta, f: &Fatti) -> Esito {
         Scelta::Spegni => {
             azioni.push(Azione::Interruttore(Tipo::Spegni));
             // Se i dati erano superati (ricezione, reinstallazione) lo restano anche da spenta
-            // (`dati` = NULL, come R×6): alla riaccensione con «Unisci» si riceve da capo.
+            // (`dati` = NULL, come in `in_vigore`): alla riaccensione con «Unisci» si riceve da capo.
             let dati = match r.fase {
                 Fase::Ricezione => None,
                 Fase::Spento if r.dati.is_none() => None,
@@ -544,7 +544,7 @@ pub(crate) fn next(r: &Riga, e: &Evento<'_>, f: &Fatti<'_>) -> Esito {
             let mut riga = Riga { dati: r.verso.clone(), nota: None, ..r.con(Completo) };
             // Verso un «Unisci» (o un annullamento): i dati di chi l'ha mandata sono la sua parte,
             // non l'unione di tutti. Si uniscono poi quelli degli altri abbinati, che altrimenti
-            // non arriverebbero più (punto 93 della specifica).
+            // non arriverebbero più.
             if f.vigore.is_some_and(|s| s.generazione == *generazione && matches!(s.tipo(), Tipo::Unisci | Tipo::Annulla)) {
                 riga = fuori_da(&unione(&riga, generazione, f), da);
             }
@@ -572,7 +572,7 @@ pub(crate) fn next(r: &Riga, e: &Evento<'_>, f: &Fatti<'_>) -> Esito {
         (Completo | Spento | Sospesa, Evento::Hello { .. }) => Esito::uguale(r),
 
         // 24: l'appoggio avrebbe dei buchi. Si butta, i punti ripartono da capo, e la fine non
-        // sostituisce finché una ricezione ricominciata da capo non entra per intero (R×10, R×11).
+        // sostituisce finché una ricezione ricominciata da capo non entra per intero (eventi 10 e 11).
         (Ricezione, Evento::SpazioFinito) => {
             let riga = Riga { errore: Some("spazio".into()), da: r.da.keys().map(|k| (k.clone(), Attesa::default())).collect(), appoggio_dal: Some(f.ora), ..r.clone() };
             Esito { verdetto: Some(Verdetto::Rifiuta), ..Esito::con(riga, vec![Azione::ButtaAppoggio]) }
@@ -590,7 +590,7 @@ pub(crate) fn next(r: &Riga, e: &Evento<'_>, f: &Fatti<'_>) -> Esito {
             }
             _ => Esito::uguale(r),
         },
-        // In ricezione chi ha N entra in `da` con l'hello (R×13); spenta o sospesa nulla passa.
+        // In ricezione chi ha N entra in `da` con l'hello (evento 13); spenta o sospesa nulla passa.
         (Ricezione | Spento | Sospesa, Evento::DiventaUguale { .. }) => Esito::uguale(r),
 
         // 14.
@@ -887,7 +887,7 @@ pub(crate) fn sostituisci(conn: &Connection, store: &crate::store::Store, r: &Ri
 }
 
 /// Converte una volta le tabelle di prima (`sync_generation`, `sync_full`, `sync_conflict`
-/// locale), se ci sono: nessuno ha la fase 3 installata, ma gli archivi delle prove sì.
+/// locale), se ci sono: nessuna versione pubblicata le ha avute, ma gli archivi delle prove sì.
 pub(crate) fn migra(conn: &Connection) -> Result<()> {
     conn.execute_batch(TABLES)?;
     let old: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_generation')", [], |r| r.get(0))?;
@@ -931,8 +931,9 @@ pub(crate) fn catena_nuova(vigore: Option<&Switch>, conflitto: &[String], sospes
 
 #[cfg(test)]
 mod tests {
-    //! Un test per ogni coppia fase × evento della tabella (specifica, «La tabella stato ×
-    //! evento»). Generazioni: M = 1 (i dati di qui), N = 2 («Qui» del telefono dopo M),
+    //! Un test per ogni coppia fase × evento: il numero nel nome è quello di `Evento`
+    //! (`c17_spento`: l'evento 17 da spento).
+    //! Generazioni: M = 1 (i dati di qui), N = 2 («Qui» del telefono dopo M),
     //! U = 3 («Unisci» dopo M), O = 4 («Spegni» dopo M); nuova = 9. P è l'abbinato.
     use super::*;
 
@@ -1487,7 +1488,7 @@ mod tests {
     });
     // Never chosen, with a paired device that had another version.
     cella!(c17_unchosen_peer_other_version, Fase::Completo, |c| { c.vig = None; c.ab[0].stessa_skill = false; }, Evento::Installa, |e| {
-        // Anche lui può aver reinstallato: si aspetta il suo hello (U×13 lo toglie se non torna).
+        // Anche lui può aver reinstallato: si aspetta il suo hello (l'evento 13 lo toglie se non torna).
         let r = e.riga.unwrap();
         assert_eq!(r.fase, Fase::Unione);
         assert!(r.da.contains_key(P));

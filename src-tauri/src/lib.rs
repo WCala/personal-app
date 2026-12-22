@@ -20,7 +20,8 @@ mod site_android;
 #[cfg(target_os = "linux")]
 mod site_linux;
 mod state;
-// La sincronizzazione nell'app: fino alla fase 4 solo su Linux e solo nella build di sviluppo.
+// La sincronizzazione nell'app: solo su Linux e solo nella build di sviluppo, finché non è
+// provata su un telefono vero.
 #[cfg(all(target_os = "linux", debug_assertions))]
 mod sync;
 #[cfg(all(debug_assertions, not(target_os = "linux")))]
@@ -248,7 +249,7 @@ mod tests {
 
     // In the development build only the dev server from the configuration, tauri://localhost
     // and http://tauri.localhost are the app page: a load of anything else does not reset the
-    // session key (known issue 14, threat model defence 3). Linux and Android only.
+    // session key. Linux and Android only.
     #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "android")))]
     #[test]
     fn app_page_dev_build() {

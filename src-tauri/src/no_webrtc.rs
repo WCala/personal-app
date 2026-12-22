@@ -1,4 +1,4 @@
-//! Android only: no WebRTC in any page or frame (known issue 15). With WebRTC a skill, even
+//! Android only: no WebRTC in any page or frame. With WebRTC a skill, even
 //! without the `net` permission, exchanges packets with a host and a port of its choice
 //! (STUN, TURN), and the CSP does not cover it (the WebView ignores `webrtc 'block'`). The app
 //! itself does not use WebRTC: sync is in Rust, the camera will be `getUserMedia`.
@@ -8,7 +8,7 @@
 //! non-writable, non-configurable `undefined`, so a page cannot delete it nor put it back;
 //! one that stays is reported in the console. Workers have no WebRTC. It does not reach the
 //! initial `about:blank` of a frame a skill creates, which the skill cannot reach either
-//! (ADR 0008). Tested by `app/e2e/android/prova_webrtc.py` (personal-dev).
+//! (ADR 0008).
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::Runtime;
 
