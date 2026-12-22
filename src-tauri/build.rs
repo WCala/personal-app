@@ -30,9 +30,9 @@ const COMMANDS: &[&str] = &[
     "last_press",
 ];
 
-/// I comandi della sincronizzazione: solo nella build di sviluppo, fino alla fase 4
-/// (`sync_pair_join` lo resta per sempre). Nella build di rilascio non hanno permessi, e il
-/// file `capabilities/dev.json` non entra.
+/// I comandi della sincronizzazione: solo nella build di sviluppo, finché non è provata
+/// su un telefono vero (`sync_pair_join` lo resta per sempre). Nella build di rilascio non
+/// hanno permessi, e il file `capabilities/dev.json` non entra.
 const SYNC_COMMANDS: &[&str] = &[
     "sync_status",
     "sync_pair_start",

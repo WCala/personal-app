@@ -2,7 +2,7 @@
 //!
 //! Ogni scrittura di una skill manda un avviso all'interfaccia, e da lì al riquadro della
 //! skill. Una skill che scrive in un ciclo ne manderebbe migliaia, e su Android il webview
-//! non regge tanti messaggi in coda (come faceva un'importazione, S17). Qui il primo
+//! non regge tanti messaggi in coda (come faceva un'importazione). Qui il primo
 //! cambiamento in una raccolta apre una finestra di `WINDOW`; alla fine parte un solo
 //! avviso: con l'id se è cambiato un documento solo, senza se più d'uno. E per raccolta
 //! non più di uno ogni `MIN_GAP`, cioè al massimo 20 al secondo. L'ultimo cambiamento

@@ -1,5 +1,5 @@
-// Il contratto della sincronizzazione con il backend (SPEC-sincronizzazione.md, «Fase 3 —
-// Contratto»). Fino alla fase 4 i comandi esistono solo nella build di sviluppo su Linux.
+// Il contratto della sincronizzazione con il backend. Finché non è provata su un telefono
+// vero, i comandi esistono solo nella build di sviluppo su Linux.
 
 /** I codici d'errore: un elenco chiuso, lo stesso di `sync::code` in Rust. */
 export const SYNC_CODES = [

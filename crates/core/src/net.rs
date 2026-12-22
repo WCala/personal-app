@@ -448,7 +448,7 @@ mod tests {
         NetRequest { url: url.into(), method: None, headers: Default::default(), body: None }
     }
 
-    // B6: a declared host that resolves to the machine, the home network, the cloud metadata
+    // A declared host that resolves to the machine, the home network, the cloud metadata
     // address or a local IPv6 range is refused before connecting, with code "address".
     #[tokio::test]
     async fn fetch_refuses_non_public() {
@@ -476,7 +476,7 @@ mod tests {
         }
     }
 
-    // B1: with the turns of the paced domain booked beyond the longest wait, the request is
+    // With the turns of the paced domain booked beyond the longest wait, the request is
     // refused before leaving, with code "rate" and the time until a free turn.
     #[tokio::test]
     async fn fetch_refuses_far_turn() {
@@ -519,7 +519,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(4_900), "{:?}", started.elapsed());
     }
 
-    // B2: the type comes from the first bytes, never from the name or the Content-Type.
+    // The type comes from the first bytes, never from the name or the Content-Type.
     #[test]
     fn image_types() {
         let mut webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ".to_vec();
@@ -542,7 +542,7 @@ mod tests {
         }
     }
 
-    // B2: a body that is not an image is "not_image"; over 2 MB is "too_large"; an image
+    // A body that is not an image is "not_image"; over 2 MB is "too_large"; an image
     // becomes a data: address with the type of its bytes.
     #[test]
     fn image_from_bytes() {
@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(MAX_IMAGE, 2 * 1024 * 1024);
     }
 
-    // B2: the same checks as net.fetch before anything leaves: https, declared host, public
+    // The same checks as net.fetch before anything leaves: https, declared host, public
     // address, the pace.
     #[tokio::test]
     async fn image_refusals() {
@@ -641,7 +641,7 @@ mod tests {
         assert_eq!(err.code(), Some(NetCode::Network), "{err}");
     }
 
-    // B6: each redirect is checked like the first address; the IP of its host is checked by
+    // Each redirect is checked like the first address; the IP of its host is checked by
     // the same resolver when the next request connects (`fetch_refuses_non_public`).
     #[test]
     fn redirect_target() {

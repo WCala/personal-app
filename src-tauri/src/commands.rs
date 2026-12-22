@@ -90,8 +90,8 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>, token: String)
         "appUpdates": APP_UPDATES,
         "trial": app_update::is_trial(env!("CARGO_PKG_VERSION")),
         "registryLocked": AppState::env_registries().is_some(),
-        // Fino alla fase 4: pagine della sincronizzazione solo nella build di sviluppo, e
-        // funzionanti solo su Linux (altrove dicono «Non ancora disponibile»).
+        // Finché la sincronizzazione non è provata su un telefono vero: pagine solo nella build
+        // di sviluppo, e funzionanti solo su Linux (altrove dicono «Non ancora disponibile»).
         "syncPages": cfg!(debug_assertions),
         "sync": cfg!(all(target_os = "linux", debug_assertions)),
     }))
@@ -252,7 +252,8 @@ fn fingerprint(view: &CatalogView, skill: &personal_core::catalog::CatalogEntry)
     personal_core::signing::entry_fingerprint(&registry.identity(), view.signing[skill.source].key(), &skill.entry.text_sha256)
 }
 
-/// Known problem 1: install only the entry the card showed. `given` is the card's fingerprint;
+/// Installs only the entry the card showed: if the catalog changed in the meantime, the user
+/// agreed to something else. `given` is the card's fingerprint;
 /// required except for «Reinstalla», which checks the files against the installed list.
 fn check_fingerprint(view: &CatalogView, skill: &personal_core::catalog::CatalogEntry, given: Option<&str>, reinstall: bool) -> Result<()> {
     if !personal_core::signing::SIGNED_CATALOGS {
@@ -665,7 +666,7 @@ const OPEN_SKILL_ONLY: bool = cfg!(any(target_os = "linux", target_os = "android
 
 /// What to do with the catalog's version of an installed skill (`update.rs`): by itself only
 /// from the same repository it was installed from, with nothing more it may do, and, where
-/// signed catalogs are checked, only from a catalog with a valid signature (defense 12).
+/// signed catalogs are checked, only from a catalog with a valid signature.
 fn update_plan(state: &AppState, skill: &personal_core::catalog::CatalogEntry, registry: &Registry, signing: &Signing) -> UpdatePlan {
     let id = &skill.entry.manifest.id;
     let Ok(Some(doc)) = state.store.get(NS_LOCAL, "installed", id) else { return UpdatePlan::None };
@@ -1336,7 +1337,7 @@ fn approved_manifest(state: &AppState, skill_id: &str) -> Result<Manifest> {
 
 /// Tells the backend which skill the app is about to show in its frame (`id`, answered
 /// with a ticket), or that the frame of an earlier opening is gone (`ticket`). The
-/// `skill://` protocol serves only the open skill's files (`protocol.rs`, known issue 14).
+/// `skill://` protocol serves only the open skill's files (`protocol.rs`).
 /// It stays synchronous: it then runs on the main thread, one call after the other, and the
 /// order of the openings is what makes the tickets work.
 #[tauri::command]
@@ -2437,7 +2438,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // Known problem 1: only the entry the card showed is installed.
+    // Only the entry the card showed is installed.
     #[test]
     fn install_needs_same_fingerprint() {
         let view = view_with("/catalogo", "1.0.0", 'e', Signing::Signed { key: "K".into() });

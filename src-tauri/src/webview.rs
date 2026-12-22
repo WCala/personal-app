@@ -4,8 +4,9 @@
 //! quelli di un riquadro isolato), e gli script dell'app entrano nelle pagine senza
 //! riscriverle. Sotto, ogni chiamata di un riquadro risulta della pagina dell'app, e la CSP
 //! delle skill viene riscritta: una strada mai provata. Lì non si apre nessuna skill; il
-//! resto dell'app funziona. Le fonti: `personal-dev/app/SPEC-sincronizzazione.md`, «Dopo la
-//! fase 1: versione minima del webview».
+//! resto dell'app funziona. La versione viene dai sorgenti di Chromium e di androidx.webkit
+//! 1.14.0: l'origine dei messaggi (`WEB_MESSAGE_LISTENER`) c'è dalla 83, gli script inseriti
+//! senza riscrivere le pagine (`DOCUMENT_START_SCRIPT:1`) dalla 101.
 //!
 //! La versione la legge Tauri (`tauri::webview_version`): da Android 8 è quella del webview
 //! in uso; su Android 7.0 e 7.1 è quella di Chrome, che di solito coincide ma non sempre.

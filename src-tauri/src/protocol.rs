@@ -75,14 +75,13 @@ fn own_sources(id: &str) -> String {
     folder_sources(ANDROID_BASE, id)
 }
 
-/// Elsewhere (Windows) the policy stays as it was: it cannot be tested there yet
-/// (known issue 14).
+/// Elsewhere (Windows) the policy stays as it was: it cannot be tested there yet.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn own_sources(_id: &str) -> String {
     WINDOWS_SOURCES.into()
 }
 
-/// The sources Windows keeps until it can be tested (known issue 14).
+/// The sources Windows keeps until it can be tested.
 #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(dead_code))]
 const WINDOWS_SOURCES: &str = "'self' skill: http://skill.localhost";
 
@@ -154,7 +153,7 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: http::Request<V
     }
     let Some((id, file)) = path.split_once('/') else { return not_found() };
     // Only the files of the skill the app is showing: a skill that brings another skill's
-    // page, or files, into its frame gets "Non trovato" (known issue 14).
+    // page, or files, into its frame gets "Non trovato".
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if !state.open_skill.is_open(id) {
         return not_found();
@@ -211,7 +210,7 @@ mod tests {
     }
 
     // Every directive that loads something reaches only the skill's own folder and the SDK,
-    // at this platform's address: no 'self', no bare scheme, no other skill (known issue 14).
+    // at this platform's address: no 'self', no bare scheme, no other skill.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn csp_own_folder_only() {
@@ -250,7 +249,7 @@ mod tests {
     }
 
     // The app page's own CSP keeps the skill frame on skill addresses: on Android it is the
-    // only defence against a frame navigated to a website (threat model, defence 2c). The
+    // only defence against a frame navigated to a website. The
     // dev policy (used by `tauri android dev`) neither: the app page is then tauri.localhost.
     #[test]
     fn app_frame_src_only_skills() {
@@ -269,7 +268,7 @@ mod tests {
 
     // No skill may frame anything, whatever the platform's sources: nested frames created by a
     // skill stay out of its reach, and so does the WebRTC they would still have on Android
-    // (known issue 15; the init script of `no_webrtc.rs` does not reach their initial
+    // (the init script of `no_webrtc.rs` does not reach their initial
     // about:blank). `csp_for` builds every platform's policy with `policy()`.
     #[test]
     fn csp_no_frames_everywhere() {

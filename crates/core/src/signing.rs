@@ -1,5 +1,4 @@
-//! Signed catalogs: `index.signed.json`, checked before the index is read (defense 20,
-//! ADR 0017, `SPEC-firma-cataloghi.md` in personal-dev).
+//! Signed catalogs: `index.signed.json`, checked before the index is read (ADR 0017).
 //!
 //! The file carries the exact text of `index.json`, the minisign public key that signed it, the
 //! signature, and optionally a key change signed by the previous key. Trust is per catalog: the
@@ -746,7 +745,7 @@ mod tests {
     }
 
     // Right after a key change, a stale copy of the index before it (cache of GitHub) is an
-    // older index, not another key: the registry keeps the one in memory (decision 16).
+    // older index, not another key: the registry keeps the one in memory.
     #[test]
     fn stale_copy_after_rotation() {
         let s = store();

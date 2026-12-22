@@ -2,7 +2,7 @@
 // ticket and waits at most BACK_WAIT_MS; only the answer carrying the ticket of the latest
 // request counts, once, and only `true` means «I went back myself». Without an answer the
 // result is `false` and the app goes to its Home, as before. No DOM here, so the logic is
-// tested with Node (personal-dev/app/test-interfaccia/back-ask.test.mjs).
+// tested with Node.
 
 export const BACK_WAIT_MS = 500;
 

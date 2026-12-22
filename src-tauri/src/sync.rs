@@ -1,5 +1,6 @@
-//! La sincronizzazione nell'app (fase 3): solo su Linux e solo nella build di sviluppo
-//! (`cfg(all(target_os = "linux", debug_assertions))`, in `lib.rs`), fino alla fase 4.
+//! La sincronizzazione nell'app: solo su Linux e solo nella build di sviluppo
+//! (`cfg(all(target_os = "linux", debug_assertions))`, in `lib.rs`), finché non è provata su
+//! un telefono vero.
 //!
 //! Il nucleo (`personal_core::sync`) fa protocollo, cifratura e regole; qui stanno la rete
 //! (quando ascoltare, chi cercare), il calendario delle sessioni, lo stato per l'interfaccia
@@ -193,7 +194,7 @@ pub fn data_deleted(id: &str) -> Result<usize> {
     match HUB.get() {
         Some(h) => {
             // Se questo dispositivo era la sorgente della scelta in vigore e nessun altro ha i
-            // suoi dati, la scelta si annulla (ADR 0005, cella C×15): gli altri tengono i loro.
+            // suoi dati, la scelta si annulla (ADR 0005): gli altri tengono i loro.
             h.eng.skill_data_deleted(id).map_err(err)?;
             let _ = h.poke.send(Poke::Now);
             h.eng.delete_auto_backups(id).map_err(err)
@@ -1013,7 +1014,7 @@ fn local_or_ip(repo: &str) -> bool {
 #[serde(tag = "tipo", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SorgenteArg {
     Qui,
-    /// Tolto dalla V1 (ADR 0005): si sceglie «Qui» sull'altro dispositivo. Resta nella
+    /// Non c'è più (ADR 0005): si sceglie «Qui» sull'altro dispositivo. Resta nella
     /// forma per rispondere con un errore chiaro invece di un JSON non valido.
     Peer {
         #[allow(dead_code)]

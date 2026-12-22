@@ -1,7 +1,7 @@
-//! Sincronizzazione tra dispositivi abbinati: il nucleo, senza rete vera (fase 2).
+//! Sincronizzazione tra dispositivi abbinati: il nucleo, separato dalla rete vera.
 //!
 //! Chi usa questo modulo gli passa una connessione già aperta (`AsyncRead + AsyncWrite`):
-//! la rete, l'ascolto e l'interfaccia arrivano nella fase 3. Tutto ciò che arriva da un
+//! la rete e l'ascolto stanno in `net.rs`, l'interfaccia nell'app. Tutto ciò che arriva da un
 //! altro dispositivo è input esterno, anche dopo che è nell'archivio.
 //!
 //! - Abbinamento: chi aspetta crea un codice (`pair_offer`) valido 2 minuti secondo il suo
@@ -43,7 +43,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{timeout, Instant};
 
-/// I limiti della sincronizzazione. I valori e il perché sono nella specifica, «Limiti».
+/// I limiti della sincronizzazione. `handshake`, `idle` e `session`: chi non parla o non
+/// finisce non tiene occupato chi ascolta. `pair_valid`: un codice fotografato invecchia
+/// presto. `page_*` e `message_bytes`: transazioni brevi, e poca memoria per chi riceve.
+/// `skew_ms`: una voce scritta con un orologio avanti vincerebbe per sempre, quindi resta da
+/// parte. `held_*`, `max_peers` e `keep_backups`: ciò che si conserva non cresce senza fine.
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub handshake: Duration,
@@ -790,7 +794,7 @@ impl SyncEngine {
     /// Se questo dispositivo è la sorgente della scelta in vigore di `id` e nessun altro
     /// abbinato ha quei dati: la conferma di «Elimina anche i dati» lo dice.
     pub fn is_only_source(&self, id: &str) -> Result<bool, SyncError> {
-        // Lo decide la stessa cella che lo farà (C×15): una prova dentro una transazione che
+        // Lo decide la stessa regola che lo farà (evento 15): una prova dentro una transazione che
         // si annulla, così l'avviso e ciò che succede non possono divergere.
         let env = self.ambiente();
         let mut conn = self.store.conn();
@@ -949,7 +953,7 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Le skill installate qui (per chi prova, e per l'interfaccia della fase 3).
+    /// Le skill installate qui (per chi prova, e per l'interfaccia).
     pub fn installed(&self) -> Result<Vec<String>, SyncError> {
         let mut v: Vec<String> = data::installed_skills(&self.store.conn())?.into_iter().collect();
         v.sort();

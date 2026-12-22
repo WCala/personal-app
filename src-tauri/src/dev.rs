@@ -32,8 +32,7 @@ pub fn options() -> &'static DevOptions {
 /// `PERSONAL_E2E_AGGIORNAMENTI`, or on Android (where an APK cannot be given a variable) in
 /// the file `e2e-aggiornamenti` of the data folder. Only an address on this machine counts
 /// (in the emulator the tests bring it to the PC with `adb reverse`); without one, a
-/// development build asks nobody. The program that is distributed has neither name
-/// (`app:rilascio` checks).
+/// development build asks nobody. The program that is distributed has neither name.
 pub fn updates_url(data_dir: &Path) -> Option<String> {
     let given = if cfg!(target_os = "android") {
         std::fs::read_to_string(data_dir.join("e2e-aggiornamenti")).ok()

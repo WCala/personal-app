@@ -1,4 +1,4 @@
-//! La rete della sincronizzazione, solo su Linux (fase 3): l'interfaccia della rotta
+//! La rete della sincronizzazione, solo su Linux: l'interfaccia della rotta
 //! predefinita, l'ascolto TCP con il tetto delle connessioni, la ricerca UDP.
 //!
 //! Si ascolta solo sull'indirizzo dell'interfaccia della rotta predefinita, mai su 0.0.0.0,

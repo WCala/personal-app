@@ -402,7 +402,7 @@ enum Got {
 }
 
 /// What `index` returned last time: for `changed`, and to keep the accepted index when a stale
-/// copy of an older one arrives (decision 16).
+/// copy of an older one arrives.
 #[derive(Clone)]
 struct Last {
     index_sha256: String,

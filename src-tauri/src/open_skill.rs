@@ -1,5 +1,5 @@
 //! The skill the app's page is showing in its frame: the `skill://` protocol serves only its
-//! files (`protocol.rs`, known issue 14). A skill that brings another skill's page into its
+//! files (`protocol.rs`). A skill that brings another skill's page into its
 //! own frame gets "Non trovato", so no other skill's code ever runs with its bridge.
 //!
 //! One skill at a time, as the app shows one frame at a time. Every opening has its own

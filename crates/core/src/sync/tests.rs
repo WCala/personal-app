@@ -242,7 +242,7 @@ async fn rolled_back_store_recovers_own() {
     assert_eq!(note(&pc), note(&tel));
 }
 
-// ---- Fase 3 -------------------------------------------------------------------
+// ---- Revoche, scelte, backup ---------------------------------------------------
 
 fn store_with_peer(me: &str, peers: &[&str]) -> Store {
     let store = Store::open_in_memory(me).unwrap();
@@ -368,7 +368,7 @@ fn il_destino_di_un_interruttore_arrivato() {
     // Due generazioni sulla stessa base, con sorgenti diverse: conflitto.
     assert_eq!(switch_fate(Some(&qui), &sw(true, Some("tel"), '3', Some('0'))), Conflict);
     // Spegnere e riaccendere sui due lati, offline: le basi restano quella di partenza, e il
-    // conflitto si vede (il punto 41).
+    // conflitto si vede.
     let a = sw(true, Some("pc"), '4', Some('0'));
     let b = sw(true, Some("tel"), '5', Some('0'));
     assert_eq!(switch_fate(Some(&a), &b), Conflict);
@@ -979,7 +979,7 @@ async fn update_all_then_idle_staging() {
 // A reception towards another generation keeps the writes made since it started.
 #[tokio::test]
 async fn receive_other_generation_keeps_writes() {
-    // G3: in R(M→N) si crea «x»; poi arriva N' (un altro «Qui» sulla stessa linea): «x» non
+    // In R(M→N) si crea «x»; poi arriva N' (un altro «Qui» sulla stessa linea): «x» non
     // c'era in M né in N', ed è stata scritta qui durante la ricezione: resta.
     let (pc, tel) = due_con_note().await;
     pc.store.put("skill:note", "note", "p", &json!({ "v": 1 })).unwrap();
@@ -1103,7 +1103,7 @@ fn backup_failure_stops_third_try() {
 // A rejected middle page stops the following pages and the end.
 #[test]
 fn rejected_middle_page_stops() {
-    // G1 dentro una sessione: la seconda pagina non parte dal punto salvato (come la tiene
+    // Dentro una sessione: la seconda pagina non parte dal punto salvato (come la tiene
     // `recv_turn`, anche le pagine dopo restano spostate): nulla entra, la fine non sostituisce.
     let (store, peer, ctx, lim) = pc_in_ricezione();
     store.put("skill:note", "note", "qui", &json!({ "v": 1 })).unwrap();
@@ -1125,7 +1125,7 @@ fn rejected_middle_page_stops() {
 // When the device that was sending M's snapshot is removed, M stays.
 #[test]
 fn removed_sender_keeps_m() {
-    // G4 per la strada di «Rimuovi»: l'appoggio si butta, ma M resta quella dell'inizio.
+    // Per la strada di «Rimuovi»: l'appoggio si butta, ma M resta quella dell'inizio.
     let (store, peer, ctx, lim) = pc_in_ricezione();
     store.conn().execute("INSERT INTO sync_appoggio_m (ns, collection, id) VALUES ('skill:note', 'note', 'c')", []).unwrap();
     pagina_completa(&store, &amb(&store), &peer, &ctx, &lim, &[doc("skill:note", "note", "a", json!({ "v": 1 }), "tel000000001")], None, false);

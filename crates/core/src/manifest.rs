@@ -386,7 +386,8 @@ impl Manifest {
 mod tests {
     use super::*;
 
-    // The invisible characters of known issue 4 do not pass.
+    // Characters that are not seen, or that turn the writing around, do not pass: a name shown as
+    // it is written must not deceive.
     #[test]
     fn known_issue_4_hidden_chars() {
         for c in ['\u{00AD}', '\u{034F}', '\u{115F}', '\u{1160}', '\u{2800}', '\u{FE00}', '\u{FE0F}', '\u{FFA0}', '\u{202E}', '\u{2066}'] {

@@ -167,9 +167,12 @@ export type AppInfo = {
   appUpdates?: boolean;
   /** The version in use is a trial one (`0.y.z`): it may be told about pre-releases too. */
   trial?: boolean;
-  /** Le pagine «Dispositivi» e «Sincronizzazioni» ci sono (fino alla fase 4: solo in sviluppo). */
+  /**
+   * Le pagine «Dispositivi» e «Sincronizzazioni» ci sono (solo in sviluppo, finché la
+   * sincronizzazione non è provata su un telefono vero).
+   */
   syncPages?: boolean;
-  /** La sincronizzazione funziona qui (fino alla fase 4: sviluppo su Linux). */
+  /** La sincronizzazione funziona qui (per ora: sviluppo su Linux). */
   sync?: boolean;
 };
 

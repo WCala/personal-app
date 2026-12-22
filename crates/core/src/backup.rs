@@ -544,7 +544,7 @@ mod tests {
         let read = Backup::parse(&bytes, "note", MAX).unwrap();
         assert_eq!((&read.skill, &read.exported, &read.device), (&b.skill, &b.exported, &b.device));
         assert_eq!(self::docs(&read), b.docs);
-        // Un file che una persona può aprire: rientrato, con i campi della specifica.
+        // Un file che una persona può aprire: rientrato, con il formato e la versione in testa.
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.starts_with("{\n  \"formato\": \"personal-backup\",\n  \"versione\": 1,\n  \"skill\": {"), "{text}");
     }

@@ -378,7 +378,7 @@ fn updates_url(data_dir: &Path) -> Option<String> {
 
 /// The resolver of the skills' requests. In development builds only, `PERSONAL_E2E_RETE=nessuna`
 /// gives the tests one that answers no name: nothing a skill asks can leave the machine. The
-/// program that is distributed does not contain it (`app:rilascio` checks the name).
+/// program that is distributed does not contain it.
 fn skills_resolver() -> personal_core::public_ip::PublicOnly {
     #[cfg(debug_assertions)]
     if crate::dev::network_blocked() {
