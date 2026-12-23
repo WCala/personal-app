@@ -13,7 +13,8 @@
 //! - **Windows**: no pace (not tried there; a known limit).
 //!
 //! A value that cannot be read, or that is further ahead than any reservation can be, is not of
-//! the timer: it counts as a request started now (one waits more, never less).
+//! the timer: it counts as a request started now (one waits more, never less). An empty or
+//! blank file means no request before.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -177,20 +178,24 @@ mod files {
         ts.tv_sec as i128 * 1_000_000_000 + ts.tv_nsec as i128
     }
 
+    /// The start written in the file; `None` (no request before) when it is empty or blank. A
+    /// read that fails, bytes that are not UTF-8 and any text that is not a number are not of
+    /// the timer: they count as a request started now.
+    pub fn last_start(file: impl Read, now: i128) -> Option<i128> {
+        let mut text = String::new();
+        match file.take(64).read_to_string(&mut text) {
+            Ok(_) if text.trim().is_empty() => None,
+            Ok(_) => Some(text.trim().parse().unwrap_or(now)),
+            Err(_) => Some(now),
+        }
+    }
+
     pub fn reserve(dir: &Path, domain: &str, every: Duration, max_wait: Duration) -> io::Result<Result<Duration, Duration>> {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         let mut file: File = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join(domain))?;
         file.lock()?;
-        let mut text = String::new();
-        // Not UTF-8 or unreadable: not of the timer (handled like any other bad value below).
-        let _ = Read::take(&file, 64).read_to_string(&mut text);
-        let text = text.trim();
         let now = boottime_ns();
-        let last = match text.parse::<i128>() {
-            Ok(v) => Some(v),
-            Err(_) if text.is_empty() => None,
-            Err(_) => Some(now),
-        };
+        let last = last_start(&file, now);
         let outcome = next_turn(last, now, every, max_wait).map(|start| -> io::Result<Duration> {
             file.seek(SeekFrom::Start(0))?;
             file.set_len(0)?;
@@ -281,7 +286,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod linux {
         use super::*;
-        use crate::pace::files::boottime_ns;
+        use crate::pace::files::{boottime_ns, last_start};
 
         fn read(dir: &std::path::Path) -> String {
             std::fs::read_to_string(dir.join("personal-prova.invalid")).unwrap()
@@ -328,6 +333,49 @@ mod tests {
             std::fs::write(sub.join("personal-prova.invalid"), "rotto\u{0}\u{ff}").unwrap();
             let wait = Pace::files(sub).reserve("personal-prova.invalid", 5 * S, MAX_WAIT).unwrap().unwrap();
             assert!(wait > Duration::from_millis(4_900) && wait <= 5 * S, "{wait:?}");
+        }
+
+        // Bytes that are not UTF-8, also after digits, and zero bytes count as a request started
+        // now, and the file becomes valid again.
+        #[test]
+        fn file_ruined() {
+            for bytes in [&[0xff, 0xfe][..], b"123\xff", b"\0\0"] {
+                let dir = tempfile::tempdir().unwrap();
+                let sub = dir.path().join("personal-ritmo");
+                std::fs::create_dir_all(&sub).unwrap();
+                std::fs::write(sub.join("personal-prova.invalid"), bytes).unwrap();
+                let before = boottime_ns();
+                let wait = Pace::files(sub.clone()).reserve("personal-prova.invalid", 5 * S, MAX_WAIT).unwrap().unwrap();
+                assert!(wait > Duration::from_millis(4_900) && wait <= 5 * S, "{bytes:?}: {wait:?}");
+                assert!(read(&sub).parse::<i128>().unwrap() >= before + 5_000_000_000, "{bytes:?}");
+            }
+        }
+
+        // An empty file, or one with only spaces and newlines: no request before.
+        #[test]
+        fn file_blank() {
+            for text in ["", "   ", "\n", " \n\n "] {
+                let dir = tempfile::tempdir().unwrap();
+                let sub = dir.path().join("personal-ritmo");
+                std::fs::create_dir_all(&sub).unwrap();
+                std::fs::write(sub.join("personal-prova.invalid"), text).unwrap();
+                assert_eq!(Pace::files(sub).reserve("personal-prova.invalid", 5 * S, MAX_WAIT).unwrap(), Ok(Duration::ZERO), "{text:?}");
+            }
+        }
+
+        // A read that fails counts as a request started now, also after some digits; the same
+        // digits read to the end are the start.
+        #[test]
+        fn failed_read() {
+            struct Fails;
+            impl io::Read for Fails {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::ErrorKind::Other.into())
+                }
+            }
+            assert_eq!(last_start(Fails, 7), Some(7));
+            assert_eq!(last_start(io::Read::chain(&b"5"[..], Fails), 7), Some(7));
+            assert_eq!(last_start(&b"5"[..], 7), Some(5));
         }
 
         // A folder that cannot be made (no runtime directory): the turns are kept in memory,
