@@ -180,12 +180,13 @@ mod files {
 
     /// The start written in the file; `None` (no request before) when it is empty or blank. A
     /// read that fails, bytes that are not UTF-8 and any text that is not a number are not of
-    /// the timer: they count as a request started now.
+    /// the timer: they count as a request started now. Blank is ASCII only: every program that
+    /// shares the file has to read it the same way.
     pub fn last_start(file: impl Read, now: i128) -> Option<i128> {
         let mut text = String::new();
         match file.take(64).read_to_string(&mut text) {
-            Ok(_) if text.trim().is_empty() => None,
-            Ok(_) => Some(text.trim().parse().unwrap_or(now)),
+            Ok(_) if text.trim_ascii().is_empty() => None,
+            Ok(_) => Some(text.trim_ascii().parse().unwrap_or(now)),
             Err(_) => Some(now),
         }
     }
@@ -335,11 +336,11 @@ mod tests {
             assert!(wait > Duration::from_millis(4_900) && wait <= 5 * S, "{wait:?}");
         }
 
-        // Bytes that are not UTF-8, also after digits, and zero bytes count as a request started
-        // now, and the file becomes valid again.
+        // Bytes that are not UTF-8, also after digits, zero bytes and a space outside ASCII count
+        // as a request started now, and the file becomes valid again.
         #[test]
         fn file_ruined() {
-            for bytes in [&[0xff, 0xfe][..], b"123\xff", b"\0\0"] {
+            for bytes in [&[0xff, 0xfe][..], b"123\xff", b"\0\0", "\u{a0}".as_bytes()] {
                 let dir = tempfile::tempdir().unwrap();
                 let sub = dir.path().join("personal-ritmo");
                 std::fs::create_dir_all(&sub).unwrap();
