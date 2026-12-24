@@ -359,14 +359,9 @@ export const backend: Backend = {
       case "settings.get":
         return settingValues();
       case "settings.set": {
-        const { id, value: given } = params as { id: string; value: unknown };
+        const { id, value } = params as { id: string; value: unknown };
         const setting = (installed.manifest.settings ?? []).find((s) => s.id === id);
         if (!setting) throw new Error(`La skill non ha dichiarato l'impostazione «${id}»`);
-        // At most 500 marks for an entry: over that the hidden ones go, the last by id.
-        const value =
-          setting.type === "marks"
-            ? { ...(given as Marks), ...Object.fromEntries(savedMarks(setting, false).sort().slice(0, 500 - Object.keys(given as Marks).length)) }
-            : given;
         // Of the backend's checks the preview keeps one, to show its refusal: a group's minimum.
         const under = setting.type === "marks" && (setting.groups ?? []).find((g) => {
           const members = (Object.hasOwn(lists(), id) ? lists()[id] : []).filter((o) => o.group === g.id);
@@ -374,7 +369,11 @@ export const backend: Backend = {
         });
         if (under) throw new Error(`Impostazione «${id}»: in «${under.label}» deve restare almeno ${under.min} elemento non escluso`);
         if (setting.scope === "device") write("local", "deviceSettings", skillId, { ...deviceStored(), [id]: value });
-        else write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: value });
+        else {
+          // At most 500 marks for an entry: over that the hidden ones go, the last by id.
+          const hidden = setting.type === "marks" ? savedMarks(setting, false).sort().slice(0, 500 - Object.keys(value as Marks).length) : [];
+          write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: hidden.length ? { ...(value as Marks), ...Object.fromEntries(hidden) } : value });
+        }
         return settingValues();
       }
       case "settings.setOptions": {

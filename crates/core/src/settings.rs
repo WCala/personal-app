@@ -552,7 +552,8 @@ pub fn with_value(settings: &[Setting], stored: Option<&Value>, lists: Option<&V
 /// entries already chosen, plus this one) and leaves `main` alone; a normal entry gives
 /// `main`, where a key left by a device entry stays as it was (that document travels: on
 /// Windows, or after a later version, the entry may be a normal one again). The values of both
-/// places together must fit one document, that key counted too.
+/// places together must fit one document, that key counted too. A `marks` entry is saved as
+/// `value` plus the saved marks it cannot reach (`marks_hidden`), `MAX_MARK_OPTIONS` in all.
 pub fn with_value_on(
     settings: &[Setting],
     stored: Option<&Value>,
