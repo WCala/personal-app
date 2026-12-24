@@ -150,6 +150,12 @@ fn is_mark_id(s: &str) -> bool {
     (1..=MAX_MARK_ID).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+/// A well written mark: "yes" or "no" on a valid id. One rule for the hidden marks a write keeps
+/// and for `kept_value`, which drops the whole entry for one mark that is not.
+fn is_mark(id: &str, mark: &Value) -> bool {
+    is_mark_id(id) && matches!(mark.as_str(), Some("yes" | "no"))
+}
+
 /// The ids of the elements that can be marked: in the list, not read-only.
 fn markable(options: &[MarkOption]) -> HashSet<&str> {
     options.iter().filter(|o| !o.read_only).map(|o| o.id.as_str()).collect()
@@ -260,7 +266,7 @@ impl Setting {
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
-            .filter(|(id, mark)| is_mark_id(id) && matches!(mark.as_str(), Some("yes" | "no")) && !markable.contains(id.as_str()))
+            .filter(|(id, mark)| is_mark(id, mark) && !markable.contains(id.as_str()))
             .take(room)
             .map(|(id, mark)| (id.clone(), mark.clone()))
             .collect()
@@ -492,7 +498,7 @@ fn fits_documents(main: &Map<String, Value>, device: &Map<String, Value>) -> boo
 fn kept_value(setting: &Setting, saved: &Value) -> Option<Value> {
     let keeps = match setting.kind {
         SettingType::Marks => saved.as_object().is_some_and(|marks| {
-            marks.len() <= MAX_MARK_OPTIONS && marks.iter().all(|(id, mark)| is_mark_id(id) && matches!(mark.as_str(), Some("yes" | "no")))
+            marks.len() <= MAX_MARK_OPTIONS && marks.iter().all(|(id, mark)| is_mark(id, mark))
         }),
         _ => setting.check_value(saved, &[]).is_ok(),
     };

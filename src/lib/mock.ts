@@ -334,11 +334,10 @@ export const backend: Backend = {
       const main = mainStored();
       return Object.fromEntries(
         specs.map((s) => {
+          if (s.type === "marks") return [s.id, Object.fromEntries(savedMarks(s, true))];
           // The preview's platform is "browser": no `platformDefault` names it, so `default` applies.
-          const fallback = s.type === "marks" ? {} : s.default;
           const stored = s.scope === "device" ? device : main;
-          const value = Object.hasOwn(stored, s.id) ? stored[s.id] : fallback;
-          return [s.id, s.type === "marks" ? Object.fromEntries(savedMarks(s, true)) : value];
+          return [s.id, Object.hasOwn(stored, s.id) ? stored[s.id] : s.default];
         }),
       );
     };
@@ -369,11 +368,11 @@ export const backend: Backend = {
         });
         if (under) throw new Error(`Impostazione «${id}»: in «${under.label}» deve restare almeno ${under.min} elemento non escluso`);
         if (setting.scope === "device") write("local", "deviceSettings", skillId, { ...deviceStored(), [id]: value });
-        else {
+        else if (setting.type === "marks") {
           // At most 500 marks for an entry: over that the hidden ones go, the last by id.
-          const hidden = setting.type === "marks" ? savedMarks(setting, false).sort().slice(0, 500 - Object.keys(value as Marks).length) : [];
-          write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: hidden.length ? { ...(value as Marks), ...Object.fromEntries(hidden) } : value });
-        }
+          const hidden = savedMarks(setting, false).sort().slice(0, 500 - Object.keys(value as Marks).length);
+          write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: { ...(value as Marks), ...Object.fromEntries(hidden) } });
+        } else write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: value });
         return settingValues();
       }
       case "settings.setOptions": {
