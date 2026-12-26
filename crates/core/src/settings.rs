@@ -150,6 +150,17 @@ fn is_mark_id(s: &str) -> bool {
     (1..=MAX_MARK_ID).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+/// A well written mark: "yes" or "no" on a valid id. One rule for the hidden marks a write keeps
+/// and for `kept_value`, which drops the whole entry for one mark that is not.
+fn is_mark(id: &str, mark: &Value) -> bool {
+    is_mark_id(id) && matches!(mark.as_str(), Some("yes" | "no"))
+}
+
+/// The ids of the elements that can be marked: in the list, not read-only.
+fn markable(options: &[MarkOption]) -> HashSet<&str> {
+    options.iter().filter(|o| !o.read_only).map(|o| o.id.as_str()).collect()
+}
+
 fn minimum_message(group: &Group) -> String {
     match group.min.unwrap_or(0) {
         1 => format!("in «{}» deve restare almeno 1 elemento non escluso", group.label),
@@ -235,12 +246,28 @@ impl Setting {
     /// The saved marks of this entry that still hold with the list `options`: "yes" or "no",
     /// on an element of the list that is not read-only.
     fn marks_kept(&self, saved: Option<&Value>, options: &[MarkOption]) -> Map<String, Value> {
-        let markable: HashSet<&str> = options.iter().filter(|o| !o.read_only).map(|o| o.id.as_str()).collect();
+        let markable = markable(options);
         saved
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
             .filter(|(id, mark)| matches!(mark.as_str(), Some("yes" | "no")) && markable.contains(id.as_str()))
+            .map(|(id, mark)| (id.clone(), mark.clone()))
+            .collect()
+    }
+
+    /// The saved marks a write of this entry leaves as they are: those of the elements that
+    /// cannot be marked now (not in the list, read-only, of a group no longer declared), which
+    /// whoever writes was never given. Only the well written ones; at most `room`, the first by
+    /// id (the order of a JSON map).
+    fn marks_hidden(&self, saved: Option<&Value>, options: &[MarkOption], room: usize) -> Map<String, Value> {
+        let markable = markable(options);
+        saved
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(id, mark)| is_mark(id, mark) && !markable.contains(id.as_str()))
+            .take(room)
             .map(|(id, mark)| (id.clone(), mark.clone()))
             .collect()
     }
@@ -471,7 +498,7 @@ fn fits_documents(main: &Map<String, Value>, device: &Map<String, Value>) -> boo
 fn kept_value(setting: &Setting, saved: &Value) -> Option<Value> {
     let keeps = match setting.kind {
         SettingType::Marks => saved.as_object().is_some_and(|marks| {
-            marks.len() <= MAX_MARK_OPTIONS && marks.iter().all(|(id, mark)| is_mark_id(id) && matches!(mark.as_str(), Some("yes" | "no")))
+            marks.len() <= MAX_MARK_OPTIONS && marks.iter().all(|(id, mark)| is_mark(id, mark))
         }),
         _ => setting.check_value(saved, &[]).is_ok(),
     };
@@ -531,7 +558,8 @@ pub fn with_value(settings: &[Setting], stored: Option<&Value>, lists: Option<&V
 /// entries already chosen, plus this one) and leaves `main` alone; a normal entry gives
 /// `main`, where a key left by a device entry stays as it was (that document travels: on
 /// Windows, or after a later version, the entry may be a normal one again). The values of both
-/// places together must fit one document, that key counted too.
+/// places together must fit one document, that key counted too. A `marks` entry is saved as
+/// `value` plus the saved marks it cannot reach (`marks_hidden`), `MAX_MARK_OPTIONS` in all.
 pub fn with_value_on(
     settings: &[Setting],
     stored: Option<&Value>,
@@ -539,13 +567,18 @@ pub fn with_value_on(
     lists: Option<&Value>,
     platform: Option<&str>,
     id: &str,
-    value: Value,
+    mut value: Value,
 ) -> Result<Written> {
     let setting = settings
         .iter()
         .find(|s| s.id == id)
         .ok_or_else(|| Error::Invalid(format!("La skill non ha dichiarato l'impostazione «{id}»")))?;
-    setting.check_value(&value, &options(setting, lists)).map_err(|e| Error::Invalid(format!("Impostazione «{id}»: {e}")))?;
+    let list = options(setting, lists);
+    setting.check_value(&value, &list).map_err(|e| Error::Invalid(format!("Impostazione «{id}»: {e}")))?;
+    if let (SettingType::Marks, Value::Object(marks)) = (setting.kind, &mut value) {
+        let room = MAX_MARK_OPTIONS - marks.len();
+        marks.extend(setting.marks_hidden(stored.and_then(|doc| doc.get(id)), &list, room));
+    }
     let on_device = setting.on_device(platform);
     // Every declared entry still valid, the keys device entries left in `main` included.
     let mut main: Map<String, Value> = match stored.and_then(Value::as_object) {
@@ -1114,10 +1147,108 @@ mod tests {
         assert_eq!(read, ["Store A", "Shop one"]);
         assert!(options(&marks()[0], Some(&json!({ "stores": "rotto" }))).is_empty());
         assert!(options(&marks()[0], Some(&json!("rotto"))).is_empty());
-        // The marks of elements the list no longer has do not come out, and go at the next write.
+        // The marks of elements the list no longer has do not come out.
         let fewer = json!({ "stores": [{ "id": "store-a", "label": "Store A", "group": "pc" }] });
         let before = json!({ "stores": { "store-a": "yes", "61": "no" } });
         assert_eq!(Value::Object(values(&marks(), Some(&before), Some(&fewer))), json!({ "stores": { "store-a": "yes" } }));
+    }
+
+    /// Writes `value` in the marks over `before` with the list `lists`: the saved marks after,
+    /// and the marks as they are read back, which must be what was written.
+    fn write_marks(settings: &[Setting], before: Value, lists: &Value, value: Value) -> Value {
+        let doc = Value::Object(with_value(settings, Some(&json!({ "stores": before })), Some(lists), "stores", value.clone()).unwrap());
+        assert_eq!(values(settings, Some(&doc), Some(lists))["stores"], value, "read back as written");
+        doc["stores"].clone()
+    }
+
+    // After an import on a new device the list may not have yet all the elements of the marks:
+    // a write leaves the marks of the missing ones, and they come out again with the whole list.
+    #[test]
+    fn marks_hidden_not_in_list() {
+        let before = json!({ "store-a": "yes", "61": "no", "77": "yes" });
+        let after = write_marks(&marks(), before, &lists(), json!({ "store-a": "yes", "store-b": "no", "61": "no" }));
+        assert_eq!(after, json!({ "store-a": "yes", "store-b": "no", "61": "no", "77": "yes" }));
+        let mut whole = list();
+        whole.as_array_mut().unwrap().push(json!({ "id": "77", "label": "Shop two", "group": "keys" }));
+        let whole = Value::Object(with_options(&marks(), Some(&json!({ "stores": after })), Some(&lists()), "stores", &whole).unwrap().unwrap());
+        assert_eq!(values(&marks(), Some(&json!({ "stores": after })), Some(&whole))["stores"], after);
+    }
+
+    // A new version of the skill makes an element read-only: its mark waits, whatever is written.
+    #[test]
+    fn marks_hidden_read_only() {
+        let after = write_marks(&marks(), json!({ "console-store": "no", "61": "no" }), &lists(), json!({ "61": "yes" }));
+        assert_eq!(after, json!({ "console-store": "no", "61": "yes" }));
+    }
+
+    // A new version of the skill takes a group away, or changes its id: the saved list still has
+    // the elements of the old one, which do not count, and their marks wait.
+    #[test]
+    fn marks_hidden_group_gone() {
+        let settings = manifest(stores(json!({ "groups": [{ "id": "pc", "label": "PC stores", "min": 1 }] }))).unwrap().settings;
+        let after = write_marks(&settings, json!({ "store-a": "no", "61": "no" }), &lists(), json!({ "store-b": "no" }));
+        assert_eq!(after, json!({ "store-b": "no", "61": "no" }));
+    }
+
+    // A skill that reads the marks and writes them back with one more, as the guide teaches.
+    #[test]
+    fn marks_hidden_get_then_set() {
+        let saved = json!({ "stores": { "61": "no", "77": "yes", "console-store": "yes" } });
+        let mut read = values(&marks(), Some(&saved), Some(&lists()))["stores"].clone();
+        assert_eq!(read, json!({ "61": "no" }));
+        read["store-a"] = json!("yes");
+        let after = write_marks(&marks(), saved["stores"].clone(), &lists(), read);
+        assert_eq!(after, json!({ "61": "no", "store-a": "yes", "77": "yes", "console-store": "yes" }));
+    }
+
+    // Writing no marks takes away those of the elements in the list, not the others.
+    #[test]
+    fn marks_hidden_empty_write() {
+        let after = write_marks(&marks(), json!({ "store-a": "yes", "61": "no", "77": "yes" }), &lists(), json!({}));
+        assert_eq!(after, json!({ "77": "yes" }));
+        assert_eq!(write_marks(&marks(), json!({ "store-a": "yes" }), &lists(), json!({})), json!({}));
+    }
+
+    // Writing what was just read changes nothing.
+    #[test]
+    fn marks_hidden_same_write() {
+        let before = json!({ "store-a": "yes", "61": "no", "77": "yes", "console-store": "no" });
+        let read = values(&marks(), Some(&json!({ "stores": before })), Some(&lists()))["stores"].clone();
+        assert_eq!(write_marks(&marks(), before.clone(), &lists(), read), before);
+    }
+
+    // What is saved may come from a backup: a hidden mark written badly goes, the good one next
+    // to it stays. Marks that are not a map at all count as none.
+    #[test]
+    fn marks_hidden_broken() {
+        let before = json!({ "77": "yes", "78": "maybe", "79": true, "Bad id": "no", "": "no", "x".repeat(65): "yes" });
+        assert_eq!(write_marks(&marks(), before, &lists(), json!({ "61": "no" })), json!({ "61": "no", "77": "yes" }));
+        assert_eq!(write_marks(&marks(), json!("broken"), &lists(), json!({ "61": "no" })), json!({ "61": "no" }));
+    }
+
+    // At most 500 marks are saved for an entry, the hidden ones counted: over that the whole
+    // entry would be dropped by the next write of another one (`kept_value`). A mark just
+    // written never goes; of the hidden ones the first by id stay, however they were saved.
+    #[test]
+    fn marks_hidden_limit() {
+        let hidden = |n: usize| -> Vec<String> { (0..n).map(|i| format!("h{i:03}")).collect() };
+        let saved = |ids: &[String]| Value::Object(ids.iter().map(|id| (id.clone(), json!("no"))).collect());
+        let written = json!({ "store-a": "yes", "61": "no" });
+        // 498 hidden and 2 written: 500, and all stay, also when another entry is written.
+        let full = write_marks(&marks(), saved(&hidden(MAX_MARK_OPTIONS - 2)), &lists(), written.clone());
+        assert_eq!(full.as_object().unwrap().len(), MAX_MARK_OPTIONS);
+        assert_eq!(kept_value(&marks()[0], &full), Some(full.clone()));
+        // Two too many: the last two by id go, in whatever order they were saved.
+        let mut ids = hidden(MAX_MARK_OPTIONS);
+        let over = write_marks(&marks(), saved(&ids), &lists(), written.clone());
+        assert_eq!(over, full);
+        ids.reverse();
+        assert_eq!(write_marks(&marks(), saved(&ids), &lists(), written), full);
+        // 500 written leave no room for the hidden ones.
+        let elements: Value = (0..MAX_MARK_OPTIONS).map(|i| json!({ "id": format!("s{i}"), "label": format!("S{i}"), "group": "keys" })).collect();
+        let many = Value::Object(with_options(&marks(), None, None, "stores", &elements).unwrap().unwrap());
+        let all = Value::Object((0..MAX_MARK_OPTIONS).map(|i| (format!("s{i}"), json!("yes"))).collect());
+        assert_eq!(write_marks(&marks(), json!({ "h000": "no" }), &many, all.clone()), all);
     }
 
     // Each `marks` entry has its own list in the document; writing one keeps the others, and

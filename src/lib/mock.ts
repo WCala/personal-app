@@ -4,7 +4,7 @@
 // sull'interfaccia; i controlli veri (impronte dei file, permessi, isolamento) stanno nel
 // backend Rust.
 
-import { DEFAULT_REGISTRY, SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SourceRef, type SourceStatus, type StoreChange } from "./types";
+import { DEFAULT_REGISTRY, SKILL_SETTINGS_COLLECTION, type AppInfo, type AppUpdate, type Backend, type Catalog, type CatalogSkill, type FileCheck, type Installed, type LoggedUpdate, type MarkOption, type Marks, type SettingSpec, type SourceRef, type SourceStatus, type StoreChange } from "./types";
 import { countryInUse, isCountryCode } from "./countries";
 import { allowedUrl } from "./permissions";
 import { backendError } from "./backend-error";
@@ -334,14 +334,21 @@ export const backend: Backend = {
       const main = mainStored();
       return Object.fromEntries(
         specs.map((s) => {
+          if (s.type === "marks") return [s.id, Object.fromEntries(savedMarks(s, true))];
           // The preview's platform is "browser": no `platformDefault` names it, so `default` applies.
-          const fallback = s.type === "marks" ? {} : s.default;
           const stored = s.scope === "device" ? device : main;
-          return [s.id, Object.hasOwn(stored, s.id) ? stored[s.id] : fallback];
+          return [s.id, Object.hasOwn(stored, s.id) ? stored[s.id] : s.default];
         }),
       );
     };
     const lists = () => read<Record<string, MarkOption[]>>(ns, SKILL_SETTINGS_COLLECTION, "opzioni") ?? {};
+    // As in the backend, only the saved marks of the elements that can be marked now are read
+    // (`shown`); a write leaves the others as they are.
+    const savedMarks = (s: SettingSpec, shown: boolean) => {
+      const list = Object.hasOwn(lists(), s.id) ? lists()[s.id] : [];
+      const markable = new Set(list.filter((o) => !o.readOnly && s.groups?.some((g) => g.id === o.group)).map((o) => o.id));
+      return Object.entries((mainStored()[s.id] ?? {}) as Marks).filter(([element]) => markable.has(element) === shown);
+    };
     if ((method === "storage.put" || method === "storage.delete") && p.collection.startsWith("_")) {
       throw new Error("Permesso mancante: le raccolte che iniziano con «_» sono riservate all'app");
     }
@@ -361,7 +368,11 @@ export const backend: Backend = {
         });
         if (under) throw new Error(`Impostazione «${id}»: in «${under.label}» deve restare almeno ${under.min} elemento non escluso`);
         if (setting.scope === "device") write("local", "deviceSettings", skillId, { ...deviceStored(), [id]: value });
-        else write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: value });
+        else if (setting.type === "marks") {
+          // At most 500 marks for an entry: over that the hidden ones go, the last by id.
+          const hidden = savedMarks(setting, false).sort().slice(0, 500 - Object.keys(value as Marks).length);
+          write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: { ...(value as Marks), ...Object.fromEntries(hidden) } });
+        } else write(ns, SKILL_SETTINGS_COLLECTION, "main", { ...mainStored(), [id]: value });
         return settingValues();
       }
       case "settings.setOptions": {
